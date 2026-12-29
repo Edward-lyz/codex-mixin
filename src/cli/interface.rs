@@ -243,6 +243,14 @@ pub(super) fn command_error(error: &anyhow::Error) -> Value {
             .as_deref()
     }) {
         diagnostic.push_str(&format!(" {detail}"));
+    } else if let Some(io) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+    {
+        diagnostic.push_str(&format!(" io={:?}", io.kind()));
+        if let Some(os_code) = io.raw_os_error() {
+            diagnostic.push_str(&format!(" os_error={os_code}"));
+        }
     }
     json!({
         "protocol_version": PROTOCOL_VERSION,

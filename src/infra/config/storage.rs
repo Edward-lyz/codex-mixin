@@ -155,8 +155,8 @@ pub(crate) fn load_stored_config_from_path_unlocked(
     let text = std::str::from_utf8(&plaintext)
         .with_context(|| format!("decode {} as UTF-8", path.display()))?;
     let stored_version = super::migration::stored_config_version(text);
-    let mut parsed = parse_stored_config(text)
-        .map_err(|error| anyhow!("parse {}: {error:#}", path.display()))?;
+    let mut parsed =
+        parse_stored_config(text).with_context(|| format!("parse {}", path.display()))?;
     if stored_version == Some(2) {
         // Version 2 named OpenAI accounts predate bindings. Their login is read
         // next to this configuration file, never from the process-wide path.
@@ -187,8 +187,8 @@ pub fn reconcile_stored_codex_primary() -> anyhow::Result<bool> {
     let text = std::str::from_utf8(&plaintext)
         .with_context(|| format!("decode {} as UTF-8", path.display()))?;
     let stored_version = super::migration::stored_config_version(text);
-    let mut parsed = parse_stored_config(text)
-        .map_err(|error| anyhow!("parse {}: {error:#}", path.display()))?;
+    let mut parsed =
+        parse_stored_config(text).with_context(|| format!("parse {}", path.display()))?;
     if stored_version == Some(2) {
         crate::provider::backfill_named_openai_bindings(&mut parsed.providers, &path);
     }

@@ -76,6 +76,7 @@ pub enum ErrorReason {
     ChangedElsewhere,
     PermissionDenied,
     DiskFull,
+    InvalidConfiguration,
     InvalidArguments,
     Internal,
     /// Display only. Unclassified JSON errors still carry a null reason.
