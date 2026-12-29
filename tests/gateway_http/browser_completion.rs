@@ -295,6 +295,17 @@ async fn browser_completion_preserves_ordinary_text_and_invalid_or_historical_to
         format!("{COMPLETION_RULE}\n\n> {CONTINUE_ROW}"),
         format!("```text\n{COMPLETION_RULE}\n{CONTINUE_ROW}\n```"),
         format!("~~~text\n{COMPLETION_RULE}\n{CONTINUE_ROW}\n~~~"),
+        format!("````markdown\n```\n{COMPLETION_RULE}\n\n{CONTINUE_ROW}\n```\n````"),
+        format!("```markdown\n```text\n{COMPLETION_RULE}\n\n{CONTINUE_ROW}\n```"),
+        format!("~~~markdown\n~~~text\n{COMPLETION_RULE}\n\n{CONTINUE_ROW}\n~~~"),
+        format!("~~~~markdown\n~~~\n{COMPLETION_RULE}\n\n{CONTINUE_ROW}\n~~~\n~~~~"),
+        format!("   ````markdown\n   ```\n{COMPLETION_RULE}\n\n{CONTINUE_ROW}\n   ```\n   ````"),
+        format!("> Example:\n{COMPLETION_RULE}\n{CONTINUE_ROW}"),
+        format!("<pre>\n\n{COMPLETION_RULE}\n\n{CONTINUE_ROW}\n\n</pre>"),
+        format!("<CoDe class=sample>\n\n{COMPLETION_RULE}\n\n{CONTINUE_ROW}\n\n</CoDe>"),
+        format!("<!--\n\n{COMPLETION_RULE}\n\n{CONTINUE_ROW}\n\n-->"),
+        format!("<script>\n\n{COMPLETION_RULE}\n\n{CONTINUE_ROW}\n\n</script>"),
+        format!("- Example:\n\n  {COMPLETION_RULE}\n\n  {CONTINUE_ROW}"),
         format!("    {COMPLETION_RULE}\n    {CONTINUE_ROW}"),
         format!(
             "{}\n\n{CONTINUE_ROW}",
@@ -352,7 +363,7 @@ async fn browser_completion_matches_only_both_existing_direct_tool_rules() {
         .replace("final reply", "final  reply")
         .replace("same response", "same   response");
     request["tools"][0]["tools"][0]["description"] = json!(format!(
-        "Local fixture.\r\n\r\n{rule} Use 3\u{2013}6 words starting with a past-tense verb to describe the observed outcome. Omit identifiers.\r\n\r\n{row}"
+        "Local fixture.\r\n\r\n   ````text\r\n   ```\r\nExample only.\r\n   ````   \r\n\r\n> Unrelated example\r\nstill quoted.\r\n\r\n<pre>\r\nLocal example\r\n</pre>\r\n\r\n<!-- ignored comment -->\r\n\r\n{rule} Use 3\u{2013}6 words starting with a past-tense verb to describe the observed outcome. Omit identifiers.\r\n\r\n{row}"
     ));
     let response = browser_fixture(request.clone(), &[&[MARKER]], "end_turn", false).await;
     assert_eq!(response["status"], "incomplete");

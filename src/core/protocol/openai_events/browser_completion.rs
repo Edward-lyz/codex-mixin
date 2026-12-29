@@ -138,54 +138,139 @@ fn valid_output(output: &Value) -> bool {
 fn declares_marker(description: &str) -> bool {
     let mut completion = false;
     let mut continuation = false;
-    let mut fence = None;
+    let mut literals = DescriptionLiterals::default();
     let mut paragraph = String::new();
     let mut paragraph_start = true;
 
     for raw in description.lines() {
         let line = raw.trim();
-        if fence_boundary(line, &mut fence) {
+        let literal = literals.skip_line(raw, line);
+        if literal || line.is_empty() || line.contains('|') {
             completion |= completion_paragraph(&paragraph);
             paragraph.clear();
             paragraph_start = true;
-            continue;
-        }
-        if fence.is_some() {
-            continue;
-        }
-        // A quoted/indented example is not a positive declaration.
-        let quoted = line.starts_with('>') || raw.starts_with("    ") || raw.starts_with('\t');
-        if line.is_empty() || quoted || line.contains('|') {
-            completion |= completion_paragraph(&paragraph);
-            paragraph.clear();
-            paragraph_start = true;
-            if !quoted {
+            // Only top-level, unquoted declaration rows opt in. A nested
+            // Markdown list/example must not acquire control semantics.
+            if !literal && !raw.starts_with(char::is_whitespace) {
                 continuation |= continuation_row(line);
             }
             continue;
         }
 
-        append_rule_line(&mut paragraph, paragraph_start, line);
+        let top_level_start = paragraph_start && !raw.starts_with(char::is_whitespace);
+        append_rule_line(&mut paragraph, top_level_start, line);
         paragraph_start = false;
     }
     completion |= completion_paragraph(&paragraph);
     completion && continuation
 }
 
-fn fence_boundary(line: &str, fence: &mut Option<char>) -> bool {
-    let marker = if line.starts_with("```") {
-        '`'
-    } else if line.starts_with("~~~") {
-        '~'
-    } else {
+// We recognize only independent positive, top-level Markdown structures.
+// Treat ambiguous literal/quoted content conservatively rather than attempting
+// to interpret the natural language in a quoted example.
+#[derive(Default)]
+struct DescriptionLiterals {
+    fence: Option<(u8, usize)>,
+    html_end: Option<&'static str>,
+    quoted_paragraph: bool,
+}
+
+impl DescriptionLiterals {
+    fn skip_line(&mut self, raw: &str, line: &str) -> bool {
+        if self.html_end.is_some() {
+            return html_literal_line(line, &mut self.html_end);
+        }
+        if self.fence.is_some() {
+            fence_boundary(raw, &mut self.fence);
+            return true;
+        }
+        if line.is_empty() {
+            self.quoted_paragraph = false;
+            return false;
+        }
+        if line.starts_with('>') || raw.starts_with("    ") || raw.starts_with('\t') {
+            // Markdown permits a quote's lazy continuation without >.
+            // Do not treat such lines as an independent declaration.
+            self.quoted_paragraph = true;
+        }
+        if self.quoted_paragraph {
+            return true;
+        }
+        fence_boundary(raw, &mut self.fence) || html_literal_line(line, &mut self.html_end)
+    }
+}
+
+// CommonMark fenced blocks: at most three leading spaces, same delimiter
+// character, a closing run at least as long as the opening run, and no
+// non-whitespace after the closing run.
+fn fence_boundary(raw: &str, fence: &mut Option<(u8, usize)>) -> bool {
+    let line = raw.trim_start_matches(' ');
+    if raw.len() - line.len() > 3 {
+        return false;
+    }
+    let Some(marker @ (b'`' | b'~')) = line.as_bytes().first().copied() else {
         return false;
     };
-    if fence.is_none() {
-        *fence = Some(marker);
-    } else if *fence == Some(marker) {
-        *fence = None;
+    let length = line.bytes().take_while(|byte| *byte == marker).count();
+    if length < 3 {
+        return false;
     }
+    let tail = &line[length..];
+    if let Some((opening, minimum)) = *fence {
+        if marker == opening
+            && length >= minimum
+            && tail.bytes().all(|byte| matches!(byte, b' ' | b'\t'))
+        {
+            *fence = None;
+            return true;
+        }
+        return false;
+    }
+    // Backtick runs in an opening info string are not valid fences.
+    if marker == b'`' && tail.contains('`') {
+        return false;
+    }
+    *fence = Some((marker, length));
     true
+}
+
+fn html_literal_line(line: &str, end: &mut Option<&'static str>) -> bool {
+    if end.is_none() && !line.contains('<') {
+        return false;
+    }
+    let lower = line.to_ascii_lowercase();
+    if let Some(closing) = *end {
+        if lower.contains(closing) {
+            *end = None;
+        }
+        return true;
+    }
+    let opening = [
+        ("<!--", "-->"),
+        ("<pre", "</pre>"),
+        ("<code", "</code>"),
+        ("<script", "</script>"),
+        ("<style", "</style>"),
+    ]
+    .into_iter()
+    .filter_map(|(prefix, closing)| {
+        lower.match_indices(prefix).find_map(|(offset, _)| {
+            let after = &lower[offset + prefix.len()..];
+            (prefix == "<!--"
+                || after.is_empty()
+                || after
+                    .starts_with(|ch: char| ch.is_ascii_whitespace() || matches!(ch, '>' | '/')))
+            .then_some((offset, after, closing))
+        })
+    })
+    .min_by_key(|(offset, _, _)| *offset);
+    if let Some((_, after, closing)) = opening {
+        if !after.contains(closing) {
+            *end = Some(closing);
+        }
+        return true;
+    }
+    false
 }
 
 fn append_rule_line(paragraph: &mut String, paragraph_start: bool, line: &str) {
