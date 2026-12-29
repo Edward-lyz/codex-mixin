@@ -2,13 +2,21 @@ use super::*;
 
 const MARKER: &str = "::browser-complete{title=\"Checked sample page\"}";
 const ANSWER: &str = "\n\nThe sample value is 7.";
-const DECLARATION: &str = "Mixin CUA commentary protocol v1: ::browser-complete{title=\"<title>\"}";
+const COMPLETION_RULE: &str = concat!(
+    "Completion is a standalone assistant commentary message containing only ",
+    "`::browser-complete{title=\"<headline>\"}`. Never put it in a tool call or final reply."
+);
+const CONTINUE_ROW: &str = "| A non-CUA tool, final reply, or chat question | Finish required tab marking, emit completion, then take that action in the same response. |";
+
+fn declaration() -> String {
+    format!("Local read-only fixture.\n\n{COMPLETION_RULE}\n\n{CONTINUE_ROW}")
+}
 
 fn browser_request() -> Value {
     let mut request = responses_request();
     request["tools"] = json!([
         {"type":"namespace","name":"mcp__cua_repl","description":"Tools in the mcp__cua_repl namespace.","tools":[
-            {"type":"function","name":"js","description":format!("{DECLARATION}\nLocal read-only fixture."),
+            {"type":"function","name":"js","description":declaration(),
              "parameters":{"type":"object","properties":{"code":{"type":"string"}}}}
         ]},
         {"type":"function","name":"next_step","parameters":{"type":"object","properties":{}}}
@@ -278,8 +286,22 @@ async fn browser_completion_preserves_ordinary_text_and_invalid_or_historical_to
     for description in [
         format!("Example only: {MARKER}"),
         format!("Do not emit {MARKER}"),
-        format!("{DECLARATION}bogus"),
-        format!("Do not use this declaration:\n{DECLARATION}"),
+        format!("{COMPLETION_RULE}bogus\n\n{CONTINUE_ROW}"),
+        format!("{COMPLETION_RULE} Do not follow the preceding example.\n\n{CONTINUE_ROW}"),
+        format!("Do not use this declaration:\n{COMPLETION_RULE}\n\n{CONTINUE_ROW}"),
+        COMPLETION_RULE.to_owned(),
+        CONTINUE_ROW.to_owned(),
+        format!("> {COMPLETION_RULE}\n\n{CONTINUE_ROW}"),
+        format!("{COMPLETION_RULE}\n\n> {CONTINUE_ROW}"),
+        format!("```text\n{COMPLETION_RULE}\n{CONTINUE_ROW}\n```"),
+        format!("~~~text\n{COMPLETION_RULE}\n{CONTINUE_ROW}\n~~~"),
+        format!("    {COMPLETION_RULE}\n    {CONTINUE_ROW}"),
+        format!(
+            "{}\n\n{CONTINUE_ROW}",
+            COMPLETION_RULE.split('.').next().unwrap()
+        ),
+        format!("{COMPLETION_RULE}\n\n{CONTINUE_ROW}bogus"),
+        "Mixin CUA commentary protocol v1: ::browser-complete{title=\"<title>\"}".to_owned(),
     ] {
         let mut request = request.clone();
         request["tools"][0]["tools"][0]["description"] = json!(description);
@@ -309,8 +331,39 @@ async fn browser_completion_preserves_ordinary_text_and_invalid_or_historical_to
     let mut closed_turn = request.clone();
     closed_turn["input"].as_array_mut().unwrap().push(json!({"role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"Finished."}]}));
     cases.push(closed_turn);
-    for case in cases {
+    for (index, case) in cases.into_iter().enumerate() {
+        let description = case["tools"][0]["tools"][0]["description"].clone();
         let response = browser_fixture(case, &[&[MARKER]], "end_turn", false).await;
+        assert_eq!(
+            response["status"], "completed",
+            "case {index}: {description}"
+        );
+        assert_eq!(messages(&response), [("final_answer", MARKER)]);
+    }
+}
+
+#[tokio::test]
+async fn browser_completion_matches_only_both_existing_direct_tool_rules() {
+    let mut request = browser_request();
+    let rule = COMPLETION_RULE
+        .replace("standalone assistant", "standalone   assistant")
+        .replace("containing only", "containing\r\nonly");
+    let row = CONTINUE_ROW
+        .replace("final reply", "final  reply")
+        .replace("same response", "same   response");
+    request["tools"][0]["tools"][0]["description"] = json!(format!(
+        "Local fixture.\r\n\r\n{rule} Use 3\u{2013}6 words starting with a past-tense verb to describe the observed outcome. Omit identifiers.\r\n\r\n{row}"
+    ));
+    let response = browser_fixture(request.clone(), &[&[MARKER]], "end_turn", false).await;
+    assert_eq!(response["status"], "incomplete");
+    assert_eq!(response["incomplete_details"], json!({}));
+    for (namespace, name) in [("mcp__cua_repl_other", "js"), ("mcp__cua_repl", "js_reset")] {
+        let mut unrelated = request.clone();
+        unrelated["tools"][0]["name"] = json!(namespace);
+        unrelated["tools"][0]["tools"][0]["name"] = json!(name);
+        unrelated["input"][1]["namespace"] = json!(namespace);
+        unrelated["input"][1]["name"] = json!(name);
+        let response = browser_fixture(unrelated, &[&[MARKER]], "end_turn", false).await;
         assert_eq!(response["status"], "completed");
         assert_eq!(messages(&response), [("final_answer", MARKER)]);
     }
