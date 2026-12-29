@@ -815,23 +815,16 @@ async fn stream_openai_responses(
     } else {
         None
     };
-    let (mut request_body, mut wire_body, search) = if let Some((wire, bridge)) = bridge {
+    let (mut request_body, wire_body, search) = if let Some((wire, bridge)) = bridge {
         (Some(request_body), wire, Some(bridge))
     } else if official_native.is_some() {
-        let normalized = crate::upstream::normalize_official_responses_body(request_body.clone())?;
+        let mut normalized =
+            crate::upstream::normalize_official_responses_body(request_body.clone())?;
+        crate::protocol::call_ids::Projection::apply(&mut normalized, None);
         (Some(request_body), normalized, None)
     } else {
         (None, request_body, None)
     };
-    // Only project the final Responses payload. Native Messages must restore
-    // sidecars by their original tool IDs, and a paired Mixin selects its own target.
-    let wire_ids = (!provider.definition().is_remote_mixin()).then(|| {
-        crate::protocol::call_ids::Projection::apply(
-            &mut wire_body,
-            None,
-            official_native.is_some(),
-        )
-    });
     let (upstream, returned_wire_body) = executor
         .upstream
         .send_provider_json_retaining(
@@ -896,11 +889,6 @@ async fn stream_openai_responses(
     } else {
         Ok(upstream)
     };
-    if request_body.is_none()
-        && let Some(wire_ids) = wire_ids
-    {
-        wire_ids.restore(&mut wire_body);
-    }
     let mut request_body = request_body.take().unwrap_or(wire_body);
     restore_reasoning(&mut request_body, saved_reasoning);
     crate::protocol::convert::collaboration::restore_request(

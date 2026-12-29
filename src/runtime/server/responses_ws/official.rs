@@ -96,7 +96,6 @@ pub(super) async fn proxy_official_ws_request(
             request_history
                 .as_ref()
                 .map(|state| state.history.as_slice()),
-            true,
         );
         let result = proxy_official_responses_ws(
             context

@@ -202,7 +202,7 @@ impl UpstreamAccess {
     ) -> Result<(reqwest::Response, Value, bool), GatewayError> {
         let saved = crate::protocol::convert::collaboration::prepare_request(&mut body, None)?;
         let plaintext_collaboration = saved.active();
-        let wire_ids = crate::protocol::call_ids::Projection::apply(&mut body, None, true);
+        let wire_ids = crate::protocol::call_ids::Projection::apply(&mut body, None);
         let body = OfficialResponsesBody::new(body)?;
         let (response, body) = self
             .send_official_body(endpoint, headers, body, prefer_websocket)

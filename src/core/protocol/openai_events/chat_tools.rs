@@ -13,7 +13,6 @@ impl MapperState {
         &mut self,
         tool: &Value,
         image_routes: Option<&ImageRouteRegistry>,
-        source_item_id: Option<String>,
     ) -> Result<Vec<Bytes>, String> {
         let index = tool.get("index").and_then(Value::as_u64).unwrap_or(0);
         let id = tool
@@ -41,14 +40,13 @@ impl MapperState {
             }
         }
         let key = self.openai_tool_keys_by_index[&index];
-        self.stream_chat_tool(key, image_routes, source_item_id)
+        self.stream_chat_tool(key, image_routes)
     }
 
     fn stream_chat_tool(
         &mut self,
         key: u64,
         image_routes: Option<&ImageRouteRegistry>,
-        source_item_id: Option<String>,
     ) -> Result<Vec<Bytes>, String> {
         let mut events = Vec::new();
         let block = &self.tools[&key];
@@ -61,13 +59,11 @@ impl MapperState {
             let name = name.to_owned();
             events.extend(self.finish_text(AssistantMessagePhase::Commentary));
             let output_index = self.output.len();
-            let item_id = source_item_id.unwrap_or_else(|| {
-                format!(
-                    "{}_{}",
-                    self.tool_names.item_id_prefix(&name),
-                    Uuid::new_v4().simple()
-                )
-            });
+            let item_id = format!(
+                "{}_{}",
+                self.tool_names.item_id_prefix(&name),
+                Uuid::new_v4().simple()
+            );
             let mut item = json!({"id":item_id,"call_id":id,"status":"in_progress"});
             if self.tool_names.is_custom(&name) {
                 item["type"] = json!("custom_tool_call");

@@ -129,7 +129,7 @@ where
                 if let Some(tool_calls) = delta.get("tool_calls").and_then(Value::as_array) {
                     pending.extend(state.finish_chat_reasoning());
                     for tool_call in tool_calls {
-                        match state.chat_tool_delta(tool_call, image_routes.as_ref(), None) {
+                        match state.chat_tool_delta(tool_call, image_routes.as_ref()) {
                             Ok(events) => pending.extend(events),
                             Err(error) => {
                                 if let Some(combined) = coalesce_events(&mut pending) { yield Ok(combined); }

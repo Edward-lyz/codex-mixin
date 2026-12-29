@@ -50,56 +50,124 @@ fn paired_id(body: &Value, name: &str, result: &str) -> String {
     id.to_owned()
 }
 
-#[tokio::test]
-async fn portable_call_ids_survive_gemini_checkpoint_and_switch_back() {
-    let sig = base64::engine::general_purpose::STANDARD.encode([0xfb; 915]);
-    let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
-    let state = (seen.clone(), sig.clone());
-    let app = Router::new().fallback(post(move |Json(body): Json<Value>| {
-        let (seen, sig) = state.clone();
+struct SignedGateway {
+    url: String,
+    signature: String,
+    gemini: Arc<Mutex<Vec<Value>>>,
+    official: Arc<Mutex<Vec<Value>>>,
+    ingress: Arc<Mutex<Vec<Value>>>,
+    _home: tempfile::TempDir,
+    _db: tempfile::TempDir,
+}
+
+fn original_gemini_pair(body: &Value, signature: &str) -> bool {
+    let parts = || {
+        body["contents"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|c| c["parts"].as_array().into_iter().flatten())
+    };
+    parts().any(|p| p["functionCall"]["id"] == "g123" && p["thoughtSignature"] == signature)
+        && parts().any(|p| p["functionResponse"]["id"] == "g123")
+}
+
+async fn signed_gateway() -> SignedGateway {
+    let signature = base64::engine::general_purpose::STANDARD.encode([0xfb; 915]);
+    let gemini = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let state = (gemini.clone(), signature.clone());
+    let handler = move |Json(body): Json<Value>| {
+        let (seen, signature) = state.clone();
         async move {
-            let first = { let mut reqs = seen.lock().unwrap(); reqs.push(body); reqs.len() == 1 };
-            let part = if first {
-                json!({"functionCall":{"id":"g123","name":"inspect","args":{}},"thoughtSignature":sig})
-            } else { json!({"text":"resumed"}) };
+            seen.lock().unwrap().push(body.clone());
+            let has_result = body["contents"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|c| c["parts"].as_array().into_iter().flatten())
+                .any(|part| part.get("functionResponse").is_some());
+            let part = if !has_result {
+                json!({"functionCall":{"id":"g123","name":"inspect","args":{}},"thoughtSignature":signature})
+            } else if original_gemini_pair(&body, &signature) {
+                json!({"text":"resumed"})
+            } else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    "Gemini needs its original function id and signature",
+                )
+                    .into_response();
+            };
             let data = json!({"candidates":[{"content":{"role":"model","parts":[part]},"finishReason":"STOP"}]});
-            ([(header::CONTENT_TYPE,"text/event-stream")],format!("data: {data}\n\n"))
+            (
+                [(header::CONTENT_TYPE, "text/event-stream")],
+                format!("data: {data}\n\n"),
+            )
+                .into_response()
         }
-    }));
-    let mut gemini = ProviderPreset::Custom.create("gg", "fixture");
-    gemini.base_url = spawn_router(app).await;
-    gemini.api_path = "/v1beta/models/{model}:streamGenerateContent".into();
-    gemini.protocol = ProviderProtocol::GoogleGemini;
-    gemini.cached_models = vec![ProviderModel {
+    };
+    let app = Router::new().fallback(post(handler));
+    let mut provider = ProviderPreset::Custom.create("gg", "fixture");
+    provider.base_url = spawn_router(app).await;
+    provider.protocol = ProviderProtocol::GoogleGemini;
+    provider.api_path = "/v1beta/models/{model}:streamGenerateContent".into();
+    provider.cached_models = vec![ProviderModel {
         id: "gemini-test".into(),
         ..Default::default()
     }];
-    gemini.selected_models = vec!["gemini-test".into()];
-    let (mut config, official, _, _home) = mock_official_gateway_config(
+    provider.selected_models = vec!["gemini-test".into()];
+    let (mut config, official, _, home) = mock_official_gateway_config(
         OfficialWebSocketBehavior::Persistent,
         Duration::from_secs(5),
     )
     .await;
-    let mut compatible = ProviderPreset::Custom.create("compatible", "fixture");
-    compatible.base_url = config
-        .official_responses_url
-        .strip_suffix("/v1/responses")
-        .unwrap()
-        .into();
-    compatible.protocol = ProviderProtocol::OpenAiResponses;
-    compatible.api_path = "/v1/responses".into();
-    compatible.cached_models = vec![ProviderModel {
-        id: "fixture".into(),
-        ..Default::default()
-    }];
-    compatible.selected_models = vec!["fixture".into()];
-    config.providers.extend([gemini, compatible]);
+    config.providers.push(provider);
     config.context.enabled = true;
     let db = tempfile::tempdir().unwrap();
-    let gateway = spawn_gateway_with_context(config, &db.path().join("context.db")).await;
+    let state = AppState::with_env_lookup(config, |name| match name {
+        "CODEX_GATEWAY_CONFIG" => Some(db.path().join("config.json").display().to_string()),
+        codex_mixin::context::DATABASE_ENV => {
+            Some(db.path().join("context.db").display().to_string())
+        }
+        _ => None,
+    })
+    .unwrap();
+    let ingress = Arc::new(Mutex::new(Vec::new()));
+    let trace = ingress.clone();
+    let capture = axum::middleware::from_fn(
+        move |req: axum::extract::Request, next: axum::middleware::Next| {
+            let trace = trace.clone();
+            async move {
+                if req.method() != axum::http::Method::POST
+                    || !req.uri().path().starts_with("/v1/responses")
+                {
+                    return next.run(req).await;
+                }
+                let (parts, body) = req.into_parts();
+                let bytes = axum::body::to_bytes(body, 64 * 1024).await.unwrap();
+                trace
+                    .lock()
+                    .unwrap()
+                    .push(serde_json::from_slice(&bytes).unwrap());
+                next.run(axum::extract::Request::from_parts(parts, Body::from(bytes)))
+                    .await
+            }
+        },
+    );
+    let url = spawn_router(router(state).layer(capture)).await;
+    SignedGateway {
+        url,
+        signature,
+        gemini,
+        official,
+        ingress,
+        _home: home,
+        _db: db,
+    }
+}
+
+async fn signed_history(gateway: &str, model: &str, session: Option<&str>) -> Value {
     let opening = message("inspect the fixture");
-    let session = Some("gemini-call-id-context");
-    let stream = post_history(&gateway,"",session,&json!({"model":"gemini-test-gg","stream":true,"input":[opening],
+    let stream=post_history(gateway,"",session,&json!({"model":model,"stream":true,"input":[opening],
         "tools":[{"type":"function","name":"inspect","parameters":{"type":"object","properties":{}}}]})).await;
     let item = stream
         .lines()
@@ -110,57 +178,35 @@ async fn portable_call_ids_survive_gemini_checkpoint_and_switch_back() {
         .clone();
     let signed = item["call_id"].as_str().unwrap();
     assert_eq!(signed.len(), 1235);
-    let history = json!([
+    json!([
         opening,
         item,
         output(signed, "fixture-result"),
         message("switch models")
-    ]);
-    post_history(
-        &gateway,
-        "",
-        None,
-        &json!({"model":"fixture-compatible","stream":true,"input":history}),
-    )
-    .await;
-    {
-        let log = official.lock().unwrap();
-        let wire = log.last().unwrap();
-        paired_id(wire, "inspect", "fixture-result");
-        assert!(!wire.to_string().contains("_ts_gemini_"));
-    }
-    let mut reused = history.clone();
-    let unrelated = "provider_ts_gemini_QQ";
-    reused[1]["call_id"] = json!(unrelated);
-    reused[2]["call_id"] = json!(unrelated);
-    post_history(
-        &gateway,
-        "",
-        None,
-        &json!({"model":"fixture-compatible","stream":true,"input":reused}),
-    )
-    .await;
-    {
-        let log = official.lock().unwrap();
-        let wire = log.last().unwrap();
-        assert_eq!(wire["input"][1]["call_id"], unrelated);
-        assert_eq!(wire["input"][2]["call_id"], unrelated);
-    }
+    ])
+}
+
+#[tokio::test]
+async fn portable_call_ids_survive_gemini_checkpoint_and_switch_back() {
+    let b = signed_gateway().await;
+    let session = Some("gemini-call-id-context");
+    let history = signed_history(&b.url, "gemini-test-gg", session).await;
     let mut legacy = history.clone();
     legacy[1].as_object_mut().unwrap().remove("id");
     post_history(
-        &gateway,
+        &b.url,
         "/compact",
         None,
         &json!({"model":"gpt-5.5","input":legacy}),
     )
     .await;
-    {
-        let log = official.lock().unwrap();
-        paired_id(log.last().unwrap(), "inspect", "fixture-result");
-    }
+    paired_id(
+        b.official.lock().unwrap().last().unwrap(),
+        "inspect",
+        "fixture-result",
+    );
     let cp = post_history(
-        &gateway,
+        &b.url,
         "/compact",
         session,
         &json!({"model":"gemini-test-gg","input":history}),
@@ -169,31 +215,88 @@ async fn portable_call_ids_survive_gemini_checkpoint_and_switch_back() {
     let checkpoint = serde_json::from_str::<Value>(&cp).unwrap()["output"][0].clone();
     assert_eq!(checkpoint["type"], "compaction");
     let mut turn = json!({"model":"gpt-5.5","stream":true,"input":[checkpoint,message("continue from checkpoint")]});
-    let answer = post_history(&gateway, "", session, &turn).await;
-    assert!(answer.contains("response.completed"), "{answer}");
+    assert!(
+        post_history(&b.url, "", session, &turn)
+            .await
+            .contains("response.completed")
+    );
     {
-        let requests = official.lock().unwrap();
-        let sent = requests.last().unwrap();
-        paired_id(sent, "inspect", "fixture-result");
-        assert!(!sent.to_string().contains("_ts_gemini_"));
-        assert!(!sent.to_string().contains(&sig));
+        let log = b.official.lock().unwrap();
+        let wire = log.last().unwrap();
+        paired_id(wire, "inspect", "fixture-result");
+        assert!(!wire.to_string().contains("_ts_gemini_"));
+        assert!(!wire.to_string().contains(&b.signature));
     }
     turn["model"] = json!("gemini-test-gg");
-    let resumed = post_history(&gateway, "", session, &turn).await;
-    assert!(resumed.contains("resumed"), "{resumed}");
-    let requests = seen.lock().unwrap();
-    let parts: Vec<_> = requests.last().unwrap()["contents"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .flat_map(|c| c["parts"].as_array().unwrap())
+    assert!(
+        post_history(&b.url, "", session, &turn)
+            .await
+            .contains("resumed")
+    );
+    assert!(original_gemini_pair(
+        b.gemini.lock().unwrap().last().unwrap(),
+        &b.signature
+    ));
+}
+
+// A treats B as an ordinary compatible provider; only B knows the final protocol.
+async fn chained_tool_turn(final_model: &str) -> (SignedGateway, Value) {
+    let b = signed_gateway().await;
+    let mut provider = ProviderPreset::Custom.create("bridge", "gateway-key");
+    provider.protocol = ProviderProtocol::OpenAiResponses;
+    provider.api_path = "/v1/responses".into();
+    provider.base_url = b.url.clone();
+    provider.cached_models = ["gemini-test-gg", "gpt-5.5"]
+        .into_iter()
+        .map(|id| ProviderModel {
+            id: id.into(),
+            ..Default::default()
+        })
         .collect();
-    let replay = parts
-        .iter()
-        .find(|p| p["functionCall"]["id"] == "g123")
-        .expect("original Gemini ID");
-    assert_eq!(replay["thoughtSignature"], sig);
-    assert!(parts.iter().any(|p| p["functionResponse"]["id"] == "g123"));
+    provider.selected_models = vec!["gemini-test-gg".into(), "gpt-5.5".into()];
+    let a = spawn_gateway_with_config(GatewayConfig {
+        providers: vec![provider],
+        ..test_config(b.url.clone())
+    })
+    .await;
+    let history = signed_history(&a, "gemini-test-gg-bridge", None).await;
+    let reply = post_history(
+        &a,
+        "",
+        None,
+        &json!({"model":format!("{final_model}-bridge"),"stream":true,"input":history}),
+    )
+    .await;
+    assert!(reply.contains("response.completed"), "{reply}");
+    {
+        let ingress = b.ingress.lock().unwrap();
+        assert_eq!(
+            ingress.last().unwrap()["input"],
+            history,
+            "A must send B its original tool call and output"
+        );
+    }
+    (b, history)
+}
+
+#[tokio::test]
+async fn portable_call_ids_through_two_gateways_keep_the_issuing_gemini_id() {
+    let (b, _) = chained_tool_turn("gemini-test-gg").await;
+    assert!(original_gemini_pair(
+        b.gemini.lock().unwrap().last().unwrap(),
+        &b.signature
+    ));
+    assert!(b.official.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn portable_call_ids_through_two_gateways_shorten_only_at_the_final_official_hop() {
+    let (b, history) = chained_tool_turn("gpt-5.5").await;
+    let requests = b.official.lock().unwrap();
+    let wire = requests.last().unwrap();
+    paired_id(wire, "inspect", "fixture-result");
+    assert_ne!(wire["input"][1]["call_id"], history[1]["call_id"]);
+    assert!(!wire.to_string().contains("_ts_gemini_"));
 }
 
 #[tokio::test]
@@ -295,25 +398,59 @@ async fn portable_call_ids_preserve_ids_issued_by_the_compatible_provider() {
     let signed_looking = owned[0].clone();
     let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
     let state = (requests.clone(), owned.clone());
-    let app = Router::new().fallback(post(move |Json(body):Json<Value>| {
-        let (seen,owned) = state.clone();
+    let handler = move |Json(body): Json<Value>| {
+        let (seen, owned) = state.clone();
         async move {
-            let first = { let mut seen=seen.lock().unwrap(); seen.push(body.clone()); seen.len()==1 };
-            let calls: Vec<_> = if first { owned.iter().enumerate().map(|(i,id)| {
-                let mut item=call(id,&format!("native_{i}")); item["status"]=json!("completed"); item
-            }).collect() } else { vec![] };
-            let output=if first { calls.clone() } else { vec![json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"native results accepted"}]})] };
-            if !first && body["input"].as_array().unwrap().iter().filter(|i| i["type"]=="function_call_output")
-                .any(|i| !owned.iter().any(|id| i["call_id"].as_str()==Some(id))) {
-                return (StatusCode::BAD_REQUEST,"unmatched native tool result").into_response();
+            let first = {
+                let mut seen = seen.lock().unwrap();
+                seen.push(body.clone());
+                seen.len() == 1
+            };
+            let calls: Vec<_> = if first {
+                owned
+                    .iter()
+                    .enumerate()
+                    .map(|(i, id)| {
+                        let mut item = call(id, &format!("native_{i}"));
+                        item["status"] = json!("completed");
+                        item
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if !first
+                && body["input"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|item| item["type"] == "function_call_output")
+                    .any(|item| !owned.iter().any(|id| item["call_id"].as_str() == Some(id)))
+            {
+                return (StatusCode::BAD_REQUEST, "unmatched native tool result").into_response();
             }
-            let response=json!({"id":"resp_provider","object":"response","status":"completed","model":"fixture","output":output});
-            let mut frames=String::new();
-            for (index,item) in calls.iter().enumerate() { frames.push_str(&format!("event: response.output_item.done\ndata: {}\n\n",json!({"type":"response.output_item.done","output_index":index,"item":item}))); }
-            frames.push_str(&format!("event: response.completed\ndata: {}\n\n",json!({"type":"response.completed","response":response})));
-            ([(header::CONTENT_TYPE,"text/event-stream")],frames).into_response()
+            let output = if first {
+                calls.clone()
+            } else {
+                vec![
+                    json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"native results accepted"}]}),
+                ]
+            };
+            let response = json!({"id":"resp_provider","object":"response","status":"completed","model":"fixture","output":output});
+            let mut frames = String::new();
+            for (index, item) in calls.iter().enumerate() {
+                let event =
+                    json!({"type":"response.output_item.done","output_index":index,"item":item});
+                frames.push_str(&format!(
+                    "event: response.output_item.done\ndata: {event}\n\n"
+                ));
+            }
+            let done = json!({"type":"response.completed","response":response});
+            frames.push_str(&format!("event: response.completed\ndata: {done}\n\n"));
+            ([(header::CONTENT_TYPE, "text/event-stream")], frames).into_response()
         }
-    }));
+    };
+    let app = Router::new().fallback(post(handler));
     let mut config = test_config(spawn_router(app).await);
     let provider = &mut config.providers[0];
     provider.protocol = ProviderProtocol::OpenAiResponses;
@@ -336,8 +473,7 @@ async fn portable_call_ids_preserve_ids_issued_by_the_compatible_provider() {
         .map(|v| v["item"].clone())
         .collect();
     assert_eq!(calls.len(), 3);
-    // Clients may omit the optional Responses item ID; call_id is still the
-    // provider's actual reference. A copied or mismatched item ID is not proof.
+    // Clients may omit the optional item ID; the provider still owns its call_id.
     calls[0].as_object_mut().unwrap().remove("id");
     let mut input = vec![initial];
     input.extend(calls.clone());
@@ -356,7 +492,7 @@ async fn portable_call_ids_preserve_ids_issued_by_the_compatible_provider() {
         let seen = requests.lock().unwrap();
         assert_eq!(seen[1]["input"], json!(input));
     }
-    // There is no call item available to prove origin for an incremental result.
+    // A result-only delta references the same native call without its call item.
     post_history(
         &gateway,
         "",

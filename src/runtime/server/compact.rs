@@ -653,7 +653,7 @@ async fn forward_official_compact(
         std::sync::Arc::make_mut(&mut transport).budget = budget;
     }
     let mut body = body;
-    crate::protocol::call_ids::Projection::apply(&mut body, None, true);
+    crate::protocol::call_ids::Projection::apply(&mut body, None);
     let upstream = transport.send_json(request, body, None).await?;
     let status = upstream.status();
     let content_type = upstream
