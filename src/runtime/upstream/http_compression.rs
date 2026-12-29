@@ -30,7 +30,12 @@ impl UpstreamAccess {
         let mut endpoint = base.url().clone();
         endpoint.set_query(None);
         endpoint.set_fragment(None);
-        let support = self.gzip_support.lock().await.get(&endpoint).copied();
+        let support = if crate::provider::tunnel::is_tunnel(endpoint.as_str()) {
+            // Tunnel v2 negotiates its own compression inside H2. Skip both gzip and OPTIONS.
+            Some(false)
+        } else {
+            self.gzip_support.lock().await.get(&endpoint).copied()
+        };
         let (prepared, value) =
             prepare_json_body(value, support != Some(false), aws.is_some()).await?;
         drop(value);
@@ -53,7 +58,12 @@ impl UpstreamAccess {
         let mut endpoint = base.url().clone();
         endpoint.set_query(None);
         endpoint.set_fragment(None);
-        let support = self.gzip_support.lock().await.get(&endpoint).copied();
+        let support = if crate::provider::tunnel::is_tunnel(endpoint.as_str()) {
+            // Tunnel v2 negotiates its own compression inside H2. Skip both gzip and OPTIONS.
+            Some(false)
+        } else {
+            self.gzip_support.lock().await.get(&endpoint).copied()
+        };
         let (prepared, value) =
             prepare_json_body(value, support != Some(false), aws.is_some()).await?;
         let response = self

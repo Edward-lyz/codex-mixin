@@ -11,6 +11,7 @@ use tokio::sync::OnceCell;
 use super::*;
 use crate::config::devices;
 use crate::gateway_access::bearer_token;
+use crate::provider::tunnel::codec;
 
 pub(super) use crate::gateway_access::DEVICE_HEADER;
 #[derive(Clone)]
@@ -131,6 +132,45 @@ struct RemoteState {
     started: Instant,
 }
 
+impl RemoteState {
+    fn revision(&self, scope: &str) -> String {
+        // A router swap invalidates immediately. The time bucket also
+        // catches external price/capability changes without a config edit.
+        format!(
+            "W/\"{}-{}-{}\"",
+            self.generation,
+            scope,
+            self.started.elapsed().as_secs()
+                / crate::provider::PROVIDER_MODEL_REFRESH_INTERVAL.as_secs()
+        )
+    }
+}
+
+async fn tunnel_metadata(
+    request: &mut Request,
+    device: &str,
+    restricted: bool,
+) -> Result<Option<codec::Stamp>, StatusCode> {
+    let Some(history) = request.extensions_mut().remove::<codec::History>() else {
+        return Ok(None);
+    };
+    let ack = history.decode(request, device).await?;
+    let revision = request
+        .extensions()
+        .get::<Arc<RemoteState>>()
+        .and_then(|remote| {
+            remote
+                .revision(if restricted { device } else { "" })
+                .parse()
+                .ok()
+        });
+    Ok(Some(codec::Stamp {
+        ack,
+        revision,
+        missed: false,
+    }))
+}
+
 pub(super) fn routes(read: QuotaReader, state: &AppState) -> Router<AppState> {
     let devices = Router::new()
         .route("/v1/models", get(models))
@@ -245,6 +285,19 @@ pub(super) async fn authorize(
         access = refresh_budgets(&state.config, read, access).await?;
     }
     let device = access.id.clone();
+    let stamp = match tunnel_metadata(&mut request, &device, !access.limits.unrestricted()).await {
+        Ok(stamp) => stamp,
+        Err(status) => {
+            let mut response = status.into_response();
+            if status == StatusCode::PRECONDITION_REQUIRED {
+                response.extensions_mut().insert(codec::Stamp {
+                    missed: true,
+                    ..Default::default()
+                });
+            }
+            return Ok(response);
+        }
+    };
     request.extensions_mut().insert(GrantOwner(device.clone()));
     if !access.limits.unrestricted() {
         request.extensions_mut().insert(Arc::new(access));
@@ -288,6 +341,9 @@ pub(super) async fn authorize(
         device.parse().map_err(|_| GatewayError::Unauthorized)?,
     );
     let mut response = next.run(request).await;
+    if let Some(stamp) = stamp {
+        response.extensions_mut().insert(stamp);
+    }
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         axum::http::HeaderValue::from_static("no-store"),
@@ -404,15 +460,7 @@ async fn models(
     headers: HeaderMap,
     Extension(remote): Extension<Arc<RemoteState>>,
 ) -> Result<Response, GatewayError> {
-    // A live config swap replaces the entire router. Periodically re-read
-    // external price/capability caches even when the config has not changed.
-    let tag = format!(
-        "W/\"{}-{}-{}\"",
-        remote.generation,
-        state.gateway.access.as_ref().map_or("", |a| a.id.as_str()),
-        remote.started.elapsed().as_secs()
-            / crate::provider::PROVIDER_MODEL_REFRESH_INTERVAL.as_secs()
-    );
+    let tag = remote.revision(state.gateway.access.as_ref().map_or("", |a| a.id.as_str()));
     if headers
         .get(header::IF_NONE_MATCH)
         .is_some_and(|known| known == tag.as_str())

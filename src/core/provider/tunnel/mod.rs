@@ -4,7 +4,6 @@ use super::websocket_proxy::{FirstHop, WebSocketProxy};
 use anyhow::{Context, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use bytes::Bytes;
-use futures_util::{SinkExt, StreamExt, TryStreamExt, future::ready};
 use hyper::client::conn::http2::SendRequest;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName};
@@ -16,18 +15,20 @@ use std::{
     time::Duration,
 };
 use tokio::{net::TcpStream, sync::Mutex};
-use tokio_tungstenite_proxy::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
-use tokio_util::io::{CopyToBytes, SinkWriter, StreamReader};
+use tokio_tungstenite_proxy::{
+    MaybeTlsStream, WebSocketStream, tungstenite::protocol::WebSocketConfig,
+};
 
 pub(crate) const COMMUNITY: &str = "https://mixin.edwardlyz.top/_mixin";
 pub(crate) const LINK: &str = "mixin+e2e://mixin.edwardlyz.top/";
 // Negotiated only inside the authenticated, pinned HTTP/2 session. Older
 // publishers ignore this header and reply with an ordinary conditional GET.
 pub(crate) const WATCH: &str = "x-mixin-catalog-watch";
-pub(crate) const IDLE: Duration = Duration::from_secs(600);
+// Keep the H2 connection warm over a 40-minute interactive session.
+pub(crate) const IDLE: Duration = Duration::from_secs(2400);
 // Activity is just a wake-up hint. Bound the queue to one connection's
 // maximum H2 fan-out. Keep no requests, grants or conversation data.
-pub(crate) static ACTIVITY: LazyLock<tokio::sync::broadcast::Sender<String>> =
+pub(crate) static ACTIVITY: LazyLock<tokio::sync::broadcast::Sender<Activity>> =
     LazyLock::new(|| tokio::sync::broadcast::channel(32).0);
 
 #[derive(Debug, thiserror::Error)]
@@ -106,9 +107,6 @@ impl Identity {
         cfg.alpn_protocols = vec![b"h2".to_vec()];
         Ok(tokio_rustls::TlsAcceptor::from(Arc::new(cfg)))
     }
-    pub(crate) fn certificate(&self) -> Bytes {
-        Bytes::copy_from_slice(&self.certificate)
-    }
 }
 
 pub(crate) type Socket = WebSocketStream<MaybeTlsStream<FirstHop>>;
@@ -181,7 +179,7 @@ pub(crate) async fn socket(path: &str) -> anyhow::Result<Socket> {
     if let Ok(port) = std::env::var("MIXIN_LOCAL_WORKER_PORT") {
         url = url::Url::parse(&format!("ws://127.0.0.1:{}/_mixin", port.parse::<u16>()?))?;
     }
-    url.set_path(&format!("/_mixin/{path}"));
+    url.set_path(&format!("/_mixin/v2/{path}"));
     let host = url.host_str().context("relay host")?;
     let port = url.port_or_known_default().context("relay port")?;
     let outer = rustls::ClientConfig::builder_with_provider(Arc::new(
@@ -202,11 +200,21 @@ pub(crate) async fn socket(path: &str) -> anyhow::Result<Socket> {
     } else {
         FirstHop::Left(TcpStream::connect((host, port)).await?)
     };
+    // The DO prepends the DATA opcode and a big-endian u16 to client frames.
+    let limit = if path.starts_with("host/") {
+        FRAME + 3
+    } else {
+        FRAME
+    };
     let connector = tokio_tungstenite_proxy::Connector::Rustls(outer);
     let (socket, _) = tokio_tungstenite_proxy::client_async_tls_with_config(
         url.as_str(),
         tcp,
-        None,
+        Some(
+            WebSocketConfig::default()
+                .max_message_size(Some(limit))
+                .max_frame_size(Some(limit)),
+        ),
         Some(connector),
     )
     .await
@@ -227,120 +235,242 @@ pub(crate) async fn socket(path: &str) -> anyhow::Result<Socket> {
     Ok(socket)
 }
 
-pub(crate) fn pipe(
-    socket: Socket,
-) -> impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {
-    let (tx, rx) = socket.split();
-    let rx = rx
-        .try_filter_map(|msg| {
-            ready(Ok(match msg {
-                Message::Binary(data) => Some(data),
-                _ => None,
-            }))
-        })
-        .map_err(io::Error::other);
-    let tx = tx
-        .sink_map_err(io::Error::other)
-        .with(|data: Bytes| ready(Ok::<_, io::Error>(Message::Binary(data))));
-    tokio::io::join(StreamReader::new(rx), SinkWriter::new(CopyToBytes::new(tx)))
+pub(crate) mod codec;
+pub(crate) mod events;
+pub(crate) mod queue;
+use futures_util::{SinkExt, StreamExt, TryStreamExt};
+use queue::{Budget, Queue, Writer};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use tokio::{sync::OnceCell, time::Instant};
+use tokio_tungstenite_proxy::tungstenite::Message;
+use tokio_util::{io::StreamReader, task::AbortOnDropHandle};
+
+// V2 wire ceiling. One H2 frame is the bulk send threshold; this amortizes
+// Worker invocations without waiting for a full MiB of application data.
+pub(crate) const FRAME: usize = 1 << 20;
+pub(crate) const BULK: usize = 256 * 1024;
+// Several in-flight turns fit in one round trip on high-latency relay paths.
+pub(crate) const STREAM_WINDOW: u32 = 4 * FRAME as u32;
+pub(crate) const CONNECTION_WINDOW: u32 = 2 * STREAM_WINDOW;
+// Bound untrusted WebSocket registration and TLS handshakes alike.
+pub(crate) const HANDSHAKE: Duration = Duration::from_secs(15);
+pub(crate) const REV: &str = "x-mixin-catalog-rev";
+pub(crate) type Activity = (String, Option<String>);
+
+#[derive(Debug)]
+struct PinnedCertVerifier {
+    pin: String,
+    algorithms: rustls::crypto::WebPkiSupportedAlgorithms,
+}
+impl ServerCertVerifier for PinnedCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        name: &ServerName<'_>,
+        _: &[u8],
+        _: rustls::pki_types::UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        if fingerprint(end_entity.as_ref()) != self.pin
+            || ServerName::try_from(SERVER_NAME).ok().as_ref() != Some(name)
+        {
+            return Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::ApplicationVerificationFailure,
+            ));
+        }
+        Ok(ServerCertVerified::assertion())
+    }
+    fn verify_tls12_signature(
+        &self,
+        _: &[u8],
+        _: &CertificateDer<'_>,
+        _: &rustls::DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::General("relay requires TLS 1.3".into()))
+    }
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algorithms)
+    }
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.algorithms.supported_schemes()
+    }
+}
+
+fn pipe(socket: Socket) -> impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {
+    let (mut tx, mut rx) = socket.split();
+    let budget = Arc::new(Budget::default());
+    let queue = Queue::new(budget.clone());
+    let writer = Writer::new(queue.clone());
+    let mut sending = AbortOnDropHandle::new(tokio::spawn(async move {
+        loop {
+            if let Some(deadline) = queue.deadline() {
+                if deadline <= Instant::now() {
+                    if let Err(error) = tx.send(Message::Binary(queue.take(FRAME))).await {
+                        queue.close();
+                        return io::Error::other(error);
+                    }
+                    continue;
+                }
+                tokio::select! {
+                    _ = budget.wake.notified() => (),
+                    _ = tokio::time::sleep_until(deadline) => (),
+                }
+            } else {
+                budget.wake.notified().await;
+            }
+        }
+    }));
+    let incoming = async_stream::try_stream! {
+        loop {
+            let message = tokio::select! {
+                result = &mut sending => Err(result.unwrap_or_else(io::Error::other)),
+                frame = rx.try_next() => frame.map_err(io::Error::other),
+            }?;
+            match message {
+                Some(Message::Binary(bytes)) if !bytes.is_empty() => yield bytes,
+                Some(Message::Ping(_) | Message::Pong(_)) => continue,
+                Some(Message::Close(_)) | None => break,
+                _ => Err(io::Error::other("invalid client relay frame"))?,
+            }
+        }
+    };
+    let read: std::pin::Pin<Box<dyn futures_util::Stream<Item = io::Result<Bytes>> + Send>> =
+        Box::pin(incoming);
+    tokio::io::join(StreamReader::new(read), writer)
 }
 
 type Sender = SendRequest<reqwest::Body>;
+#[derive(Clone)]
+struct Live {
+    sender: Sender,
+    history: codec::History,
+}
 #[derive(Default)]
 struct Channel {
-    live: Option<(Sender, tokio::time::Instant)>,
-    retry: Option<tokio::time::Instant>,
+    live: Arc<OnceCell<Live>>,
+    retry: Option<Instant>,
+    last: Option<Instant>,
 }
 type Session = Arc<Mutex<Channel>>;
-// Reuse a multiplexed encrypted session for discovery, quotas and inference.
-// Clone the per-host lock before doing I/O so unrelated hosts do not block.
 static SESSIONS: LazyLock<Mutex<HashMap<String, Session>>> = LazyLock::new(Default::default);
 
-async fn channel(pin: &str) -> anyhow::Result<Sender> {
+async fn channel(pin: &str) -> anyhow::Result<Live> {
     let slot = {
         let mut sessions = SESSIONS.lock().await;
         sessions.retain(|_, s| {
             Arc::strong_count(s) > 1
                 || s.try_lock().is_ok_and(|cached| {
-                    cached
-                        .retry
-                        .is_some_and(|end| end > tokio::time::Instant::now())
-                        || cached
-                            .live
-                            .as_ref()
-                            .is_some_and(|(sender, _)| !sender.is_closed())
+                    cached.retry.is_some_and(|end| end > Instant::now())
+                        || cached.live.initialized()
                 })
         });
         sessions.entry(pin.to_owned()).or_default().clone()
     };
-    let mut cached = slot.lock().await;
-    if let Some((sender, last)) = cached.live.as_mut().filter(|(s, _)| !s.is_closed()) {
-        *last = tokio::time::Instant::now();
-        return Ok(sender.clone());
-    }
-    if let Some(end) = cached.retry
-        && let Some(remaining) = end.checked_duration_since(tokio::time::Instant::now())
-    {
-        return Err(BudgetPause(remaining.as_secs().max(1)).into());
-    }
-    let mut ws = socket(&format!("client/{pin}"))
-        .await
-        .inspect_err(|error| {
-            if let Some(pause) = error.downcast_ref::<BudgetPause>() {
-                cached.retry = Some(tokio::time::Instant::now() + Duration::from_secs(pause.0));
-            }
-        })?;
-    let Some(Message::Binary(der)) = ws.try_next().await? else {
-        anyhow::bail!("publisher unavailable")
+    let cell = {
+        let mut cached = slot.lock().await;
+        if let Some(end) = cached.retry
+            && let Some(remaining) = end.checked_duration_since(Instant::now())
+        {
+            return Err(BudgetPause(remaining.as_secs().max(1)).into());
+        }
+        if cached
+            .live
+            .get()
+            .is_some_and(|live| live.sender.is_closed())
+        {
+            cached.live = Arc::default();
+        }
+        cached.last = Some(Instant::now());
+        cached.live.clone()
     };
-    // The relay may replace any packet. Check the out-of-band pin before the
-    // normal WebPKI chain, name, time and TLS proof-of-possession checks.
-    ensure!(
-        fingerprint(&der) == pin,
-        "publisher certificate does not match the invitation"
-    );
-    let mut roots = rustls::RootCertStore::empty();
-    roots.add(CertificateDer::from(der.to_vec()))?;
-    let mut cfg = rustls::ClientConfig::builder_with_provider(hybrid_provider())
+    // OnceCell coordinates concurrent first requests without holding the
+    // pool or the session mutex during either WebSocket or TLS negotiation.
+    let live = cell
+        .get_or_try_init(|| async {
+            let ws = match socket(&format!("client/{pin}")).await {
+                Ok(ws) => ws,
+                Err(error) => {
+                    if let Some(pause) = error.downcast_ref::<BudgetPause>() {
+                        slot.lock().await.retry =
+                            Some(Instant::now() + Duration::from_secs(pause.0));
+                    }
+                    return Err(error);
+                }
+            };
+            connect(pin, ws, &slot, &cell).await
+        })
+        .await?;
+    Ok(live.clone())
+}
+
+async fn connect(
+    pin: &str,
+    ws: Socket,
+    slot: &Session,
+    cell: &Arc<OnceCell<Live>>,
+) -> anyhow::Result<Live> {
+    let provider = hybrid_provider();
+    let verifier = PinnedCertVerifier {
+        pin: pin.to_owned(),
+        algorithms: provider.signature_verification_algorithms,
+    };
+    let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?
-        .with_root_certificates(roots)
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(verifier))
         .with_no_client_auth();
     cfg.alpn_protocols = vec![b"h2".to_vec()];
     let tls = tokio_rustls::TlsConnector::from(Arc::new(cfg))
         .connect(ServerName::try_from(SERVER_NAME)?, pipe(ws))
         .await?;
     verify_session(tls.get_ref().1)?;
-    let (sender, connection) =
-        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls)).await?;
+    let (sender, connection) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+        .initial_stream_window_size(STREAM_WINDOW)
+        .initial_connection_window_size(CONNECTION_WINDOW)
+        .max_frame_size(BULK as u32)
+        .handshake(TokioIo::new(tls))
+        .await?;
+    let weak = Arc::downgrade(slot);
+    let current = Arc::downgrade(cell);
     tokio::spawn(async move {
-        let _ = connection.await;
-    });
-    let now = tokio::time::Instant::now();
-    cached.live = Some((sender.clone(), now));
-    cached.retry = None;
-    // Do not leave a socket subscribed indefinitely after a provider is removed.
-    // Dropping the pool's handle still permits active response bodies to finish.
-    let weak = Arc::downgrade(&slot);
-    tokio::spawn(async move {
-        // Sessions stay warm across nearby turns without a network keepalive.
-        loop {
-            tokio::time::sleep(IDLE).await;
-            let Some(slot) = weak.upgrade() else { break };
-            let mut session = slot.lock().await;
-            let Some((sender, last)) = session.live.as_ref() else {
-                break;
+        tokio::pin!(connection);
+        let mut deadline = Instant::now() + IDLE;
+        let completed = loop {
+            let closed = tokio::select! {
+                _ = &mut connection => true,
+                _ = tokio::time::sleep_until(deadline) => false,
             };
-            if sender.is_closed() || last.elapsed() >= IDLE {
-                session.live.take();
-                break;
+            let Some(slot) = weak.upgrade() else {
+                break closed;
+            };
+            let mut cached = slot.lock().await;
+            if !current.ptr_eq(&Arc::downgrade(&cached.live)) {
+                break closed;
             }
+            deadline = cached.last.unwrap_or_else(Instant::now) + IDLE;
+            if closed || deadline <= Instant::now() {
+                cached.live = Arc::default();
+                break closed;
+            }
+        };
+        // Dropping the pool entry permits active response streams to finish.
+        if !completed {
+            let _ = connection.await;
         }
     });
-    Ok(sender)
+    Ok(Live {
+        sender,
+        history: codec::History::default(),
+    })
 }
 
 pub(crate) async fn execute(
-    mut request: reqwest::Request,
+    request: reqwest::Request,
     timeout: Duration,
 ) -> anyhow::Result<reqwest::Response> {
     let raw = request
@@ -353,52 +483,32 @@ pub(crate) async fn execute(
     ensure!(resource.starts_with("mixin/v1/"), "invalid relay resource");
     let watching =
         resource == "mixin/v1/models" && request.headers().get(WATCH).is_some_and(|v| v == "1");
-    let activity = (!matches!(resource, "mixin/v1/models" | "mixin/v1/pair")
-        && ACTIVITY.receiver_count() > 0)
-        .then(|| pin.to_owned());
-    let uri = format!("https://{SERVER_NAME}/{resource}");
-    let mut sender = tokio::time::timeout(Duration::from_secs(15), channel(pin))
+    let activity =
+        !matches!(resource, "mixin/v1/models" | "mixin/v1/pair") && ACTIVITY.receiver_count() > 0;
+    let pin = pin.to_owned();
+    let uri = format!("https://{SERVER_NAME}/{resource}").parse()?;
+    let live = tokio::time::timeout(HANDSHAKE, channel(&pin))
         .await
         .context("relay handshake timed out")??;
-    let mut inner = hyper::Request::builder()
-        .method(request.method())
-        .uri(uri)
-        .version(hyper::Version::HTTP_2)
-        .body(
-            request
-                .body_mut()
-                .take()
-                .unwrap_or_else(|| reqwest::Body::from(Bytes::new())),
-        )?;
-    *inner.headers_mut() = std::mem::take(request.headers_mut());
-    inner.headers_mut().remove(hyper::header::HOST);
-    inner.headers_mut().remove(hyper::header::ACCEPT_ENCODING);
-    let response = tokio::time::timeout(timeout, async {
-        sender.ready().await?;
-        sender.send_request(inner).await
-    })
-    .await
-    .context("remote gateway timed out")??;
-    if let Some(pin) = activity {
-        let _ = ACTIVITY.send(pin);
+    let mut response = tokio::time::timeout(timeout, codec::send(live, uri, request))
+        .await
+        .context("remote gateway timed out")??;
+    let rev = response.headers_mut().remove(REV);
+    if activity {
+        let _ = ACTIVITY.send((
+            pin,
+            rev.and_then(|value| value.to_str().ok().map(str::to_owned)),
+        ));
     }
     let subscription = watching && response.headers().get(WATCH).is_some_and(|v| v == "1");
-    // An idle peer must not keep a disconnected recipient's stream alive.
     let (parts, body) = response.into_parts();
-    let mut body = axum::body::Body::new(body).into_data_stream();
+    let body = axum::body::Body::new(body);
     if subscription {
-        // The catalog follower owns this stream's idle deadline. Waiting for
-        // one invalidation should never turn into periodic request timeouts.
-        return Ok(hyper::Response::from_parts(parts, reqwest::Body::wrap_stream(body)).into());
+        return Ok(hyper::Response::from_parts(
+            parts,
+            reqwest::Body::wrap_stream(body.into_data_stream()),
+        )
+        .into());
     }
-    let stream = async_stream::stream! {
-        loop {
-            match tokio::time::timeout(timeout,body.next()).await {
-                Ok(Some(chunk))=>yield chunk.map_err(io::Error::other),
-                Ok(None)=>break,
-                Err(error)=>{yield Err(io::Error::other(error)); break;}
-            }
-        }
-    };
-    Ok(hyper::Response::from_parts(parts, reqwest::Body::wrap_stream(stream)).into())
+    codec::receive(parts, body, timeout)
 }

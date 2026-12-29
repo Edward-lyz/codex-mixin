@@ -139,7 +139,12 @@ impl RelayCatalogs {
         });
         for provider in targets {
             self.active.entry(provider.id.clone()).or_insert_with(|| {
-                let task = tokio::spawn(follow_catalog(provider.clone(), updates.clone()));
+                // Subscribe synchronously so a first request cannot race task startup.
+                let task = tokio::spawn(follow_catalog(
+                    provider.clone(),
+                    updates.clone(),
+                    tunnel::ACTIVITY.subscribe(),
+                ));
                 Follower {
                     base: provider.base_url.clone(),
                     credential: provider.auth.api_key.clone(),
@@ -151,12 +156,12 @@ impl RelayCatalogs {
     }
 }
 
-async fn demand(rx: &mut broadcast::Receiver<String>, pin: &str) {
+async fn demand(rx: &mut broadcast::Receiver<tunnel::Activity>, pin: &str) -> Option<String> {
     loop {
         match rx.recv().await {
-            Ok(active) if active == pin => return,
+            Ok((active, rev)) if active == pin => return rev,
             Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
-            Err(broadcast::error::RecvError::Closed) => return,
+            Err(broadcast::error::RecvError::Closed) => return None,
         }
     }
 }
@@ -164,7 +169,7 @@ async fn demand(rx: &mut broadcast::Receiver<String>, pin: &str) {
 async fn wait_for_catalog(
     provider: &crate::provider::ProviderDefinition,
     known: &str,
-    wake: &mut broadcast::Receiver<String>,
+    wake: &mut broadcast::Receiver<tunnel::Activity>,
     pin: &str,
     last_use: &mut tokio::time::Instant,
 ) -> Option<anyhow::Result<bool>> {
@@ -173,18 +178,29 @@ async fn wait_for_catalog(
     loop {
         tokio::select! {
             result = &mut wait => return Some(result),
-            _ = demand(wake, pin) => *last_use = tokio::time::Instant::now(),
+            revision = demand(wake, pin) => {
+                *last_use = tokio::time::Instant::now();
+                if revision.is_some_and(|revision|revision!=known) {
+                    return Some(Ok(true));
+                }
+            },
             _ = tokio::time::sleep_until(*last_use + tunnel::IDLE) => return None,
         }
     }
 }
 
-async fn follow_catalog(provider: crate::provider::ProviderDefinition, updates: mpsc::Sender<()>) {
+async fn follow_catalog(
+    provider: crate::provider::ProviderDefinition,
+    updates: mpsc::Sender<()>,
+    mut wake: broadcast::Receiver<tunnel::Activity>,
+) {
     use tokio::time::Instant;
     let Some(pin) = tunnel::relay_pin(&provider.base_url) else {
         return;
     };
-    let mut wake = tunnel::ACTIVITY.subscribe();
+    // Join and explicit discovery fetch directly. An idle gateway spends
+    // no upgrades on a catalog watcher until a real request completes.
+    demand(&mut wake, pin).await;
     let mut tag = None;
     let mut last_use = Instant::now();
     let legacy_delay = Duration::from_secs(
@@ -195,7 +211,7 @@ async fn follow_catalog(provider: crate::provider::ProviderDefinition, updates: 
             }),
     );
     loop {
-        // Bound startup discovery like LAN discovery. Waiting for a later
+        // Bound active discovery like LAN discovery. Waiting for a later
         // notification must not occupy one of the network permits.
         static READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
         let Ok(permit) = READS.acquire().await else {
@@ -219,11 +235,7 @@ async fn follow_catalog(provider: crate::provider::ProviderDefinition, updates: 
         }
         if let Some(known) = tag.as_deref() {
             match wait_for_catalog(&provider, known, &mut wake, pin, &mut last_use).await {
-                Some(Ok(true)) => {
-                    // Collapse bursts of config saves and bound a noisy peer.
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                    continue;
-                }
+                Some(Ok(true)) => continue,
                 Some(Ok(false)) => next += legacy_delay,
                 Some(Err(error)) => {
                     tracing::debug!(provider_id = %provider.id, %error, "catalog subscription closed");
