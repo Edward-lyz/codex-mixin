@@ -9,6 +9,16 @@ pub(super) struct TextBlock {
     pub(super) annotations: Vec<Value>,
 }
 
+const WEB_SEARCH_CAPTION_PREFIX: &str = "Search results for query:";
+const MAX_CAPTION_HOLD_BYTES: usize = 64;
+
+#[derive(Debug)]
+struct CaptionCandidate {
+    block_index: u64,
+    linked_tool_index: Option<u64>,
+    text: String,
+}
+
 #[derive(Debug)]
 pub(super) struct ThinkingBlock {
     pub(super) output_index: usize,
@@ -72,6 +82,10 @@ pub(super) struct MapperState {
     phase: ResponsePhase,
     pub(super) output: Vec<Value>,
     pub(super) current_text: Option<TextBlock>,
+    caption_candidate: Option<CaptionCandidate>,
+    open_anthropic_text_index: Option<u64>,
+    block_start_caption_ok: bool,
+    pub(super) emitted_non_ws_text: usize,
     pub(super) chat_reasoning: Option<TextBlock>,
     pub(super) thinking: HashMap<u64, ThinkingBlock>,
     pub(super) tools: HashMap<u64, ToolBlock>,
@@ -119,6 +133,10 @@ impl MapperState {
             phase: ResponsePhase::Idle,
             output: Vec::new(),
             current_text: None,
+            caption_candidate: None,
+            open_anthropic_text_index: None,
+            block_start_caption_ok: false,
+            emitted_non_ws_text: 0,
             chat_reasoning: None,
             thinking: HashMap::new(),
             tools: HashMap::new(),
@@ -355,6 +373,48 @@ impl MapperState {
         .unwrap()
     }
 
+    fn open_text_events(&mut self, item_id: &str, output_index: usize, text: &str) -> Vec<Bytes> {
+        #[derive(serde::Serialize)]
+        struct OutputTextDeltaEvent<'a> {
+            #[serde(rename = "type")]
+            kind: &'static str,
+            item_id: &'a str,
+            output_index: usize,
+            content_index: usize,
+            delta: &'a str,
+        }
+        let mut events = vec![
+            encode_event(
+                "response.output_item.added",
+                &json!({"type":"response.output_item.added","output_index":output_index,"item":{"id":item_id,"type":"message","status":"in_progress","role":"assistant","content":[]}}),
+            )
+            .unwrap(),
+            encode_event(
+                "response.content_part.added",
+                &json!({"type":"response.content_part.added","item_id":item_id,"output_index":output_index,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}),
+            )
+            .unwrap(),
+        ];
+        if !text.is_empty()
+            && let Ok(encoded) = encode_event(
+                "response.output_text.delta",
+                &OutputTextDeltaEvent {
+                    kind: "response.output_text.delta",
+                    item_id,
+                    output_index,
+                    content_index: 0,
+                    delta: text,
+                },
+            )
+        {
+            if text.chars().any(|ch| !ch.is_whitespace()) {
+                self.emitted_non_ws_text += 1;
+            }
+            events.push(encoded);
+        }
+        events
+    }
+
     pub(super) fn start_text(&mut self) -> Vec<Bytes> {
         if self.current_text.is_some() {
             return Vec::new();
@@ -367,21 +427,40 @@ impl MapperState {
             text: String::new(),
             annotations: Vec::new(),
         });
-        vec![
-            encode_event(
-                "response.output_item.added",
-                &json!({"type":"response.output_item.added","output_index":output_index,"item":{"id":item_id,"type":"message","status":"in_progress","role":"assistant","content":[]}}),
-            )
-            .unwrap(),
-            encode_event(
-                "response.content_part.added",
-                &json!({"type":"response.content_part.added","item_id":item_id,"output_index":output_index,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}),
-            )
-            .unwrap(),
-        ]
+        self.open_text_events(&item_id, output_index, "")
     }
 
-    pub(super) fn text_delta(&mut self, delta: &str) -> Vec<Bytes> {
+    pub(super) fn start_anthropic_text(&mut self, index: u64) -> Vec<Bytes> {
+        // Any unresolved candidate from an earlier text block was not directly
+        // adjacent to a web_search here, so merge it back into normal text first.
+        let events = self.fold_caption_into_text();
+        self.open_anthropic_text_index = Some(index);
+        // A candidate may only start at the beginning of this upstream text block.
+        self.block_start_caption_ok = true;
+        events
+    }
+
+    pub(super) fn stop_anthropic_text(&mut self, index: u64) {
+        if self.open_anthropic_text_index == Some(index) {
+            self.open_anthropic_text_index = None;
+            self.block_start_caption_ok = false;
+        }
+    }
+
+    fn is_caption_hold_text(text: &str) -> bool {
+        text.len() <= MAX_CAPTION_HOLD_BYTES
+            && WEB_SEARCH_CAPTION_PREFIX.starts_with(text.trim_end_matches(char::is_whitespace))
+    }
+
+    pub(super) fn fold_caption_into_text(&mut self) -> Vec<Bytes> {
+        let Some(candidate) = self.caption_candidate.take() else {
+            return Vec::new();
+        };
+        self.normal_text_delta(&candidate.text)
+    }
+
+    fn normal_text_delta(&mut self, delta: &str) -> Vec<Bytes> {
+        self.block_start_caption_ok = false;
         #[derive(serde::Serialize)]
         struct OutputTextDeltaEvent<'a> {
             #[serde(rename = "type")]
@@ -406,12 +485,44 @@ impl MapperState {
                 delta,
             },
         ) {
+            if delta.chars().any(|ch| !ch.is_whitespace()) {
+                self.emitted_non_ws_text += 1;
+            }
             events.push(encoded);
         }
         events
     }
 
-    pub(super) fn finish_text(&mut self, phase: AssistantMessagePhase) -> Vec<Bytes> {
+    pub(super) fn text_delta(&mut self, delta: &str) -> Vec<Bytes> {
+        if self.caption_candidate.is_some() {
+            if let Some(candidate) = self.caption_candidate.as_mut() {
+                candidate.text.push_str(delta);
+            }
+            let keep_holding = self
+                .caption_candidate
+                .as_ref()
+                .is_some_and(|candidate| Self::is_caption_hold_text(&candidate.text));
+            if keep_holding {
+                return Vec::new();
+            }
+            return self.fold_caption_into_text();
+        }
+        if self.block_start_caption_ok
+            && let Some(block_index) = self.open_anthropic_text_index
+            && Self::is_caption_hold_text(delta)
+            && !delta.is_empty()
+        {
+            self.caption_candidate = Some(CaptionCandidate {
+                block_index,
+                linked_tool_index: None,
+                text: delta.to_owned(),
+            });
+            return Vec::new();
+        }
+        self.normal_text_delta(delta)
+    }
+
+    fn finish_current_text(&mut self, phase: AssistantMessagePhase) -> Vec<Bytes> {
         let Some(block) = self.current_text.take() else {
             return Vec::new();
         };
@@ -441,6 +552,12 @@ impl MapperState {
             )
             .unwrap(),
         ]
+    }
+
+    pub(super) fn finish_text(&mut self, phase: AssistantMessagePhase) -> Vec<Bytes> {
+        let mut events = self.fold_caption_into_text();
+        events.extend(self.finish_current_text(phase));
+        events
     }
 
     pub(super) fn fallback_text_phase(&self) -> AssistantMessagePhase {
@@ -519,7 +636,7 @@ impl MapperState {
             .remove(&index)
             .ok_or_else(|| format!("tool call at index {index} was not started"))?;
         if let ToolBlockKind::WebSearch = block.kind {
-            return self.finish_web_search_tool(block);
+            return self.finish_web_search_tool(index, block);
         }
         let id = block
             .id
@@ -654,6 +771,35 @@ impl MapperState {
         Ok(events)
     }
 
+    pub(super) fn prepare_web_search_text(&mut self, index: u64, name: Option<&str>) -> Vec<Bytes> {
+        if name == Some("web_search") && self.caption_candidate.is_some() {
+            if let Some(candidate) = self.caption_candidate.as_mut() {
+                candidate.linked_tool_index = Some(index);
+            }
+            // Hold only the candidate tied to this direct web_search; close any
+            // preceding ordinary message at the server_tool_use boundary.
+            return self.finish_current_text(AssistantMessagePhase::Commentary);
+        }
+        self.finish_text(AssistantMessagePhase::Commentary)
+    }
+
+    fn finish_skipped_web_search_text(&mut self, tool_index: u64) -> Vec<Bytes> {
+        let linked = self.caption_candidate.as_ref().is_some_and(|candidate| {
+            candidate.linked_tool_index == Some(tool_index)
+                && candidate.text.trim_end_matches(char::is_whitespace) == WEB_SEARCH_CAPTION_PREFIX
+        });
+        if linked {
+            if let Some(candidate) = self.caption_candidate.take() {
+                tracing::debug!(
+                    block_index = candidate.block_index,
+                    "suppressing caption of skipped empty Anthropic web search"
+                );
+            }
+            return self.finish_current_text(AssistantMessagePhase::Commentary);
+        }
+        self.finish_text(AssistantMessagePhase::Commentary)
+    }
+
     pub(super) fn start_web_search(
         &mut self,
         index: u64,
@@ -694,7 +840,11 @@ impl MapperState {
         Ok(Vec::new())
     }
 
-    fn finish_web_search_tool(&mut self, block: ToolBlock) -> Result<Vec<Bytes>, String> {
+    fn finish_web_search_tool(
+        &mut self,
+        tool_index: u64,
+        block: ToolBlock,
+    ) -> Result<Vec<Bytes>, String> {
         let query = web_search_query(&block.delta_input_json)
             .or_else(|| web_search_query(&block.start_input_json));
         let id = block.id.filter(|id| !id.trim().is_empty());
@@ -705,7 +855,7 @@ impl MapperState {
                 // maps, and count it so only an exact empty result block lacking
                 // tool_use_id can retire it later.
                 self.ignored_idless_web_searches += 1;
-                return Ok(Vec::new());
+                return Ok(self.finish_skipped_web_search_text(tool_index));
             }
             None => {
                 // Non-empty query without an upstream id gets a unique per-call id
@@ -717,8 +867,9 @@ impl MapperState {
             if !self.ignored_web_searches.insert(id.clone()) {
                 return Err(format!("duplicate web_search tool_use id: {id}"));
             }
-            return Ok(Vec::new());
+            return Ok(self.finish_skipped_web_search_text(tool_index));
         };
+        let mut events = self.finish_text(AssistantMessagePhase::Commentary);
         let output_index = self.output.len();
         if self
             .pending_web_searches
@@ -739,11 +890,14 @@ impl MapperState {
             "status":"in_progress"
         });
         self.output.push(item.clone());
-        Ok(vec![encode_event(
-            "response.output_item.added",
-            &json!({"type":"response.output_item.added","output_index":output_index,"item":item}),
-        )
-        .unwrap()])
+        events.push(
+            encode_event(
+                "response.output_item.added",
+                &json!({"type":"response.output_item.added","output_index":output_index,"item":item}),
+            )
+            .unwrap(),
+        );
+        Ok(events)
     }
 
     pub(super) fn finish_web_search_result(

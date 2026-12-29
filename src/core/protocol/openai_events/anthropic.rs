@@ -59,6 +59,7 @@ where
                 Ok(bytes) => bytes,
                 Err(err) => {
                     pending.extend(browser.flush(&mut state));
+                    pending.extend(state.finish_text(state.fallback_text_phase()));
                     if let Some(combined) = coalesce_events(&mut pending) {
                         yield Ok(combined);
                     }
@@ -96,6 +97,7 @@ where
                     Ok(events) => pending.extend(events),
                     Err(err) => {
                         pending.extend(browser.flush(&mut state));
+                        pending.extend(state.finish_text(state.fallback_text_phase()));
                         if let Some(combined) = coalesce_events(&mut pending) {
                             yield Ok(combined);
                         }
@@ -130,6 +132,7 @@ where
         }
         pending.extend(browser.flush(&mut state));
         if !decoder.remaining().is_empty() || !finished {
+            pending.extend(state.finish_text(state.fallback_text_phase()));
             if let Some(combined) = coalesce_events(&mut pending) { yield Ok(combined); }
             if let Some(failed) = state.emit_failed("Anthropic stream ended before a stop reason or message_stop") {
                 yield Ok(failed);
@@ -261,8 +264,15 @@ fn handle_anthropic_event(
                 .pointer("/content_block/type")
                 .and_then(Value::as_str)
             {
-                Some("text") => Ok(state.start_text()),
+                Some("text") => {
+                    if state.native_messages {
+                        Ok(state.start_text())
+                    } else {
+                        Ok(state.start_anthropic_text(index))
+                    }
+                }
                 Some("thinking") => {
+                    let mut events = state.finish_text(AssistantMessagePhase::Commentary);
                     let output_index = state.output.len();
                     let item_id = format!("rs_{}", Uuid::new_v4().simple());
                     state.thinking.insert(
@@ -281,20 +291,24 @@ fn handle_anthropic_event(
                                 .map(str::to_owned),
                         },
                     );
-                    Ok(vec![
+                    events.push(
                         encode_event(
                             "response.output_item.added",
                             &json!({"type":"response.output_item.added","output_index":output_index,"item":{"id":item_id,"type":"reasoning","status":"in_progress","summary":[]}}),
                         )
                         .unwrap(),
+                    );
+                    events.push(
                         encode_event(
                             "response.reasoning_summary_part.added",
                             &json!({"type":"response.reasoning_summary_part.added","item_id":item_id,"output_index":output_index,"summary_index":0,"part":{"type":"summary_text","text":""}}),
                         )
                         .unwrap(),
-                    ])
+                    );
+                    Ok(events)
                 }
                 Some("redacted_thinking") => {
+                    let mut events = state.finish_text(AssistantMessagePhase::Commentary);
                     let output_index = state.output.len();
                     let item_id = format!("rs_{}", Uuid::new_v4().simple());
                     let data = data
@@ -310,18 +324,21 @@ fn handle_anthropic_event(
                         "encrypted_content": encrypted_content
                     });
                     state.output.push(item.clone());
-                    Ok(vec![
+                    events.push(
                         encode_event(
                             "response.output_item.added",
                             &json!({"type":"response.output_item.added","output_index":output_index,"item":item}),
                         )
                         .unwrap(),
+                    );
+                    events.push(
                         encode_event(
                             "response.output_item.done",
                             &json!({"type":"response.output_item.done","output_index":output_index,"item":item}),
                         )
                         .unwrap(),
-                    ])
+                    );
+                    Ok(events)
                 }
                 Some("tool_use") => {
                     let id = data
@@ -356,7 +373,10 @@ fn handle_anthropic_event(
                     let content_block = data
                         .get("content_block")
                         .ok_or_else(|| "server_tool_use missing content_block".to_owned())?;
-                    let mut events = state.finish_text(AssistantMessagePhase::Commentary);
+                    let mut events = state.prepare_web_search_text(
+                        index,
+                        content_block.get("name").and_then(Value::as_str),
+                    );
                     events.extend(
                         state.start_web_search(
                             index,
@@ -474,6 +494,7 @@ fn handle_anthropic_event(
                 .get("index")
                 .and_then(Value::as_u64)
                 .ok_or_else(|| "content_block_stop missing index".to_owned())?;
+            state.stop_anthropic_text(index);
             if state.ignored_web_search_result_indexes.remove(&index) {
                 return Ok(Vec::new());
             }
@@ -566,23 +587,30 @@ fn handle_anthropic_event(
             }
             // A stop reason is not the end of the stream. Wait for
             // message_stop or trusted EOF so later usage/error frames win.
-            if stop_reason.is_some_and(|reason| reason != "tool_use") && browser.needs_answer() {
-                return Ok(Vec::new());
+            if stop_reason.is_some_and(|reason| reason != "tool_use") {
+                let mut events = state.fold_caption_into_text();
+                if browser.needs_answer(state) {
+                    return Ok(events);
+                }
+                events.extend(state.finish_text(AssistantMessagePhase::FinalAnswer));
+                return Ok(events);
             }
             match stop_reason {
                 Some("tool_use") => Ok(state.finish_text(AssistantMessagePhase::Commentary)),
-                Some(_) => Ok(state.finish_text(AssistantMessagePhase::FinalAnswer)),
-                None => Ok(Vec::new()),
+                _ => Ok(Vec::new()),
             }
         }
-        Some("error") => Ok(state
-            .emit_failed(
+        Some("error") => {
+            let mut events = state.finish_text(state.fallback_text_phase());
+            if let Some(failed) = state.emit_failed(
                 data.pointer("/error/message")
                     .and_then(Value::as_str)
                     .unwrap_or("upstream stream error"),
-            )
-            .into_iter()
-            .collect()),
+            ) {
+                events.push(failed);
+            }
+            Ok(events)
+        }
         _ => Ok(Vec::new()),
     }
 }
