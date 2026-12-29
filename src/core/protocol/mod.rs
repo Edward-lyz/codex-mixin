@@ -13,6 +13,7 @@
 
 pub mod anthropic;
 pub(crate) mod anthropic_compat;
+pub(crate) mod call_ids;
 pub(crate) mod chat_compat;
 pub(crate) mod compaction;
 pub mod convert;

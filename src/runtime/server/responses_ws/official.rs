@@ -74,6 +74,12 @@ pub(super) async fn proxy_official_ws_request(
             }
             return Ok(Some((error, None)));
         }
+        if request_history.as_ref().is_some_and(|previous| {
+            crate::protocol::call_ids::delta_needs_full_input(body, &previous.history)
+        }) && let Some(previous) = request_history.take()
+        {
+            expand_official_request(body, previous);
+        }
         let inherited_tools = request_history
             .as_ref()
             .filter(|previous| previous.plaintext_collaboration)
@@ -85,6 +91,13 @@ pub(super) async fn proxy_official_ws_request(
             });
         let saved = collaboration::prepare_request(body, inherited_tools)?;
         let plaintext_collaboration = saved.active();
+        let wire_ids = crate::protocol::call_ids::Projection::apply(
+            body,
+            request_history
+                .as_ref()
+                .map(|state| state.history.as_slice()),
+            true,
+        );
         let result = proxy_official_responses_ws(
             context
                 .official_socket
@@ -98,6 +111,7 @@ pub(super) async fn proxy_official_ws_request(
             downstream_model,
         )
         .await;
+        wire_ids.restore(body);
         collaboration::restore_request(body, saved);
         match result {
             Ok(OfficialWebSocketResponse::Completed {
@@ -164,26 +178,29 @@ async fn connect_and_expand_official_request(
 ) -> anyhow::Result<()> {
     *official_socket = Some(connect_official_responses_ws(state, endpoint, headers).await?);
     if let Some(previous) = request_history.take() {
-        body["input"] = Value::Array(previous.history);
-        body.as_object_mut()
-            .expect("responses request is an object")
-            .remove("previous_response_id");
-        // Dynamic declarations are in the replayed input. On reconnect the
-        // original top-level declaration must also be sent to the new socket.
-        if let Some(tool) = previous.collaboration_tool {
-            if body["tools"].is_null() {
-                body["tools"] = json!([]);
-            }
-            if let Some(tools) = body["tools"].as_array_mut()
-                && !tools.iter().any(|tool| {
-                    tool["type"] == "namespace" && tool["name"] == COLLABORATION_NAMESPACE
-                })
-            {
-                tools.push(tool);
-            }
-        }
+        expand_official_request(body, previous);
     }
     Ok(())
+}
+
+fn expand_official_request(body: &mut Value, previous: OfficialWebSocketState) {
+    body["input"] = Value::Array(previous.history);
+    if let Some(fields) = body.as_object_mut() {
+        fields.remove("previous_response_id");
+    }
+    // A full replay must include the original top-level declaration as well as dynamic history.
+    if let Some(tool) = previous.collaboration_tool {
+        if body["tools"].is_null() {
+            body["tools"] = json!([]);
+        }
+        if let Some(tools) = body["tools"].as_array_mut()
+            && !tools
+                .iter()
+                .any(|tool| tool["type"] == "namespace" && tool["name"] == COLLABORATION_NAMESPACE)
+        {
+            tools.push(tool);
+        }
+    }
 }
 
 async fn connect_official_responses_ws(

@@ -652,6 +652,8 @@ async fn forward_official_compact(
     if budget.is_some() {
         std::sync::Arc::make_mut(&mut transport).budget = budget;
     }
+    let mut body = body;
+    crate::protocol::call_ids::Projection::apply(&mut body, None, true);
     let upstream = transport.send_json(request, body, None).await?;
     let status = upstream.status();
     let content_type = upstream
