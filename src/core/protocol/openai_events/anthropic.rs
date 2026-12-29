@@ -1,3 +1,4 @@
+use super::browser_completion::BrowserCompletion;
 use super::state::{AssistantMessagePhase, MapperState, ThinkingBlock, ToolBlock, ToolBlockKind};
 use super::*;
 use crate::protocol::convert::{
@@ -13,7 +14,16 @@ where
     S: Stream<Item = Result<Bytes, E>> + Send + 'static,
     E: std::fmt::Display,
 {
-    map_anthropic_sse_with_image_routes(upstream, original_request, tool_names, None, false, None)
+    let browser_completion = super::browser_completion_convention(&original_request);
+    map_anthropic_sse_with_image_routes(
+        upstream,
+        original_request,
+        tool_names,
+        None,
+        false,
+        None,
+        browser_completion,
+    )
 }
 
 pub(crate) fn map_anthropic_sse_with_image_routes<S, E>(
@@ -23,6 +33,7 @@ pub(crate) fn map_anthropic_sse_with_image_routes<S, E>(
     image_routes: Option<ImageRouteRegistry>,
     unsigned_thinking_replay: bool,
     attempt_metadata: Option<UpstreamAttemptMetadata>,
+    browser_completion: bool,
 ) -> impl Stream<Item = Result<Bytes, Infallible>>
 where
     S: Stream<Item = Result<Bytes, E>> + Send + 'static,
@@ -34,6 +45,7 @@ where
             .and_then(Value::as_str)
             .map(str::to_owned);
         let mut state = MapperState::new(original_request, tool_names, attempt_metadata);
+        let mut browser = BrowserCompletion::new(browser_completion && !state.native_messages);
         for event in state.begin_stream() {
             yield Ok(event);
         }
@@ -46,6 +58,7 @@ where
             let bytes = match chunk {
                 Ok(bytes) => bytes,
                 Err(err) => {
+                    pending.extend(browser.flush(&mut state));
                     if let Some(combined) = coalesce_events(&mut pending) {
                         yield Ok(combined);
                     }
@@ -69,15 +82,20 @@ where
                         continue;
                     }
                 };
+                if (data["type"] == "message_delta" && data.pointer("/delta/stop_reason").is_some_and(Value::is_string)) || data["type"] == "error" {
+                    pending.extend(browser.flush(&mut state));
+                }
                 finished |= data["type"] == "message_delta" && data.pointer("/delta/stop_reason").is_some_and(Value::is_string);
                 match handle_anthropic_event(
                     &mut state,
+                    &mut browser,
                     &data,
                     unsigned_thinking_replay,
                     replay_model.as_deref(),
                 ) {
                     Ok(events) => pending.extend(events),
                     Err(err) => {
+                        pending.extend(browser.flush(&mut state));
                         if let Some(combined) = coalesce_events(&mut pending) {
                             yield Ok(combined);
                         }
@@ -94,7 +112,12 @@ where
                     return;
                 }
                 if data.get("type").and_then(Value::as_str) == Some("message_stop") {
-                    pending.extend(state.finalize_anthropic(image_routes.as_ref()));
+                    pending.extend(browser.flush(&mut state));
+                    if let Some(events) = browser.end_turn(&mut state) {
+                        pending.extend(events);
+                    } else {
+                        pending.extend(state.finalize_anthropic(image_routes.as_ref()));
+                    }
                     if let Some(combined) = coalesce_events(&mut pending) {
                         yield Ok(combined);
                     }
@@ -105,7 +128,9 @@ where
                 yield Ok(combined);
             }
         }
+        pending.extend(browser.flush(&mut state));
         if !decoder.remaining().is_empty() || !finished {
+            if let Some(combined) = coalesce_events(&mut pending) { yield Ok(combined); }
             if let Some(failed) = state.emit_failed("Anthropic stream ended before a stop reason or message_stop") {
                 yield Ok(failed);
             }
@@ -178,6 +203,7 @@ pub(crate) fn anthropic_output_truncated(data: &Value) -> bool {
 
 fn handle_anthropic_event(
     state: &mut MapperState,
+    browser: &mut BrowserCompletion,
     data: &Value,
     unsigned_thinking_replay: bool,
     replay_model: Option<&str>,
@@ -226,7 +252,11 @@ fn handle_anthropic_event(
                 .get("index")
                 .and_then(Value::as_u64)
                 .ok_or_else(|| "content_block_start missing index".to_owned())?;
-            match data.pointer("/content_block/type").and_then(Value::as_str) {
+            let mut prefix = browser.start(state, index, &data["content_block"]);
+            let events: Result<Vec<Bytes>, String> = match data
+                .pointer("/content_block/type")
+                .and_then(Value::as_str)
+            {
                 Some("text") => Ok(state.start_text()),
                 Some("thinking") => {
                     let output_index = state.output.len();
@@ -352,7 +382,9 @@ fn handle_anthropic_event(
                     Ok(events)
                 }
                 _ => Ok(Vec::new()),
-            }
+            };
+            prefix.extend(events?);
+            Ok(prefix)
         }
         Some("content_block_delta") => {
             let index = data
@@ -365,7 +397,7 @@ fn handle_anthropic_event(
                         .pointer("/delta/text")
                         .and_then(Value::as_str)
                         .unwrap_or("");
-                    Ok(state.text_delta(delta))
+                    Ok(browser.delta(state, index, delta))
                 }
                 Some("input_json_delta") => {
                     let partial = data
@@ -440,6 +472,10 @@ fn handle_anthropic_event(
                 .ok_or_else(|| "content_block_stop missing index".to_owned())?;
             if state.ignored_web_search_result_indexes.remove(&index) {
                 return Ok(Vec::new());
+            }
+            let browser_events = browser.stop(state, index);
+            if !browser_events.is_empty() {
+                return Ok(browser_events);
             }
             if let Some(block) = state.thinking.remove(&index) {
                 let encrypted_content = block
@@ -523,6 +559,11 @@ fn handle_anthropic_event(
             // Native Messages exposes the provider stop reason verbatim.
             if !state.native_messages && anthropic_output_truncated(data) {
                 return Ok(state.finalize_chat_incomplete("max_output_tokens"));
+            }
+            if stop_reason.is_some_and(|reason| reason != "tool_use")
+                && let Some(events) = browser.end_turn(state)
+            {
+                return Ok(events);
             }
             match stop_reason {
                 Some("tool_use") => Ok(state.finish_text(AssistantMessagePhase::Commentary)),

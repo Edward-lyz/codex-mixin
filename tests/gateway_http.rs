@@ -6,6 +6,8 @@ mod common;
 
 #[path = "gateway_http/auth.rs"]
 mod auth;
+#[path = "gateway_http/browser_completion.rs"]
+mod browser_completion;
 #[path = "gateway_http/chat_and_gemini.rs"]
 mod chat_and_gemini;
 #[path = "gateway_http/collaboration.rs"]

@@ -14,8 +14,8 @@ use crate::protocol::gemini::convert_to_gemini;
 use crate::protocol::model_reasoning::anthropic_thinking_kind_with_advertised;
 use crate::protocol::openai_chat::responses_to_openai_chat;
 use crate::protocol::openai_events::{
-    UpstreamAttemptMetadata, map_anthropic_sse_with_image_routes, map_gemini_sse_with_image_routes,
-    map_openai_chat_sse, map_openai_chat_sse_with_usage,
+    UpstreamAttemptMetadata, browser_completion_convention, map_anthropic_sse_with_image_routes,
+    map_gemini_sse_with_image_routes, map_openai_chat_sse, map_openai_chat_sse_with_usage,
 };
 use crate::provider::{ProviderProtocol, ProviderRuntime, WirePolicy};
 use crate::upstream::transport_log::{is_local_worker_busy, log_provider_failure, safe_error_kind};
@@ -667,6 +667,7 @@ async fn stream_anthropic_messages(
         executor.custom_image_routes(provider),
         wire_policy.unsigned_thinking_replay,
         attempt_metadata,
+        browser_completion_convention(body),
     )
     .boxed();
     Ok(executor.warmup.track_real_stream(response, real_request))
