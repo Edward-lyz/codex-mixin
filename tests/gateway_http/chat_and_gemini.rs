@@ -413,7 +413,8 @@ async fn gemini_inbound_forwards_inline_image_after_parallel_tool_responses() {
     for results in [
         vec![json!({"role":"user","parts":[image_result,image_part,text_result]})],
         vec![
-            json!({"role":"user","parts":[image_result,image_part]}),
+            json!({"role":"user","parts":[image_result,{"inlineData":image_part["inlineData"],
+                "mediaResolution":{"level":"MEDIA_RESOLUTION_HIGH"}}]}),
             json!({"role":"user","parts":[text_result]}),
         ],
     ] {
@@ -489,7 +490,11 @@ async fn gemini_inbound_preserves_function_response_parts() {
             }})
         })
         .collect::<Vec<_>>();
-    let body = make_body(json!(parts));
+    let mut body = make_body(json!(parts));
+    let result = &mut body["contents"][2]["parts"][0];
+    result["mediaResolution"] = json!({"level":"MEDIA_RESOLUTION_HIGH"});
+    result["functionResponse"]["parts"][1]["mediaResolution"] =
+        json!({"level":"MEDIA_RESOLUTION_LOW"});
     let result = client
         .post(format!("{url}:streamGenerateContent?alt=sse"))
         .header("x-goog-api-key", "gateway-key")

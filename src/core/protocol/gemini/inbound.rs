@@ -76,7 +76,11 @@ fn function_output(response: &Value, output: &Value) -> Result<Value, GatewayErr
     let mut content = Vec::with_capacity(parts.len() + 1);
     content.push(json!({"type":"input_text", "text":output.to_string()}));
     for part in parts {
-        fields(part, &["inlineData"], "functionResponse part")?;
+        fields(
+            part,
+            &["inlineData", "mediaResolution"],
+            "functionResponse part",
+        )?;
         let blob = part
             .get("inlineData")
             .ok_or_else(|| bad("functionResponse part requires inlineData"))?;
@@ -154,6 +158,8 @@ pub(crate) fn to_responses(body: &Value, model: &str) -> Result<Value, GatewayEr
             .filter(|p| !p.is_empty())
             .ok_or_else(|| bad("parts must be a nonempty array"))?;
         for (index, part) in parts.iter().enumerate() {
+            // Gemini's optional mediaResolution on Part and FunctionResponsePart
+            // hints at a token budget. Responses uses the upstream image defaults.
             fields(
                 part,
                 &[
@@ -162,6 +168,7 @@ pub(crate) fn to_responses(body: &Value, model: &str) -> Result<Value, GatewayEr
                     "functionCall",
                     "functionResponse",
                     "thoughtSignature",
+                    "mediaResolution",
                 ],
                 "part",
             )?;
