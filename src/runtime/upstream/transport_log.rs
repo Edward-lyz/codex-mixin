@@ -9,10 +9,17 @@ use crate::provider::ProviderProtocol;
 
 // Only Mixin assigns the context. A provider can echo the same message or
 // error code in its response body and must still be treated as an HTTP peer.
-pub(crate) fn is_local_worker_busy(error: &GatewayError) -> bool {
+pub(crate) fn is_subscription_reserve(error: &GatewayError) -> bool {
+    matches!(error, GatewayError::UpstreamStatus {
+        status: reqwest::StatusCode::TOO_MANY_REQUESTS, context, ..
+    } if context == super::subscription::RESERVE_CONTEXT)
+}
+
+pub(crate) fn is_local_limit(error: &GatewayError) -> bool {
     matches!(error, GatewayError::UpstreamStatus {
         status: reqwest::StatusCode::TOO_MANY_REQUESTS, context, ..
     } if context == super::agy::WORKER_POOL_CONTEXT)
+        || is_subscription_reserve(error)
 }
 
 /// Free-form errors and their sources can include upstream data. Use these
@@ -24,7 +31,8 @@ pub(crate) fn safe_error_kind(error: &GatewayError) -> &'static str {
         GatewayError::Unauthorized => "unauthorized",
         GatewayError::Forbidden(_) => "forbidden",
         GatewayError::PayloadTooLarge => "payload_too_large",
-        GatewayError::UpstreamStatus { .. } if is_local_worker_busy(error) => "local_worker_busy",
+        GatewayError::UpstreamStatus { .. } if is_subscription_reserve(error) => "quota_reserve",
+        GatewayError::UpstreamStatus { .. } if is_local_limit(error) => "local_worker_busy",
         GatewayError::UpstreamStatus { .. } => "upstream_status",
         GatewayError::Upstream(_) => "upstream_error",
         GatewayError::Other(inner) if inner.is::<UpstreamReported>() => "upstream_error",
@@ -45,7 +53,10 @@ pub(crate) fn log_provider_failure(
     error: &GatewayError,
 ) {
     let (http_status, (error_kind, next_step)) = match error {
-        GatewayError::UpstreamStatus { .. } if is_local_worker_busy(error) => {
+        GatewayError::UpstreamStatus { .. } if is_subscription_reserve(error) => {
+            (None, (safe_error_kind(error), "check_provider_quota"))
+        }
+        GatewayError::UpstreamStatus { .. } if is_local_limit(error) => {
             (None, (safe_error_kind(error), "retry_later"))
         }
         GatewayError::UpstreamStatus { status, body, .. } => {

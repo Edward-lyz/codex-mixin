@@ -92,6 +92,12 @@ pub(crate) struct PersonalToken {
 }
 
 impl PersonalToken {
+    pub(crate) async fn headers(&self) -> anyhow::Result<HeaderMap> {
+        let mut headers = build_header_map(&self.access_token)?;
+        headers.insert(USER_AGENT, user_agent().await?);
+        Ok(headers)
+    }
+
     pub(crate) fn expiry(&self) -> chrono::DateTime<chrono::Utc> {
         self.expiry
     }
@@ -133,9 +139,7 @@ pub async fn invalidate_agy_cache(path: &Path) {
 pub async fn get_agy_headers(
     provider: &crate::provider::ProviderDefinition,
 ) -> anyhow::Result<HeaderMap> {
-    let mut headers = build_header_map(&personal_token(provider).await?.access_token)?;
-    headers.insert(USER_AGENT, user_agent().await?);
-    Ok(headers)
+    personal_token(provider).await?.headers().await
 }
 
 /// Builds the AGY User-Agent. The client token keeps the `antigravity/cli/<version>` spelling

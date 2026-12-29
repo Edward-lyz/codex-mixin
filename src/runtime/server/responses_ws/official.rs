@@ -58,21 +58,27 @@ pub(super) async fn proxy_official_ws_request(
         routing.as_ref().map(|route| route.hash_key.as_str()),
     );
     let mut retry_available = true;
+    // A persistent socket can outlive several quota windows. Check every
+    // response.create, including turns that need no new handshake.
     let mut refreshed = None;
     loop {
-        if context.official_socket.is_none()
-            && let Err(error) = connect_and_expand_official_request(
-                context.state,
-                endpoint,
-                &affinity_headers,
-                context.official_socket,
-                body,
-                request_history,
-                refreshed.take(),
-            )
-            .await
+        if let Err(error) = connect_and_expand_official_request(
+            context.state,
+            endpoint,
+            &affinity_headers,
+            context.official_socket,
+            body,
+            request_history,
+            refreshed.take(),
+        )
+        .await
         {
-            if retry_available {
+            *context.official_socket = None;
+            if retry_available
+                && !error
+                    .downcast_ref()
+                    .is_some_and(super::is_subscription_reserve)
+            {
                 retry_available = false;
                 tracing::warn!(model, error = %error, "retrying official responses websocket connection");
                 continue;
@@ -189,8 +195,28 @@ async fn connect_and_expand_official_request(
     request_history: &mut Option<OfficialWebSocketState>,
     refreshed: Option<OfficialAuthHeaders>,
 ) -> anyhow::Result<()> {
-    *official_socket =
-        Some(connect_official_responses_ws(state, endpoint, headers, refreshed).await?);
+    let auth = match refreshed {
+        Some(auth) => auth,
+        None => state.upstream.bound_responses_auth(endpoint, false).await?,
+    };
+    let owner = state
+        .upstream
+        .check_codex_quota(
+            &endpoint.provider_id,
+            &endpoint.url,
+            &auth.0,
+            auth.1.as_ref(),
+        )
+        .await?;
+    if official_socket
+        .as_ref()
+        .is_some_and(|(_, previous)| previous.as_ref() == owner.as_ref())
+    {
+        return Ok(());
+    }
+    *official_socket = None;
+    let socket = connect_official_responses_ws(state, endpoint, headers, auth).await?;
+    *official_socket = Some((socket, owner));
     if let Some(previous) = request_history.take() {
         expand_official_request(body, previous);
     }
@@ -221,16 +247,12 @@ async fn connect_official_responses_ws(
     state: &AppState,
     endpoint: &BoundResponsesEndpoint,
     headers: &HeaderMap,
-    refreshed: Option<OfficialAuthHeaders>,
-) -> anyhow::Result<OfficialWebSocket> {
+    (authorization, account_id): OfficialAuthHeaders,
+) -> anyhow::Result<super::UpstreamWebSocket> {
     let websocket_url = websocket_url_from_http_url(endpoint.url.as_str())?;
     let mut request = websocket_url.into_client_request()?;
     {
         let request_headers = request.headers_mut();
-        let (authorization, account_id) = match refreshed {
-            Some(auth) => auth,
-            None => state.upstream.bound_responses_auth(endpoint, false).await?,
-        };
         request_headers.insert(header::AUTHORIZATION, authorization);
         if let Some(account_id) = account_id {
             request_headers.insert("chatgpt-account-id", account_id);
@@ -269,7 +291,7 @@ async fn proxy_official_responses_ws(
     downstream_model: &str,
 ) -> Result<OfficialWebSocketResponse, OfficialWebSocketRequestError> {
     let idle_timeout = context.state.config.request_timeout;
-    let official_socket =
+    let (official_socket, _) =
         context
             .official_socket
             .as_mut()

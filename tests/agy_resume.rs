@@ -65,6 +65,9 @@ def tool_payload(cid, name, args, output):
     return fvarint(1, 132) + fvarint(4, 3) + fbytes(140, generic), fbytes(5, fbytes(4, tc))
 
 args = sys.argv[1:]
+if args == ["--version"]:
+    print("1.6.2")
+    sys.exit(0)
 cascade = ""
 model = ""
 effort = ""

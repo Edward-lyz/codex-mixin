@@ -216,6 +216,18 @@ impl UpstreamAccess {
                 provider.id()
             )));
         }
+        // The CLI supplies allowance headers on replies only. Reuse the
+        // account and reset checks from `quota` before resuming a live turn.
+        let id = provider.id().to_owned();
+        let token = provider.definition().auth.api_key.clone();
+        if tokio::task::spawn_blocking(move || {
+            crate::provider::claude_code::quota_reserved(&id, &token, super::subscription::REFRESH)
+        })
+        .await
+        .map_err(anyhow::Error::from)?
+        {
+            return Err(super::subscription::exhausted());
+        }
         let sessions = self.claude_code.clone();
         let bridge = sessions.bridge().await?;
         let fingerprint = request_fingerprint(request);

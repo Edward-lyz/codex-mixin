@@ -18,7 +18,7 @@ use crate::protocol::openai_events::{
     map_gemini_sse_with_image_routes, map_openai_chat_sse, map_openai_chat_sse_with_usage,
 };
 use crate::provider::{ProviderProtocol, ProviderRuntime, WirePolicy};
-use crate::upstream::transport_log::{is_local_worker_busy, log_provider_failure, safe_error_kind};
+use crate::upstream::transport_log::{is_local_limit, log_provider_failure, safe_error_kind};
 
 use super::responses::map_responses_with_timeout;
 use super::{ResponseStream, UpstreamRouting};
@@ -71,7 +71,7 @@ fn record_provider_stream_failure(
 ) {
     let reason = upstream_failure_reason(error);
     let http_status = match error {
-        GatewayError::UpstreamStatus { status, .. } if !is_local_worker_busy(error) => {
+        GatewayError::UpstreamStatus { status, .. } if !is_local_limit(error) => {
             Some(status.as_u16())
         }
         _ => None,
@@ -1404,7 +1404,7 @@ fn restore_reasoning(body: &mut Value, original: Option<ReasoningRestore>) {
 /// pool. Validation errors happen before an attempt and stay out of the ledger.
 pub(crate) fn upstream_failure_reason(error: &GatewayError) -> Option<String> {
     match error {
-        GatewayError::UpstreamStatus { .. } if is_local_worker_busy(error) => {
+        GatewayError::UpstreamStatus { .. } if is_local_limit(error) => {
             Some(safe_error_kind(error).to_owned())
         }
         GatewayError::UpstreamStatus { status, .. } => Some(format!("HTTP {}", status.as_u16())),

@@ -47,6 +47,12 @@
    - 任一 `Cascade` 或 `Critique` 关键角色不健康时自动跳过不健康模型，并按健康度、会话缓存亲和、任务复杂度匹配与价格排序降级为健康的 `Single` 模型；每次决策、跳过模型与降级均记录结构化日志与内存指标计数。
 6. **旧配置自动升级**：加载旧版 `fusion_profiles` 时自动兼容 `panel_models` → `critic_models`、`panel_tools` → `critic_tools`，并为缺少 `effort` 的旧配置补齐默认 `effort: "high"` 与推断的 `fast_model`；新版显式留空 `fast_model`（Auto）跨重载保持 `None` 并在运行时按模型单价动态择优。
 
+## 官方订阅额度保护
+
+网关默认给 ChatGPT（Codex OAuth）、Antigravity（AGY）和 Claude Code 官方订阅保留最后 1% 的额度。当前模型适用的任一有效窗口剩余 ≤ 1% 时，网关会停止向该账号发送新请求。已配置故障转移的请求按原顺序尝试备用模型，否则 HTTP 返回 429，Responses WebSocket 返回 `response.failed`。API Key 和第三方兼容服务不受影响。
+
+ChatGPT 使用 Codex 主额度的短期和长期窗口。AGY 分别检查 Gemini 和第三方模型组。两者按账号缓存查询结果 30 秒，单次查询最多等待 2 秒。Claude Code 使用最近回复记录的同账号额度。窗口重置后旧读数失效，查不到额度时继续放行。`codex-mixin quota --json` 保留上游实测值。
+
 ## 故障转移规则
 
 故障转移是显式回退，触发条件、上限和可见状态都是固定的：

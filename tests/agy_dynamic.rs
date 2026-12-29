@@ -346,6 +346,7 @@ async fn quota_cli_returns_dynamic_rows() {
                 ]},
                 {"displayName":"Gemini Models","buckets":[
                     {"bucketId":"gemini-5h","window":"5h","remainingFraction":0.0,"resetTime":"2099-01-01T05:00:00Z"},
+                    {"bucketId":"gemini-weekly","window":"weekly","remainingFraction":0.01},
                     {"bucketId":"gemini-paused","window":"weekly","disabled":true},
                     {"bucketId":"gemini-legacy","displayName":"Weekly Limit","enabled":false}
                 ]},
@@ -406,9 +407,12 @@ async fn quota_cli_returns_dynamic_rows() {
         String::from_utf8_lossy(&output.stderr)
     );
     let rows: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(rows.len(), 19, "{rows:?}");
+    assert_eq!(rows.len(), 20, "{rows:?}");
     let row = |id: &str| rows.iter().find(|row| row["quota_id"] == id).unwrap();
     let daily = row("future.daily");
+    assert_eq!(daily["model_prefixes"], json!([]));
+    assert_eq!(row("gemini-weekly")["remaining"], 1.0);
+    assert_eq!(row("gemini-weekly")["model_prefixes"], json!(["gemini-"]));
     assert_eq!(daily["remaining"], 42.0);
     assert_eq!(daily["unit"], "percent");
     assert_eq!(daily["source"], "agy_oauth");

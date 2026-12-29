@@ -278,6 +278,119 @@ async fn keeps_webp_transparency_when_preparing_vision_history() {
 }
 
 #[tokio::test]
+async fn official_quota_reserve_stops_the_account_before_dispatch_and_allows_failover() {
+    let (custom, requests) = spawn_mock_upstream(MockMode::Text).await;
+    let mut config = test_config(custom);
+    let home = tempfile::tempdir().unwrap();
+    let auth = home.path().join("auth.json");
+    std::fs::write(
+        &auth,
+        r#"{"tokens":{"access_token":"fixture","account_id":"account-1"}}"#,
+    )
+    .unwrap();
+    configure_default_official_fixture(&mut config, auth.clone());
+    let reads = Arc::new(AtomicUsize::new(0));
+    let sends = Arc::new(AtomicUsize::new(0));
+    let read = reads.clone();
+    let send = sends.clone();
+    let upstream = Router::new()
+        .route("/backend-api/wham/usage", get(move |headers: HeaderMap| async move {
+            assert_eq!(headers["chatgpt-account-id"], "account-1");
+            read.fetch_add(1, Ordering::SeqCst);
+            if headers[header::AUTHORIZATION] == "Bearer refreshed-fixture" {
+                return Json(json!({
+                    "rate_limit":{
+                        "primary_window":{"used_percent":98.99},
+                        "secondary_window":{"used_percent":100,"reset_at":1}
+                    },
+                    "additional_rate_limits":[{"limit_name":"other-feature","rate_limit":{
+                        "primary_window":{"used_percent":100}
+                    }}]
+                }));
+            }
+            assert_eq!(headers[header::AUTHORIZATION], "Bearer fixture");
+            Json(json!({"rate_limit":{
+                "primary_window":{"used_percent": 40},
+                "secondary_window":{"used_percent": 99, "reset_at": chrono::Utc::now().timestamp()+3600}
+            }}))
+        }))
+        .route("/backend-api/codex/responses", post(move || async move {
+            send.fetch_add(1, Ordering::SeqCst);
+            Json(json!({"id":"resp_allowed","status":"completed"}))
+        }));
+    config.official_responses_url = format!(
+        "{}/backend-api/codex/responses",
+        spawn_router(upstream).await
+    );
+    config.failover_routes = vec![FailoverRoute {
+        source: "official:gpt-5.6".into(),
+        fallbacks: vec!["gpt-5.5-custom".into()],
+        ..Default::default()
+    }];
+    let gateway = spawn_gateway_with_config(config).await;
+    let client = reqwest::Client::new();
+    let submit = async |model: &str| {
+        let mut body = responses_request();
+        body["model"] = json!(model);
+        client
+            .post(format!("{gateway}/v1/responses"))
+            .bearer_auth("gateway-key")
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+    };
+    let (one, two) = tokio::join!(submit("official:gpt-5.5"), submit("official:gpt-5.5"));
+    for response in [one, two] {
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["error"]["code"],
+            "insufficient_quota"
+        );
+    }
+    let mut handshake = format!("{}/v1/responses", gateway.replace("http://", "ws://"))
+        .into_client_request()
+        .unwrap();
+    handshake
+        .headers_mut()
+        .insert(header::AUTHORIZATION, "Bearer gateway-key".parse().unwrap());
+    let (mut socket, _) = connect_async(handshake).await.unwrap();
+    let mut body = responses_request();
+    body["type"] = json!("response.create");
+    body["model"] = json!("official:gpt-5.5");
+    socket
+        .send(WsMessage::Text(body.to_string().into()))
+        .await
+        .unwrap();
+    let frames = websocket_response_frames(&mut socket).await;
+    let failure: Value = serde_json::from_str(&frames[0]).unwrap();
+    assert_eq!(failure["type"], "response.failed");
+    assert_eq!(
+        failure["response"]["error"]["type"], "insufficient_quota",
+        "{failure}"
+    );
+    let fallback = submit("official:gpt-5.6").await.text().await.unwrap();
+    assert!(fallback.contains("failover_status"), "{fallback}");
+    assert!(fallback.contains("response.completed"), "{fallback}");
+    assert_eq!(requests.lock().unwrap()[0]["model"], "gpt-5.5");
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    assert_eq!(sends.load(Ordering::SeqCst), 0);
+
+    // Re-authorizing invalidates the cached denial immediately. An expired
+    // window and an unrelated feature must not block a 1.01% allowance.
+    std::fs::write(
+        &auth,
+        r#"{"tokens":{"access_token":"refreshed-fixture","account_id":"account-1"}}"#,
+    )
+    .unwrap();
+    let allowed = submit("official:gpt-5.5").await;
+    assert_eq!(allowed.status(), StatusCode::OK);
+    assert_eq!(allowed.json::<Value>().await.unwrap()["id"], "resp_allowed");
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+    assert_eq!(sends.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn official_http_failure_names_the_bound_provider_without_account_or_reply_data() {
     // This test and the two loopback routers run on the same current-thread
     // runtime. Scope the subscriber to this thread, never to the test process.

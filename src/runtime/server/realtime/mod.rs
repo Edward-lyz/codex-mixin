@@ -101,11 +101,8 @@ pub(super) async fn realtime_call(
                 .join("realtime/calls")
                 .map_err(|error| GatewayError::Other(error.into()))?;
             set_official_call_query(&mut url, uri.query(), is_live);
-            let (authorization, account_id) = state
-                .upstream
-                .bound_responses_auth(&endpoint, false)
-                .await
-                .map_err(GatewayError::Other)?;
+            let (authorization, account_id) =
+                state.upstream.checked_responses_auth(&endpoint).await?;
             let mut request = state
                 .upstream
                 .official_request(reqwest::Method::POST, url, &endpoint.provider_id)

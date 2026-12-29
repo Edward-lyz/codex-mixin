@@ -413,6 +413,49 @@ async fn official_websocket_terminal_blocked_on_client_write_is_not_completed() 
 }
 
 #[tokio::test]
+async fn official_websocket_reconnects_when_the_quota_credential_changes() {
+    let (url, requests, auth, _, connections, _) =
+        spawn_mock_official(OfficialWebSocketBehavior::Persistent).await;
+    let (gateway, home) = spawn_official_lifecycle_gateway(url).await;
+    let (mut client, _) = connect_async(lifecycle_client_request(&gateway, "rotating-login"))
+        .await
+        .unwrap();
+    let mut previous = None;
+    for token in ["codex-oauth-token", "replacement-oauth-token"] {
+        std::fs::write(
+            home.path().join("auth.json"),
+            json!({
+                "tokens":{"access_token":token,"account_id":"account-1"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        client
+            .send(WsMessage::Text(
+                official_turn(previous.as_deref()).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        let frames =
+            tokio::time::timeout(WS_RESPONSE_TIMEOUT, websocket_response_frames(&mut client))
+                .await
+                .unwrap();
+        let completed: Value = serde_json::from_str(frames.last().unwrap()).unwrap();
+        assert_eq!(completed["type"], "response.completed", "{completed}");
+        previous = Some(completed["response"]["id"].as_str().unwrap().to_owned());
+    }
+    assert_eq!(connections.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        auth.lock().unwrap()[1].as_deref(),
+        Some("Bearer replacement-oauth-token")
+    );
+    // A new connection needs replayed history, not the old socket's ID.
+    let received = requests.lock().unwrap();
+    assert!(received[1]["previous_response_id"].is_null());
+    assert!(received[1]["input"].as_array().unwrap().len() > 1);
+}
+
+#[tokio::test]
 async fn official_websocket_pipelined_turns_preserve_history_and_connection() {
     let mut fixture = OfficialWsFixture::start().await;
     let (mut client, _) =

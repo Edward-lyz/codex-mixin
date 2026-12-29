@@ -566,6 +566,35 @@ fn set_account(root: &Path, account: &str) {
 }
 
 #[tokio::test]
+async fn claude_quota_reserve_respects_the_account_and_reset_without_rounding() {
+    let root = tempfile::tempdir().unwrap();
+    let snapshot = root.path().join("oauth/claude-code-limits.json");
+    set_account(root.path(), "synthetic-account-a");
+    let (_gateway, address, path) = start_claude_gateway(root.path()).await;
+    allowance_turn(address, "both windows").await;
+    let mut value = next_snapshot(&snapshot, 0).await;
+    value["windows"]["seven_day"]["utilization"] = json!(0.99);
+    fs::write(&snapshot, value.to_string()).unwrap();
+    let input = [json!({"role":"user","content":"Reply with exactly OK"})];
+    let (status, body) = request(address, MODEL, &input).await;
+    assert_eq!(status, reqwest::StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["error"]["code"],
+        "insufficient_quota"
+    );
+    assert_eq!(quota_rows(root.path(), &path).await[1]["remaining"], 1.0);
+    value["windows"]["seven_day"]["reset"] = json!(1);
+    value["windows"]["five_hour"]["utilization"] = json!(0.9899);
+    fs::write(&snapshot, value.to_string()).unwrap();
+    allowance_turn(address, "reset").await;
+    let mut newer = next_snapshot(&snapshot, value["captured_at_ms"].as_i64().unwrap()).await;
+    newer["windows"]["five_hour"]["utilization"] = json!(1.0);
+    fs::write(&snapshot, newer.to_string()).unwrap();
+    set_account(root.path(), "synthetic-account-b");
+    allowance_turn(address, "another account").await;
+}
+
+#[tokio::test]
 async fn partial_reply_keeps_only_this_accounts_active_week_with_its_capture_time() {
     let root = tempfile::tempdir().unwrap();
     let snapshot = root.path().join("oauth/claude-code-limits.json");

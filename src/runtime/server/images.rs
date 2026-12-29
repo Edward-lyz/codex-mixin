@@ -122,11 +122,7 @@ async fn forward_native_image_request(
         .url
         .join(path)
         .map_err(|error| GatewayError::Other(error.into()))?;
-    let (authorization, account_id) = state
-        .upstream
-        .bound_responses_auth(&endpoint, false)
-        .await
-        .map_err(GatewayError::Other)?;
+    let (authorization, account_id) = state.upstream.checked_responses_auth(&endpoint).await?;
     let mut request = state
         .upstream
         .official_request(reqwest::Method::POST, url, &endpoint.provider_id)

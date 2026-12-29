@@ -11,7 +11,7 @@ use crate::error::{
     UpstreamReported, record_diagnostic_event, tls_certificate_event, tls_trust_failure,
 };
 use crate::platform::{DesktopNotification, show_notification};
-use crate::upstream::transport_log::{is_local_worker_busy, safe_error_kind};
+use crate::upstream::transport_log::{is_local_limit, is_subscription_reserve, safe_error_kind};
 
 /// A broken interception proxy fails every upstream request, so the user is
 /// told once per gateway process instead of once per request.
@@ -104,7 +104,12 @@ fn log_gateway_error(error: &GatewayError) {
 }
 
 fn log_upstream_error(error: &GatewayError, error_kind: &'static str) {
-    if is_local_worker_busy(error) {
+    if is_subscription_reserve(error) {
+        tracing::warn!(
+            error_kind,
+            "gateway reserved the last subscription allowance"
+        );
+    } else if is_local_limit(error) {
         tracing::warn!(error_kind, "gateway worker pool busy");
     } else {
         tracing::error!(error_kind, "gateway upstream request failed");
