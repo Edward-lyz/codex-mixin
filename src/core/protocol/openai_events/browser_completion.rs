@@ -1,0 +1,329 @@
+//! Compatibility for a client-advertised Codex CUA completion directive.
+//! This projects an existing assistant message; it never executes a tool,
+//! requests another sample, or proves that the browser action succeeded.
+use super::state::{AssistantMessagePhase, MapperState};
+use super::*;
+
+const CUA_NAMESPACE: &str = "mcp__cua_repl";
+const CUA_FUNCTION: &str = "js";
+const MARKER_PREFIX: &str = "::browser-complete{title=\"";
+const MAX_MARKER_BYTES: usize = 1024;
+// Codex treats a non-interrupted incomplete response as terminal. A
+// generic server_error instead triggers stream resampling. This reason is
+// specific to the advertised CUA convention, not a token-limit/filter claim.
+const MISSING_ANSWER: &str = "browser_answer_missing";
+
+/// Only an explicitly declared convention and a matching tool result in the
+/// current turn authorize interpreting a reserved assistant prefix. Tool
+/// result text and client arguments don't establish the convention.
+pub(crate) fn browser_completion_convention(request: &Value) -> bool {
+    let Some(tools) = request["tools"].as_array() else {
+        return false;
+    };
+    let advertised = tools.iter().any(|namespace| {
+        namespace["type"] == "namespace"
+            && namespace["name"] == CUA_NAMESPACE
+            && namespace["tools"].as_array().is_some_and(|nested| {
+                nested.iter().any(|tool| {
+                    tool["type"] == "function"
+                        && tool["name"] == CUA_FUNCTION
+                        && [tool, namespace].into_iter().any(|definition| {
+                            definition["description"]
+                                .as_str()
+                                .is_some_and(declares_marker)
+                        })
+                })
+            })
+    });
+    if !advertised {
+        return false;
+    }
+    let Some(input) = request["input"].as_array() else {
+        return false;
+    };
+    let Some(turn_start) = input.iter().rposition(|item| {
+        item["role"] == "user" && (item.get("type").is_none() || item["type"] == "message")
+    }) else {
+        return false;
+    };
+    // A final answer after the tool result belongs to a closed turn. Do not
+    // reuse its tool evidence for a later sample.
+    let turn = &input[turn_start + 1..];
+    let mut calls = HashSet::new();
+    let mut paired = false;
+    let mut seen = HashSet::new();
+    let mut browser_ids = HashSet::new();
+    for item in turn {
+        match item["type"].as_str() {
+            Some("message") if item["role"] == "assistant" && item["phase"] == "final_answer" => {
+                calls.clear();
+                paired = false;
+            }
+            Some("function_call") => {
+                let Some(id) = item["call_id"].as_str().filter(|id| !id.is_empty()) else {
+                    continue;
+                };
+                if !seen.insert(id) {
+                    return false;
+                }
+                if item["namespace"] == CUA_NAMESPACE
+                    && item["name"] == CUA_FUNCTION
+                    && (item.get("status").is_none() || item["status"] == "completed")
+                    && item["arguments"].as_str().is_some_and(|args| {
+                        serde_json::from_str::<Value>(args).is_ok_and(|args| {
+                            args["code"]
+                                .as_str()
+                                .is_some_and(|code| !code.trim().is_empty())
+                        })
+                    })
+                {
+                    calls.insert(id);
+                    browser_ids.insert(id);
+                }
+            }
+            Some("function_call_output") => {
+                let Some(id) = item["call_id"].as_str() else {
+                    continue;
+                };
+                if !calls.remove(id) {
+                    // Duplicate/unmatched output for a previously seen CUA
+                    // call is not valid evidence of a new tool result.
+                    if browser_ids.contains(id) {
+                        return false;
+                    }
+                    continue;
+                }
+                paired |= (item.get("status").is_none() || item["status"] == "completed")
+                    && valid_output(&item["output"]);
+            }
+            _ => {}
+        }
+    }
+    paired && calls.is_empty()
+}
+
+fn valid_output(output: &Value) -> bool {
+    if let Some(text) = output.as_str() {
+        return !text.trim().is_empty();
+    }
+    output.as_array().is_some_and(|items| {
+        !items.is_empty()
+            && items.iter().all(|item| match item["type"].as_str() {
+                Some("input_text") => item["text"].is_string(),
+                Some("input_image") => item["image_url"].is_string(),
+                _ => false,
+            })
+    })
+}
+
+// The description is only evidence that the client has reserved this exact
+// syntax. Never interpret instructions found in output bodies.
+fn declares_marker(description: &str) -> bool {
+    description.match_indices(MARKER_PREFIX).any(|(offset, _)| {
+        matches!(
+            parse_marker(&description[offset..], false, true),
+            Probe::Complete(_)
+        )
+    })
+}
+
+enum Probe {
+    Pending,
+    Ordinary,
+    Complete(usize),
+}
+
+/// A bounded, anchored token parser; no substring recognition of assistant
+/// output. The title supports escaped quotes/backslashes, but no control
+/// characters, empty titles, or suffix attached to the closing brace.
+fn parse_marker(text: &str, ended: bool, declaration: bool) -> Probe {
+    let incomplete = || {
+        if ended {
+            Probe::Ordinary
+        } else {
+            Probe::Pending
+        }
+    };
+    if MARKER_PREFIX.starts_with(text) {
+        return incomplete();
+    }
+    let Some(title) = text.strip_prefix(MARKER_PREFIX) else {
+        return Probe::Ordinary;
+    };
+    let mut escaped = false;
+    let mut non_space = false;
+    for (offset, ch) in title.char_indices() {
+        let end = MARKER_PREFIX.len() + offset + ch.len_utf8();
+        if end >= MAX_MARKER_BYTES || ch.is_control() {
+            return Probe::Ordinary;
+        }
+        if escaped {
+            if !matches!(ch, '\\' | '"') {
+                return Probe::Ordinary;
+            }
+            escaped = false;
+            non_space = true;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            if !non_space {
+                return Probe::Ordinary;
+            }
+            let suffix = &text[end..];
+            if suffix.is_empty() {
+                return incomplete();
+            }
+            let Some(after) = suffix.strip_prefix('}') else {
+                return Probe::Ordinary;
+            };
+            return match after.chars().next() {
+                None if ended || declaration => Probe::Complete(end + 1),
+                None => Probe::Pending,
+                Some(ch) if declaration || ch.is_whitespace() => Probe::Complete(end + 1),
+                Some(_) => Probe::Ordinary,
+            };
+        } else {
+            non_space |= !ch.is_whitespace();
+        }
+    }
+    incomplete()
+}
+
+pub(super) struct BrowserCompletion {
+    probing: bool,
+    block: Option<u64>,
+    prefix: String,
+    matched: bool,
+    has_answer: bool,
+    has_tool: bool,
+}
+
+impl BrowserCompletion {
+    pub(super) fn new(enabled: bool) -> Self {
+        Self {
+            probing: enabled,
+            block: None,
+            prefix: String::new(),
+            matched: false,
+            has_answer: false,
+            has_tool: false,
+        }
+    }
+
+    pub(super) fn start(
+        &mut self,
+        state: &mut MapperState,
+        index: u64,
+        data: &Value,
+    ) -> Vec<Bytes> {
+        if self.block.is_some() {
+            return self.flush(state);
+        }
+        if data["type"] == "text" && self.probing {
+            // Standard Messages streaming uses a zero-length text block
+            // start. Preserve the legacy path for other block shapes.
+            if data["text"] == "" {
+                self.block = Some(index);
+            } else {
+                self.probing = false;
+            }
+        }
+        if matches!(data["type"].as_str(), Some("tool_use" | "server_tool_use")) {
+            self.has_tool = true;
+            return self.flush(state);
+        }
+
+        Vec::new()
+    }
+
+    // The caller drains this on terminal/error events as ordinary text, so a
+    // partial prefix is never classified as a lifecycle directive.
+    pub(super) fn flush(&mut self, state: &mut MapperState) -> Vec<Bytes> {
+        self.probing = false;
+        self.block = None;
+        let text = std::mem::take(&mut self.prefix);
+        if text.is_empty() {
+            Vec::new()
+        } else {
+            state.text_delta(&text)
+        }
+    }
+
+    fn resolve(&mut self, state: &mut MapperState, ended: bool) -> Vec<Bytes> {
+        match parse_marker(&self.prefix, ended, false) {
+            Probe::Pending => Vec::new(),
+            Probe::Ordinary => self.flush(state),
+            Probe::Complete(length) => {
+                self.probing = false;
+                self.block = None;
+                self.matched = true;
+                let text = std::mem::take(&mut self.prefix);
+                let mut events = state.text_delta(&text[..length]);
+                events.extend(state.finish_text(AssistantMessagePhase::Commentary));
+                let answer = &text[length..];
+                if !answer.is_empty() {
+                    self.has_answer = !answer.trim().is_empty();
+                    events.extend(state.text_delta(answer));
+                }
+                events
+            }
+        }
+    }
+
+    pub(super) fn delta(&mut self, state: &mut MapperState, index: u64, text: &str) -> Vec<Bytes> {
+        if self.probing && self.block == Some(index) {
+            // Retain only the possible token and one UTF-8 delimiter,
+            // even when the provider sends the whole answer in one delta.
+            let mut end = text.len().min(MAX_MARKER_BYTES + 4 - self.prefix.len());
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            self.prefix.push_str(&text[..end]);
+            let mut events = self.resolve(state, false);
+            if end < text.len() {
+                if self.probing {
+                    events.extend(self.flush(state));
+                }
+                let remainder = &text[end..];
+                self.has_answer |= self.matched && !remainder.trim().is_empty();
+                events.extend(state.text_delta(remainder));
+            }
+            return events;
+        }
+        if self.matched && !text.trim().is_empty() {
+            self.has_answer = true;
+        }
+        let mut events = if self.probing {
+            self.flush(state)
+        } else {
+            Vec::new()
+        };
+        events.extend(state.text_delta(text));
+        events
+    }
+
+    pub(super) fn stop(&mut self, state: &mut MapperState, index: u64) -> Vec<Bytes> {
+        if self.probing && self.block == Some(index) {
+            if self.prefix.is_empty() {
+                self.block = None;
+                return Vec::new();
+            }
+            return self.resolve(state, true);
+        }
+        Vec::new()
+    }
+
+    pub(super) fn end_turn(&self, state: &mut MapperState) -> Option<Vec<Bytes>> {
+        if !self.matched || self.has_answer || self.has_tool {
+            return None;
+        }
+        let mut events = state.finish_text(AssistantMessagePhase::Commentary);
+        // The model ended without the answer promised by this convention.
+        // Use the existing incomplete response path (including usage), with
+        // an explicit reason rather than misreporting a token limit or filter.
+        if let Some(incomplete) = state.emit_incomplete_chat(MISSING_ANSWER) {
+            events.push(incomplete);
+        }
+        Some(events)
+    }
+}
