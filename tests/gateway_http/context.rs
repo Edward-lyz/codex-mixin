@@ -2697,6 +2697,9 @@ async fn codex_stamp_replay_unchanged_control() {
 #[tokio::test]
 async fn codex_stamp_replay_edited_text_control() {
     check_stamp_replay("edit", false, false).await;
+    // Moving a standalone turn ID is an edit regardless of body retention.
+    check_stamp_replay("move", true, false).await;
+    check_stamp_replay("move_expired", true, false).await;
 }
 
 #[tokio::test]
@@ -2744,6 +2747,13 @@ async fn check_stamp_replay(change: &str, reopen: bool, instructions: bool) {
             "metadata":{"turn_id":turn},"internal_chat_message_metadata_passthrough":{"turn_id":turn}}),
         json!({"type":"message","role":"user","content":[{"type":"input_text","text":"continue"}]}),
     ]);
+    let moved = ["move", "move_expired"].contains(&change);
+    if moved {
+        body["input"][2]
+            .as_object_mut()
+            .unwrap()
+            .remove("internal_chat_message_metadata_passthrough");
+    }
     for pass in 0..2 {
         if pass == 1 && reopen {
             gateway = spawn_gateway_with_context(config.clone(), &path).await;
@@ -2772,8 +2782,14 @@ async fn check_stamp_replay(change: &str, reopen: bool, instructions: bool) {
             )
             .unwrap();
         let summary = view.contains("<context_summary");
-        if pass == 1 && change == "edit" {
-            assert!(!summary && view.contains("corrected text"));
+        if pass == 1 && (moved || change == "edit") {
+            let raw = if moved {
+                "alpha alpha"
+            } else {
+                "corrected text"
+            };
+            assert!(!summary && view.contains(raw), "{change}");
+            assert_eq!(counts.3, 0, "{change}");
             return;
         }
         assert!(
@@ -2782,11 +2798,28 @@ async fn check_stamp_replay(change: &str, reopen: bool, instructions: bool) {
             view.contains("alpha alpha")
         );
         assert_eq!(counts, (1, 5, 1, 1));
-        if pass == 0 && change == "both" && reopen {
+        if pass == 1 {
+            return;
+        }
+        if moved {
+            body["input"][2].as_object_mut().unwrap().remove("metadata");
+            body["input"][2]["internal_chat_message_metadata_passthrough"] =
+                json!({"turn_id":turn});
+            if change == "move_expired" {
+                conn.execute(
+                    "UPDATE messages SET item_json = '', expired_at = unixepoch()
+                     WHERE reference IN ('m000003', 'm000004')",
+                    [],
+                )
+                .unwrap();
+            }
+        }
+        if change == "both" && reopen {
             // Digests captured from the same fixture on v3 before this fix.
             // Expire the summarized pair so reopening cannot rehash their bodies.
             conn.execute_batch(
-                "PRAGMA user_version = 3;
+                "ALTER TABLE messages DROP COLUMN legacy_fingerprint;
+                 PRAGMA user_version = 3;
                  UPDATE messages SET item_json = '', expired_at = unixepoch(),
                     fingerprint = CASE reference
                         WHEN 'm000003' THEN '9e900d44c3c27838a719374268a4e5c1bbd8fadcf956c0395b3296585af4c4d0'
@@ -2795,12 +2828,12 @@ async fn check_stamp_replay(change: &str, reopen: bool, instructions: bool) {
             )
             .unwrap();
         }
-        if matches!(change, "metadata" | "both") {
+        if ["metadata", "both"].contains(&change) {
             for i in [2, 3] {
                 body["input"][i].as_object_mut().unwrap().remove("metadata");
             }
         }
-        if matches!(change, "content" | "both") {
+        if ["content", "both"].contains(&change) {
             body["input"][3].as_object_mut().unwrap().remove("content");
         }
         if change == "edit" {
