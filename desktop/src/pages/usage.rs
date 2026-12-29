@@ -577,11 +577,7 @@ impl UsagePage {
             loop {
                 cx.background_executor().timer(TRAFFIC_POLL_INTERVAL).await;
                 let polled = page.update(cx, |page, cx| {
-                    if page.active
-                        && page.view == UsageView::Overview
-                        && page.traffic_open
-                        && RANGES[page.range] == 1
-                    {
+                    if page.periodic_overview(cx) && page.traffic_open && RANGES[page.range] == 1 {
                         page.reload_traffic(cx);
                     }
                 });
@@ -597,10 +593,16 @@ impl UsagePage {
             loop {
                 cx.background_executor().timer(OVERVIEW_POLL_INTERVAL).await;
                 let polled = page.update(cx, |page, cx| {
-                    if page.active && page.view == UsageView::Overview && !page.loading {
+                    if page.periodic_overview(cx) && !page.loading {
                         page.reload_daily(cx);
                         page.reload_hourly_by_provider(cx);
-                        page.refresh_quotas_if_due(cx);
+                        if page
+                            .last_quota_refresh
+                            .is_none_or(|time| time.elapsed() >= QUOTA_REFRESH_INTERVAL)
+                        {
+                            page.last_quota_refresh = Some(Instant::now());
+                            page.refresh_all_quotas(false, cx);
+                        }
                         if page.traffic_open && RANGES[page.range] != 1 {
                             page.reload_traffic(cx);
                         }
@@ -685,7 +687,26 @@ impl UsagePage {
         }
     }
 
-    fn refresh_all_quotas(&self, cx: &mut Context<Self>) {
+    // The CLI marks community relays. Keep interactive reads, local charts
+    // and direct gateways live without polling a relay from short-lived CLIs.
+    fn periodic_overview(&self, cx: &App) -> bool {
+        self.active
+            && self.view == UsageView::Overview
+            && self.remote.as_ref().is_none_or(|id| {
+                Store::global(cx)
+                    .read(cx)
+                    .providers
+                    .value
+                    .as_ref()
+                    .is_some_and(|list| {
+                        list.providers
+                            .iter()
+                            .any(|p| &p.id == id && !p.remote_relay)
+                    })
+            })
+    }
+
+    fn refresh_all_quotas(&self, include_relay: bool, cx: &mut Context<Self>) {
         let store = Store::global(cx);
         if store.read(cx).preview() {
             return;
@@ -698,7 +719,9 @@ impl UsagePage {
             .map(|list| {
                 list.providers
                     .iter()
-                    .filter(|provider| provider.enabled)
+                    .filter(|provider| {
+                        provider.enabled && (include_relay || !provider.remote_relay)
+                    })
                     .map(|provider| provider.id.clone())
                     .collect()
             })
@@ -725,7 +748,7 @@ impl UsagePage {
         // The store keeps one quota read in flight per provider, so forcing
         // this on activation cannot stack requests.
         self.last_quota_refresh = Some(Instant::now());
-        self.refresh_all_quotas(cx);
+        self.refresh_all_quotas(true, cx);
     }
 
     fn usage_args(&self) -> Vec<String> {
@@ -1527,7 +1550,7 @@ impl UsagePage {
                             .loading(any_quota_loading || self.hourly_loading)
                             .on_click(cx.listener(|page, _, _, cx| {
                                 page.last_quota_refresh = Some(Instant::now());
-                                page.refresh_all_quotas(cx);
+                                page.refresh_all_quotas(true, cx);
                                 page.reload_hourly_by_provider(cx);
                             })),
                     ),

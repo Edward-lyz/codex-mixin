@@ -32,6 +32,9 @@ mod diagnostics;
 #[cfg(unix)]
 #[path = "common/ducx.rs"]
 mod ducx;
+#[cfg(debug_assertions)]
+#[path = "gateway_startup/encrypted_share.rs"]
+mod encrypted_share;
 #[cfg(target_os = "linux")]
 #[path = "gateway_startup/managed_retirement.rs"]
 mod managed_retirement;

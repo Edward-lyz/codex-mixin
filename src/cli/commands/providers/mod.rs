@@ -207,6 +207,7 @@ pub(in crate::cli) fn list_providers(json_output: bool) -> anyhow::Result<()> {
                     "routable_model_count": readiness.routable_model_count,
                 });
                 if let Some(obj) = item.as_object_mut() {
+                    obj.insert("remote_relay".to_owned(), json!(provider.is_relay_mixin()));
                     obj.insert(
                         "cache_warmup".to_owned(),
                         json!(provider.cache_warmup_policy()),

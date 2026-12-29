@@ -664,7 +664,11 @@ pub(in crate::cli) async fn watch_runtime_config(
     let mut keychain_tick = 0u32;
     let mut pending_official = false;
     let mut catalog_task_running = true;
-    // Check a remote revision at the existing minimum refresh interval.
+    // Encrypted shares notify over an authenticated multiplexed stream.
+    let mut relays = codex_mixin::application::provider::remote::RelayCatalogs::default();
+    let (catalog_tx, mut catalog_rx) = tokio::sync::mpsc::channel(1);
+    relays.reconcile(&served, &catalog_tx);
+    // Direct LAN and HTTPS gateways retain their configured refresh interval.
     // Keep slow VPS requests out of both the reload loop and local discovery.
     let cadence = Duration::from_secs(codex_mixin::provider::MIN_MODEL_REFRESH_INTERVAL_SECONDS);
     let mut remote_tick = tokio::time::interval(cadence);
@@ -676,13 +680,17 @@ pub(in crate::cli) async fn watch_runtime_config(
     loop {
         tokio::select! {
             _ = interval.tick() => {}
+            Some(()) = catalog_rx.recv() => {
+                refresh_client_models_after_change(metadata.is_some()).await;
+                continue;
+            }
             Some(next) = pending.next(), if !pending.is_empty() => {
                 revisions = next;
                 continue;
             }
             scheduled = remote_tick.tick(), if pending.is_empty() => {
                 let targets = served.providers.iter()
-                    .filter(|p| p.enabled && p.is_remote_mixin() && p.model_refresh.is_none_or(|policy| policy.enabled))
+                    .filter(|p| p.enabled && p.is_remote_mixin() && !p.is_relay_mixin() && p.model_refresh.is_none_or(|policy| policy.enabled))
                     .map(|p| (p.id.clone(), p.model_refresh.map_or(cadence, |policy| Duration::from_secs(policy.interval_seconds))))
                     .collect::<Vec<_>>();
                 if targets.is_empty() {
@@ -737,6 +745,7 @@ pub(in crate::cli) async fn watch_runtime_config(
             if effective != served || pending_official {
                 live.apply(next).await?;
                 served = effective;
+                relays.reconcile(&served, &catalog_tx);
                 pending_official = false;
                 tracing::info!(%bind, "gateway state reloaded from stored configuration");
             }

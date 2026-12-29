@@ -65,6 +65,7 @@ fn capabilities() -> Value {
             "context_compact_export": true,
             "cors_configuration": true,
             "remote_sharing": true,
+            "relay_catalog_notifications": true,
             "sampled_quota_budgets": true,
             "claude_desktop_routing": true,
             "official_ech_proxy": true,

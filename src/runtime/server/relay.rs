@@ -313,9 +313,14 @@ pub(super) async fn watch(routes: Receiver<Router>) {
                     };
                     if current.ready() { delay = POLL; }
                 }
-                _ = &mut attempt => {
-                    tracing::warn!("sharing disconnected; retrying");
-                    let retry = tokio::time::Instant::now() + delay;
+                result = &mut attempt => {
+                    let pause = result.as_ref().err()
+                        .and_then(|e| e.downcast_ref::<crate::provider::tunnel::BudgetPause>())
+                        .map(|p| Duration::from_secs(p.0));
+                    let wait = pause.unwrap_or(delay);
+                    tracing::warn!(seconds = wait.as_secs(), daily_budget = pause.is_some(), "sharing disconnected; backing off");
+                    let retry = tokio::time::Instant::now() + wait;
+                    // Only a daily budget refusal warrants a long pause.
                     delay = (delay * 2).min(MAX_BACKOFF);
                     while tokio::time::Instant::now() < retry {
                         tokio::time::sleep(POLL).await;

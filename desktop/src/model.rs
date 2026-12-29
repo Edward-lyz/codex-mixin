@@ -186,6 +186,8 @@ pub struct Provider {
     pub preset_id: Option<String>,
     #[serde(default)]
     pub remote_limited: bool,
+    #[serde(default)]
+    pub remote_relay: bool,
     pub base_url: Option<String>,
     pub website_url: Option<String>,
     pub api_path: Option<String>,

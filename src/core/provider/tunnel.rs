@@ -21,6 +21,18 @@ use tokio_util::io::{CopyToBytes, SinkWriter, StreamReader};
 
 pub(crate) const COMMUNITY: &str = "https://mixin.edwardlyz.top/_mixin";
 pub(crate) const LINK: &str = "mixin+e2e://mixin.edwardlyz.top/";
+// Negotiated only inside the authenticated, pinned HTTP/2 session. Older
+// publishers ignore this header and reply with an ordinary conditional GET.
+pub(crate) const WATCH: &str = "x-mixin-catalog-watch";
+pub(crate) const IDLE: Duration = Duration::from_secs(600);
+// Activity is just a wake-up hint. Bound the queue to one connection's
+// maximum H2 fan-out. Keep no requests, grants or conversation data.
+pub(crate) static ACTIVITY: LazyLock<tokio::sync::broadcast::Sender<String>> =
+    LazyLock::new(|| tokio::sync::broadcast::channel(32).0);
+
+#[derive(Debug, thiserror::Error)]
+#[error("community relay daily budget exhausted; retry in {0} seconds")]
+pub(crate) struct BudgetPause(pub u64);
 // This origin must never resolve through ordinary DNS, including on old clients.
 const INTERNAL: &str = "https://relay.mixin.invalid/";
 const SERVER_NAME: &str = "relay.mixin.invalid";
@@ -47,6 +59,10 @@ pub(crate) fn verify_session(state: &rustls::CommonState) -> anyhow::Result<()> 
 }
 pub(crate) fn is_tunnel(url: &str) -> bool {
     url.starts_with(INTERNAL)
+}
+pub(crate) fn relay_pin(base: &str) -> Option<&str> {
+    base.strip_prefix(INTERNAL)?
+        .strip_suffix(super::remote::MOUNT)
 }
 pub(crate) fn root(pin: &str) -> String {
     format!("{INTERNAL}{pin}")
@@ -193,7 +209,21 @@ pub(crate) async fn socket(path: &str) -> anyhow::Result<Socket> {
         None,
         Some(connector),
     )
-    .await?;
+    .await
+    .map_err(|error| {
+        if let tokio_tungstenite_proxy::tungstenite::Error::Http(reply) = &error
+            && reply.status().as_u16() == 429
+            && let Some(seconds) = reply
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse::<u64>().ok())
+        {
+            // The daily reset is never more than one day away.
+            return anyhow::Error::new(BudgetPause(seconds.clamp(1, 86_400)));
+        }
+        anyhow::Error::new(error)
+    })?;
     Ok(socket)
 }
 
@@ -216,7 +246,12 @@ pub(crate) fn pipe(
 }
 
 type Sender = SendRequest<reqwest::Body>;
-type Session = Arc<Mutex<Option<(Sender, tokio::time::Instant)>>>;
+#[derive(Default)]
+struct Channel {
+    live: Option<(Sender, tokio::time::Instant)>,
+    retry: Option<tokio::time::Instant>,
+}
+type Session = Arc<Mutex<Channel>>;
 // Reuse a multiplexed encrypted session for discovery, quotas and inference.
 // Clone the per-host lock before doing I/O so unrelated hosts do not block.
 static SESSIONS: LazyLock<Mutex<HashMap<String, Session>>> = LazyLock::new(Default::default);
@@ -228,18 +263,33 @@ async fn channel(pin: &str) -> anyhow::Result<Sender> {
             Arc::strong_count(s) > 1
                 || s.try_lock().is_ok_and(|cached| {
                     cached
-                        .as_ref()
-                        .is_some_and(|(sender, _)| !sender.is_closed())
+                        .retry
+                        .is_some_and(|end| end > tokio::time::Instant::now())
+                        || cached
+                            .live
+                            .as_ref()
+                            .is_some_and(|(sender, _)| !sender.is_closed())
                 })
         });
         sessions.entry(pin.to_owned()).or_default().clone()
     };
     let mut cached = slot.lock().await;
-    if let Some((sender, last)) = cached.as_mut().filter(|(s, _)| !s.is_closed()) {
+    if let Some((sender, last)) = cached.live.as_mut().filter(|(s, _)| !s.is_closed()) {
         *last = tokio::time::Instant::now();
         return Ok(sender.clone());
     }
-    let mut ws = socket(&format!("client/{pin}")).await?;
+    if let Some(end) = cached.retry
+        && let Some(remaining) = end.checked_duration_since(tokio::time::Instant::now())
+    {
+        return Err(BudgetPause(remaining.as_secs().max(1)).into());
+    }
+    let mut ws = socket(&format!("client/{pin}"))
+        .await
+        .inspect_err(|error| {
+            if let Some(pause) = error.downcast_ref::<BudgetPause>() {
+                cached.retry = Some(tokio::time::Instant::now() + Duration::from_secs(pause.0));
+            }
+        })?;
     let Some(Message::Binary(der)) = ws.try_next().await? else {
         anyhow::bail!("publisher unavailable")
     };
@@ -266,22 +316,22 @@ async fn channel(pin: &str) -> anyhow::Result<Sender> {
         let _ = connection.await;
     });
     let now = tokio::time::Instant::now();
-    *cached = Some((sender.clone(), now));
+    cached.live = Some((sender.clone(), now));
+    cached.retry = None;
     // Do not leave a socket subscribed indefinitely after a provider is removed.
     // Dropping the pool's handle still permits active response bodies to finish.
     let weak = Arc::downgrade(&slot);
     tokio::spawn(async move {
-        // Span two normal five-minute catalog checks to avoid repeated TLS handshakes.
-        const IDLE: Duration = Duration::from_secs(600);
+        // Sessions stay warm across nearby turns without a network keepalive.
         loop {
             tokio::time::sleep(IDLE).await;
             let Some(slot) = weak.upgrade() else { break };
             let mut session = slot.lock().await;
-            let Some((sender, last)) = session.as_ref() else {
+            let Some((sender, last)) = session.live.as_ref() else {
                 break;
             };
             if sender.is_closed() || last.elapsed() >= IDLE {
-                session.take();
+                session.live.take();
                 break;
             }
         }
@@ -301,6 +351,11 @@ pub(crate) async fn execute(
     let (pin, resource) = raw.split_once('/').context("missing relay route")?;
     validate_pin(pin)?;
     ensure!(resource.starts_with("mixin/v1/"), "invalid relay resource");
+    let watching =
+        resource == "mixin/v1/models" && request.headers().get(WATCH).is_some_and(|v| v == "1");
+    let activity = (!matches!(resource, "mixin/v1/models" | "mixin/v1/pair")
+        && ACTIVITY.receiver_count() > 0)
+        .then(|| pin.to_owned());
     let uri = format!("https://{SERVER_NAME}/{resource}");
     let mut sender = tokio::time::timeout(Duration::from_secs(15), channel(pin))
         .await
@@ -324,9 +379,18 @@ pub(crate) async fn execute(
     })
     .await
     .context("remote gateway timed out")??;
+    if let Some(pin) = activity {
+        let _ = ACTIVITY.send(pin);
+    }
+    let subscription = watching && response.headers().get(WATCH).is_some_and(|v| v == "1");
     // An idle peer must not keep a disconnected recipient's stream alive.
     let (parts, body) = response.into_parts();
     let mut body = axum::body::Body::new(body).into_data_stream();
+    if subscription {
+        // The catalog follower owns this stream's idle deadline. Waiting for
+        // one invalidation should never turn into periodic request timeouts.
+        return Ok(hyper::Response::from_parts(parts, reqwest::Body::wrap_stream(body)).into());
+    }
     let stream = async_stream::stream! {
         loop {
             match tokio::time::timeout(timeout,body.next()).await {

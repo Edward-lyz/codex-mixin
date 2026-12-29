@@ -222,6 +222,44 @@ impl ProviderDefinition {
         self.preset_id.as_deref() == Some(PRESET_ID)
     }
 
+    /// Encrypted shares use a live invalidation stream instead of the LAN timer.
+    pub fn is_relay_mixin(&self) -> bool {
+        self.is_remote_mixin() && super::tunnel::is_tunnel(&self.base_url)
+    }
+
+    /// Only a negotiated invalidation can trigger another automatic read.
+    /// Legacy hosts can answer a conditional GET with either 304 or 200.
+    pub(crate) async fn catalog_changed(&self, tag: &str) -> anyhow::Result<bool> {
+        use super::tunnel;
+        validate(self)?;
+        ensure!(self.is_relay_mixin(), "expected an encrypted remote");
+        let request = Client::builder()
+            .no_proxy()
+            .build()?
+            .get(format!("{}/v1/models", self.base_url))
+            .bearer_auth(&self.auth.api_key)
+            .header(reqwest::header::IF_NONE_MATCH, tag)
+            .header(tunnel::WATCH, "1")
+            .build()?;
+        let mut reply = tunnel::execute(request, Duration::from_secs(30)).await?;
+        if reply.status() == reqwest::StatusCode::NOT_MODIFIED {
+            return Ok(false);
+        }
+        ensure!(
+            reply.status() == reqwest::StatusCode::OK,
+            "remote catalog watch returned {}",
+            reply.status()
+        );
+        if !reply.headers().get(tunnel::WATCH).is_some_and(|v| v == "1") {
+            return Ok(false);
+        }
+        ensure!(
+            reply.chunk().await?.is_some_and(|b| b.as_ref() == b"1"),
+            "remote catalog watch ended"
+        );
+        Ok(true)
+    }
+
     pub fn is_limited_remote(&self) -> bool {
         self.is_remote_mixin()
             && self

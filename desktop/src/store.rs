@@ -157,7 +157,13 @@ impl Store {
                                     .is_none_or(|last| last.elapsed() >= QUOTA_REFRESH_INTERVAL)
                             {
                                 if let Some(list) = &store.providers.value {
-                                    if list.providers.iter().any(|p| p.enabled && p.id == *id) {
+                                    // A timer-driven CLI query would open a fresh relay
+                                    // connection every minute, even behind a hidden tray.
+                                    if list
+                                        .providers
+                                        .iter()
+                                        .any(|p| p.enabled && p.id == *id && !p.remote_relay)
+                                    {
                                         store.refresh_quota(&id.clone(), cx);
                                     }
                                 } else if !store.providers.loading {

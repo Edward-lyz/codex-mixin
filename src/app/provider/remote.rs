@@ -1,5 +1,6 @@
 use anyhow::{Context, ensure};
 use serde_json::{Value, json};
+use std::time::Duration;
 
 use crate::config::devices;
 pub use crate::config::devices::{keys, list, revoke, revoke_key};
@@ -7,6 +8,8 @@ use crate::config::sharing::{Sharing, lan_ips};
 use crate::gateway_access::{AccessLimits, BudgetSource};
 use crate::provider::tunnel;
 use crate::provider::{ModelSelectionMode, ProviderPreset, remote};
+use tokio::sync::{broadcast, mpsc};
+use tokio_util::task::AbortOnDropHandle;
 
 /// Bound terminal and shell input while allowing reverse-proxy path prefixes.
 pub const MAX_LINK_BYTES: usize = 4096;
@@ -105,6 +108,141 @@ pub async fn unshare() -> anyhow::Result<()> {
         .context("sharing is still shutting down")?;
     }
     Ok(())
+}
+
+/// One subscriber per enabled relay grant. Reloading unrelated settings or
+/// committing the newly discovered catalog must not reconnect the watcher.
+#[derive(Default)]
+pub struct RelayCatalogs {
+    active: std::collections::HashMap<String, Follower>,
+}
+
+struct Follower {
+    base: String,
+    credential: String,
+    refresh: Option<crate::provider::ModelRefreshPolicy>,
+    _task: AbortOnDropHandle<()>,
+}
+
+impl RelayCatalogs {
+    pub fn reconcile(&mut self, config: &crate::config::GatewayConfig, updates: &mpsc::Sender<()>) {
+        let targets = config.providers.iter().filter(|p| {
+            p.enabled && p.is_relay_mixin() && p.model_refresh.is_none_or(|r| r.enabled)
+        });
+        self.active.retain(|id, current| {
+            targets.clone().any(|p| {
+                p.id == *id
+                    && current.base == p.base_url
+                    && current.credential == p.auth.api_key
+                    && current.refresh == p.model_refresh
+            })
+        });
+        for provider in targets {
+            self.active.entry(provider.id.clone()).or_insert_with(|| {
+                let task = tokio::spawn(follow_catalog(provider.clone(), updates.clone()));
+                Follower {
+                    base: provider.base_url.clone(),
+                    credential: provider.auth.api_key.clone(),
+                    refresh: provider.model_refresh,
+                    _task: AbortOnDropHandle::new(task),
+                }
+            });
+        }
+    }
+}
+
+async fn demand(rx: &mut broadcast::Receiver<String>, pin: &str) {
+    loop {
+        match rx.recv().await {
+            Ok(active) if active == pin => return,
+            Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(broadcast::error::RecvError::Closed) => return,
+        }
+    }
+}
+
+async fn wait_for_catalog(
+    provider: &crate::provider::ProviderDefinition,
+    known: &str,
+    wake: &mut broadcast::Receiver<String>,
+    pin: &str,
+    last_use: &mut tokio::time::Instant,
+) -> Option<anyhow::Result<bool>> {
+    let wait = provider.catalog_changed(known);
+    tokio::pin!(wait);
+    loop {
+        tokio::select! {
+            result = &mut wait => return Some(result),
+            _ = demand(wake, pin) => *last_use = tokio::time::Instant::now(),
+            _ = tokio::time::sleep_until(*last_use + tunnel::IDLE) => return None,
+        }
+    }
+}
+
+async fn follow_catalog(provider: crate::provider::ProviderDefinition, updates: mpsc::Sender<()>) {
+    use tokio::time::Instant;
+    let Some(pin) = tunnel::relay_pin(&provider.base_url) else {
+        return;
+    };
+    let mut wake = tunnel::ACTIVITY.subscribe();
+    let mut tag = None;
+    let mut last_use = Instant::now();
+    let legacy_delay = Duration::from_secs(
+        provider
+            .model_refresh
+            .map_or(crate::provider::MIN_MODEL_REFRESH_INTERVAL_SECONDS, |p| {
+                p.interval_seconds
+            }),
+    );
+    loop {
+        // Bound startup discovery like LAN discovery. Waiting for a later
+        // notification must not occupy one of the network permits.
+        static READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+        let Ok(permit) = READS.acquire().await else {
+            return;
+        };
+        let refreshed = refresh(provider.id.clone(), tag.take()).await;
+        drop(permit);
+        let mut next = Instant::now();
+        match refreshed {
+            Ok((revision, changed)) => {
+                tag = revision;
+                if changed {
+                    // This is a coalesced wake-up; the managed client always
+                    // reads the entire committed catalog on receipt.
+                    let _ = updates.try_send(());
+                }
+            }
+            Err(error) => {
+                tracing::warn!(provider_id = %provider.id, %error, "remote catalog unavailable; waiting for use");
+            }
+        }
+        if let Some(known) = tag.as_deref() {
+            match wait_for_catalog(&provider, known, &mut wake, pin, &mut last_use).await {
+                Some(Ok(true)) => {
+                    // Collapse bursts of config saves and bound a noisy peer.
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                }
+                Some(Ok(false)) => next += legacy_delay,
+                Some(Err(error)) => {
+                    tracing::debug!(provider_id = %provider.id, %error, "catalog subscription closed");
+                }
+                None => {}
+            }
+        } else {
+            next += legacy_delay;
+        }
+        // No timer can initiate a network request here. Older peers, idle
+        // sessions and outages only revalidate on demand or manual discovery.
+        loop {
+            demand(&mut wake, pin).await;
+            last_use = Instant::now();
+            if last_use >= next {
+                break;
+            }
+        }
+    }
 }
 
 /// Conditional background discovery, also used by a foreground Mixin
@@ -518,8 +656,8 @@ pub async fn join(
         None => root.host_str().context("missing Mixin host")?.to_owned(),
     };
     provider.base_url = format!("{}{}", root.as_str().trim_end_matches('/'), remote::MOUNT);
-    // Keep conditional refreshes on a shared relay ten times less frequent
-    // than the usual 30-second LAN interval. Manual discovery remains immediate.
+    // On legacy relays this interval is a demand-driven cooldown. New relays
+    // send encrypted invalidations; manual discovery remains immediate.
     if tunnel::is_tunnel(&address) {
         provider.model_refresh = Some(crate::provider::ModelRefreshPolicy {
             enabled: true,
