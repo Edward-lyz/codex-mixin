@@ -5,23 +5,23 @@
 <h1 align="center">Codex Mixin</h1>
 
 <p align="center">
-  <strong>小而美的本地 AI 网关</strong><br>
-  极致性能和极致颜值
+  <strong>小而美的 AI 网关</strong><br>
+  隐私优先的全能选手
 </p>
 
 <p align="center">
   <a href="#快速安装"><strong>下载</strong></a> ·
   <a href="https://mixin.edwardlyz.top/">官网</a> ·
-  <a href="#支持的-agent">52 款 Agent</a> ·
-  <a href="https://github.com/Edward-lyz/codex-mixin/wiki">文档</a> ·
   <a href="README_en.md">English</a>
 </p>
 
-**原生的 Codex 体验** 用订阅账号或 API Key [添加模型](docs/assets/APP-Console-Models.png)，为[常用助手](docs/assets/APP-Console-Agents.png)打开接入开关。Codex 选择「官方账号 + 自定义模型」后，两类模型并排显示，原来的登录和会话都在。Dots，语音和原生功能全部保留，跨供应商调用子代理兼容加密密文，丝滑无阻。
+**原生的 Codex 体验**。用订阅账号或 API Key [添加模型](docs/assets/APP-Console-Models.png)，为[常用助手](docs/assets/APP-Console-Agents.png)打开接入开关。Codex 选择「官方账号 + 自定义模型」后，两类模型并排显示，原来的登录和会话都在。Dots，语音和原生功能全部保留，跨供应商调用子代理兼容加密密文，丝滑无阻。
 
 **极致的性能打磨**。Rust 核心反复优化，UI 层面精雕细琢，不浪费每一次内存使用。仅 [3.6MB](docs/benchmarks/2026-12-15-gateway-memory.md) 内存即可完成所有任务，为你而生。
 
-**广泛的框架支持**：统一管理 Claude Code、Claude 桌面版、ZCode、DSH、Pi、Pi Roam 等 [52 款编程助手](#支持的-agent)。
+**广泛的框架支持**。统一管理 Claude Code、Claude 桌面版、ZCode、DSH、Pi、Pi Roam 等 [52 款编程助手](#支持的-agent-框架)。
+
+**丝滑的远程分享**。多个设备之间不想来回配置？想和朋友一起拼车？没问题。Mixin 自带丝滑的远程分享功能，一步分享链接，一步接入其他设备，共享额度一起开发。
 
 **合理的上下文管理**。内置 [Billion Context](docs/context-engine.md#模型侧接口) 原版算法后逐步打磨，为模型长上下文工作保驾护航。
 
@@ -29,7 +29,9 @@
 
 **实时的查看用量。** 每次请求用了哪个模型、等了多久、预计花了多少，都能在[用量](docs/assets/APP-Console-Usage.png)里查到。
 
-**原生的插件能力**。代码的每一层都做好了[插件](#原生插件)准备，无论远端还是[本地开发](docs/extension.md)都可以丝滑接入。
+**原生的插件能力**。代码的每一层都做好了[插件](#原生插件)准备，无论远端还是[本地开发](docs/extension.md)都可以丝滑接入。想领免费 Token？没问题。想反代出来用？没问题，插件市场任君选择。
+
+**AGY 反代的最佳伴侣**。针对 AGY CLI 作为模型提供商时，创新性地将任何Agent 框架传入的请求剔除敏感词后转化为 AGY 官方历史会话并续接，带来丝滑的反代体验和极低风险的使用效果。
 
 **高效的数字提醒**。你关心的任何一个额度，都可以直接显示在[菜单栏](RELEASE_NOTES.md#v106)实时刷新，不再为了额度忧心。
 
@@ -40,10 +42,6 @@
 | macOS | [Apple Silicon](https://github.com/Edward-lyz/codex-mixin/releases/latest/download/codex-mixin-aarch64-apple-darwin.dmg) · [Intel](https://github.com/Edward-lyz/codex-mixin/releases/latest/download/codex-mixin-x86_64-apple-darwin.dmg) | 打开 `.dmg`，将应用拖入「应用程序」 |
 | Windows | [x64](https://github.com/Edward-lyz/codex-mixin/releases/latest/download/codex-mixin-windows-x86_64-setup.exe) · [ARM64](https://github.com/Edward-lyz/codex-mixin/releases/latest/download/codex-mixin-windows-aarch64-setup.exe) | 运行 `.exe` 安装程序 |
 | Linux | [x64](https://github.com/Edward-lyz/codex-mixin/releases/latest/download/codex-mixin-app-x86_64-unknown-linux-gnu.tar.gz) · [ARM64](https://github.com/Edward-lyz/codex-mixin/releases/latest/download/codex-mixin-app-aarch64-unknown-linux-gnu.tar.gz) | 解压后进入目录，运行 `./install.sh` |
-
-在 **服务商** 里登录或填入 API Key，勾选模型并应用更改。在 **Agent** 里接入助手，重启助手后就能选用新模型。要恢复原配置，关闭对应的接入开关。
-
-[Codex Desktop 图解](https://mixin.edwardlyz.top/guides/codex-desktop-custom-models/) · [Claude Code 图解](https://mixin.edwardlyz.top/guides/claude-code-openai-api/) · [全部安装包与校验和](https://github.com/Edward-lyz/codex-mixin/releases/latest)
 
 <details>
 <summary>用 Homebrew 安装</summary>
@@ -82,35 +80,13 @@ docker run -d --name codex-mixin \
 docker logs codex-mixin
 ```
 
-打开宿主机上的 `http://127.0.0.1:8318`，输入本次启动日志中的令牌。新卷首次启动时，在面板添加服务商并选择模型，网关会自动启动。客户端的 API 地址为 `http://127.0.0.1:8317/v1`。保留 `/data` 卷，重启时会沿用已有配置。
-
-使用反向代理时，将面板转发到 `8318` 端口，保留 `Authorization` 请求头。用 `8318` 端口的 `/` 检查面板是否可用，用 `8317` 端口的 `/healthz` 检查网关是否就绪。首次配置完成前，网关端口尚未监听。
-
 </details>
 
-### 个人云网关
+<a name="支持的-agent"></a>
 
-把服务商账号留在 VPS 上，运行 `codex-mixin serve --remote-only --bind 127.0.0.1:8317`，用 HTTPS 反向代理或 SSH 隧道接入。在服务端 **访问密钥 → 远程 Mixin** 生成一次性短链。另一台电脑在 **新增服务商 → Remote Mixin** 粘贴短链，模型和路由会自动同步。客户端可查看各服务商额度，在用量页切换本机明细和云端总量，按模型查看 Token 和预估费用。[部署、配对与吊销设备](docs/remote-mixin.md)
+## 支持的 Agent 框架
 
-### 更改配置目录
-
-在 **设置 → 诊断 → 配置目录 → 更改目录** 选择私人空目录。迁移会短暂停止空闲网关，复制配置、密钥、登录状态、数据库和恢复记录，校验后再切换。旧目录保留为恢复副本，含敏感凭据。Codex 自己的 `CODEX_HOME` 不变。
-
-```sh
-codex-mixin config location --json
-codex-mixin config relocate /path/to/mixin --dry-run
-codex-mixin config relocate /path/to/mixin
-```
-
-优先级：`CODEX_GATEWAY_CONFIG`（文件）→ `CODEX_MIXIN_HOME`（绝对目录，可用于便携部署）→ 已保存目录 → `~/.codex-mixin`。两个环境变量只选择位置，不复制数据，持久迁移前请先取消设置。Linux 在 `$XDG_CONFIG_HOME/codex-mixin/state-home.json` 记录选择，未设置 XDG 时使用 `~/.config`。
-
-如果接入 Pi 或 OpenCode 时指定了自定义路径，迁移前请将 `PI_CODING_AGENT_DIR` 设为 Pi 的实际目录、`OPENCODE_CONFIG` 设为 OpenCode 的实际文件，或先断开自定义接入再迁移。迁移中断后，下次启动会按已保存的位置恢复客户端引用。若客户端文件被手动修改，先核对冲突文件再重试。
-
-回到默认目录时，先用 `config location --json` 查看 `offline`。若为 `false`，先将默认目录的原恢复副本移到安全位置，再运行 `codex-mixin config relocate --reset` 复制当前数据。若为 `true`，可重新接入原磁盘，或直接运行 `--reset` 启用默认目录中可读取的旧副本；旧副本不含迁移后在外置盘上发生的改动。
-
-## 支持的 Agent
-
-**50 款编程助手可以使用网关模型。** Claude Desktop 支持 Code 标签页，Cline 支持 CLI 和 SDK。
+**50 款编程助手可以使用网关模型。**
 
 <table>
   <tr>
@@ -194,10 +170,6 @@ codex-mixin config relocate /path/to/mixin
   </tr>
 </table>
 
-运行 `codex-mixin agent connect piroam`，即可在 Pi Roam 的 `default` 实例中选择 `codex-mixin` 下的模型。Pi CLI 的配置保持不变。
-
-在 CrommaCode 中选择本地 Agent，再将 Codex Mixin 设为模型提供商。[查看各客户端的接入条件](docs/agent-integration-contracts.md)
-
 ## 服务商
 
 网关在 OpenAI Responses、Chat Completions、Anthropic Messages 和 Gemini 之间转换请求与流式响应，支持工具调用和图片。
@@ -221,8 +193,6 @@ codex-mixin config relocate /path/to/mixin
 | Amazon Bedrock | `aws-bedrock` | Bedrock API Key 或 AWS SigV4 |
 | 自定义兼容端点 | `custom` | 自定义请求头和密钥，按上游选择协议 |
 
-仅配置 OpenCode Go 密钥时，运行 `codex-mixin --no-tui quota --provider <服务商ID>` 即可查看 5 小时、周和月额度及已知重置时间。已配置工作区 ID 与 Cookie 的实例继续读取网页账单。
-
 </details>
 
 ## 原生插件
@@ -233,7 +203,7 @@ codex-mixin config relocate /path/to/mixin
 
 ## 数据与隐私
 
-Mixin 默认不上报使用统计或崩溃日志。网关默认监听 `127.0.0.1:8317`，请求发给所选模型的服务商。开启[上下文引擎](docs/context-engine.md)后，较早的消息归档在本地，模型需要时可以查回原文。
+Mixin 永远不上报使用统计或崩溃日志。网关默认监听 `127.0.0.1:8317`，请求发给所选模型的服务商。开启[上下文引擎](docs/context-engine.md)后，较早的消息归档在本地，模型需要时可以查回原文。
 
 <details>
 <summary>哪些操作会联网？</summary>

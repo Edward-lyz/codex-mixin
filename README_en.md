@@ -5,15 +5,13 @@
 <h1 align="center">Codex Mixin</h1>
 
 <p align="center">
-  <strong>A small, elegant local AI gateway</strong><br>
-  Peak performance and beautiful design
+  <strong>A small, elegant AI gateway</strong><br>
+  An all-rounder that puts privacy first
 </p>
 
 <p align="center">
   <a href="#quick-install"><strong>Download</strong></a> ·
   <a href="https://mixin.edwardlyz.top/en/">Website</a> ·
-  <a href="#supported-agents">52 agents</a> ·
-  <a href="https://github.com/Edward-lyz/codex-mixin/wiki">Docs</a> ·
   <a href="README.md">简体中文</a>
 </p>
 
@@ -21,7 +19,9 @@
 
 **Tuned for performance.** From the finely tuned Rust core to the carefully crafted interface, every byte counts. Built for you, Mixin handles it all with just [3.6 MB](docs/benchmarks/2026-12-15-gateway-memory.md) of memory.
 
-**Broad support for agent frameworks.** Connect and manage [52 agent harnesses](#supported-agents) in one place, including Claude Code, Claude Desktop, ZCode, DSH, Pi, and Pi Roam.
+**Broad support for agent frameworks.** Manage [52 coding assistants](#supported-agent-frameworks) in one place, including Claude Code, Claude Desktop, ZCode, DSH, Pi, and Pi Roam.
+
+**Seamless remote sharing.** Tired of setting up the same models on every device? Want to share your quota with friends? Generate a link in Mixin, paste it on another device, and start coding together.
 
 **Smarter context management.** We started with the original [Billion Context](docs/context-engine.md#模型侧接口) algorithm and refined it over time to help models stay on track through long conversations.
 
@@ -29,7 +29,9 @@
 
 **Real-time usage tracking.** Open [Usage](docs/assets/APP-Console-Usage.png) to see which model handled each request, how long it took, and how much it likely cost.
 
-**Native plugin support.** Every layer of Mixin supports [plugins](#native-plugins), so you can integrate them whether you develop remotely or [locally](docs/extension.md).
+**Native plugin support.** Every layer of Mixin supports [plugins](#native-plugins), whether you install them from a remote source or [build them locally](docs/extension.md). Want to claim free tokens or use a model through a reverse proxy? The plugin marketplace has options for both.
+
+**The ideal companion for proxying AGY.** When you use the AGY CLI as a model provider, Mixin filters sensitive terms from requests sent by any agent framework, converts the conversation history to AGY’s native format, and resumes the session in the official CLI. This approach keeps conversations flowing through the reverse proxy while minimizing risk.
 
 **Quotas at a glance.** Pin the quota you care about to the [menu bar](RELEASE_NOTES.md#v106-2) and watch it update in real time. You’ll always know how much you have left.
 
@@ -41,14 +43,10 @@
 | Windows | [x64](https://github.com/Edward-lyz/codex-mixin/releases/latest/download/codex-mixin-windows-x86_64-setup.exe) · [ARM64](https://github.com/Edward-lyz/codex-mixin/releases/latest/download/codex-mixin-windows-aarch64-setup.exe) | Run the `.exe` installer. |
 | Linux | [x64](https://github.com/Edward-lyz/codex-mixin/releases/latest/download/codex-mixin-app-x86_64-unknown-linux-gnu.tar.gz) · [ARM64](https://github.com/Edward-lyz/codex-mixin/releases/latest/download/codex-mixin-app-aarch64-unknown-linux-gnu.tar.gz) | Run `./install.sh` from the extracted directory. |
 
-In **Providers**, sign in or enter an API key, select your models, and click **Apply model changes**. Connect your coding assistant in **Agents**, then restart it to see the new models. Toggle the connection off to restore the original settings.
-
-[Codex Desktop guide (Chinese)](https://mixin.edwardlyz.top/guides/codex-desktop-custom-models/) · [Claude Code guide (Chinese)](https://mixin.edwardlyz.top/guides/claude-code-openai-api/) · [All downloads and checksums](https://github.com/Edward-lyz/codex-mixin/releases/latest)
-
 <details>
 <summary>Install with Homebrew</summary>
 
-For the macOS desktop app:
+Run these commands to install the macOS desktop app.
 
 ```sh
 brew tap edward-lyz/codex-mixin https://github.com/Edward-lyz/codex-mixin
@@ -62,7 +60,7 @@ For the standalone CLI on macOS or Linux, replace `--cask` with `--formula` on t
 <details>
 <summary>CLI and web panel (macOS / Linux)</summary>
 
-Install the standalone CLI without the desktop app. The default location is `~/.local/bin`:
+Install the CLI without the desktop app. The default location is `~/.local/bin`.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Edward-lyz/codex-mixin/main/scripts/install.sh | sh
@@ -73,7 +71,7 @@ Follow the printed `PATH` instructions. Run `codex-mixin panel --bind 127.0.0.1:
 </details>
 
 <details>
-<summary>Run the gateway and web panel in Docker</summary>
+<summary>Deploy with Docker</summary>
 
 ```sh
 docker run -d --name codex-mixin \
@@ -82,35 +80,13 @@ docker run -d --name codex-mixin \
 docker logs codex-mixin
 ```
 
-Open `http://127.0.0.1:8318` on the host and enter the token from the latest startup logs. On a fresh volume, add a provider and select models in the panel. The gateway starts automatically and clients can use `http://127.0.0.1:8317/v1`. Keep the `/data` volume to reuse the configuration across restarts.
-
-When using a reverse proxy, forward the panel to port `8318` and preserve the `Authorization` header. Check panel availability at `/` on port `8318` and gateway readiness at `/healthz` on port `8317`. The gateway port stays closed until a provider is configured.
-
 </details>
 
-### Personal cloud gateway
+<a name="supported-agents"></a>
 
-Keep your provider accounts on a VPS. Run `codex-mixin serve --remote-only --bind 127.0.0.1:8317` behind an HTTPS reverse proxy or SSH tunnel. Create a one-time link in **Access keys → Remote Mixin** on the server and paste it into **Add provider → Remote Mixin** on another computer. Models and routes sync automatically. Check each provider's quota and switch between local usage and gateway totals to see tokens and estimated costs by model. [Deployment and pairing guide](docs/remote-mixin.md)
+## Supported agent frameworks
 
-### Change the configuration folder
-
-In **Settings → Diagnostics → Config Folder → Change Folder**, choose an empty private folder. Mixin pauses an idle gateway, copies and checks settings, credentials, databases and recovery records, then switches locations. The original folder remains a recovery copy containing credentials. Codex's `CODEX_HOME` stays separate.
-
-```sh
-codex-mixin config location --json
-codex-mixin config relocate /path/to/mixin --dry-run
-codex-mixin config relocate /path/to/mixin
-```
-
-Precedence: `CODEX_GATEWAY_CONFIG` (file), `CODEX_MIXIN_HOME` (absolute folder for portable use), saved location, then `~/.codex-mixin`. Environment variables select a location without copying data; unset both before relocating. Linux stores the selection in `$XDG_CONFIG_HOME/codex-mixin/state-home.json` (default: `~/.config/codex-mixin/state-home.json`).
-
-For custom Pi or OpenCode paths, set `PI_CODING_AGENT_DIR` to the actual Pi directory or `OPENCODE_CONFIG` to the actual OpenCode file, or disconnect the custom integration first. After an interruption, the next launch reconciles client references with the saved location. Resolve conflicting manual edits before retrying.
-
-To return to the default, check `offline` in `config location --json`. When online, move the original recovery copy aside securely, then run `codex-mixin config relocate --reset` to copy the current data back. When offline, reconnect the drive or run `--reset` to use the readable recovery copy in the default folder. That copy omits changes made on the drive after relocation.
-
-## Supported agents
-
-**50 coding agents can use gateway models.** For Claude Desktop, use the Code tab. For Cline, use the CLI or SDK.
+**50 coding assistants can use models through the gateway.**
 
 <table>
   <tr>
@@ -194,10 +170,6 @@ To return to the default, check `offline` in `config location --json`. When onli
   </tr>
 </table>
 
-Run `codex-mixin agent connect piroam`, then choose a model under `codex-mixin` in Pi Roam's `default` instance. Pi CLI settings stay unchanged.
-
-In CrommaCode, choose a local agent and select Codex Mixin as its model provider. [Client requirements and configuration details](docs/agent-integration-contracts.md)
-
 ## Providers
 
 The gateway translates requests and streaming responses between OpenAI Responses, Chat Completions, Anthropic Messages, and Gemini, including tool calls and images.
@@ -214,14 +186,12 @@ The gateway translates requests and streaming responses between OpenAI Responses
 | Gemini CLI | `gemini-cli` | Google OAuth |
 | GitHub Copilot | `copilot` | GitHub device code |
 | [Kiro](docs/kiro.md) | `kiro` | Local Kiro or `kiro-cli` login |
-| OpenCode Go | `opencode-go` | API key, including plan usage |
+| OpenCode Go | `opencode-go` | API key with direct access to plan quotas |
 | Baidu OneAPI | `baidu-oneapi` | API key or DUCX login |
 | OpenRouter | `openrouter` | API key |
 | DeepSeek | `deepseek` | API key |
 | Amazon Bedrock | `aws-bedrock` | Bedrock API key or AWS SigV4 |
-| Custom endpoint | `custom` | Custom headers and key; choose the upstream protocol |
-
-With just an OpenCode Go API key, run `codex-mixin --no-tui quota --provider <provider-id>` to see five-hour, weekly and monthly usage and known reset times. Providers with a saved workspace ID and cookie continue to use the billing dashboard.
+| Custom endpoint | `custom` | Custom headers and API key with your choice of upstream protocol |
 
 </details>
 
@@ -233,7 +203,7 @@ Open [Plugins](docs/assets/APP-Console-Plugins.png) to add providers, redact str
 
 ## Data and privacy
 
-By default, Mixin sends no usage analytics or crash reports. The gateway listens on `127.0.0.1:8317` by default and forwards requests to your chosen providers. The optional [context engine](docs/context-engine.md) archives older messages locally so the model can retrieve them when needed.
+Mixin never sends usage statistics or crash reports. The gateway listens on `127.0.0.1:8317` by default and forwards requests to your chosen providers. The optional [context engine](docs/context-engine.md) archives older messages locally so the model can retrieve them when needed.
 
 <details>
 <summary>When does Mixin make network requests?</summary>
@@ -248,7 +218,7 @@ By default, Mixin sends no usage analytics or crash reports. The gateway listens
 
 ## Documentation and license
 
-The [Cloudflare relay](cloudflare/relay/README.md) is independently deployable. Its directory is licensed separately under [MIT](cloudflare/relay/LICENSE). Review the [relay source](cloudflare/relay/src/index.js) and [deployed source digest](https://mixin.edwardlyz.top/_mixin/version).
+You can deploy the [encrypted Cloudflare relay](cloudflare/relay/README.md) independently. The relay directory has its own [MIT license](cloudflare/relay/LICENSE). Review the [source code](cloudflare/relay/src/index.js), privacy notes, and [deployed version](https://mixin.edwardlyz.top/_mixin/version).
 
 - **Help**: [Release notes](RELEASE_NOTES.md) · [Backup and restore](https://github.com/Edward-lyz/codex-mixin/wiki/Configuration-Backup-and-Restore) · [FAQ](https://github.com/Edward-lyz/codex-mixin/wiki/FAQ) · [Troubleshooting skill](skills/mixin-troubleshooting/SKILL.md)
 - **Contribute**: [Architecture](docs/architecture.md) · [Contributing](CONTRIBUTING.md) · [Issues](https://github.com/Edward-lyz/codex-mixin/issues) · [Linux Do](https://linux.do/)
