@@ -3674,3 +3674,510 @@ async fn idless_call_ids_are_unique_and_upstream_ids_kept_verbatim() {
         );
     }
 }
+
+fn caption_text_block(index: u64, chunks: &[&str]) -> Vec<Value> {
+    let mut events = vec![json!({
+        "type":"content_block_start","index":index,"content_block":{"type":"text","text":""}
+    })];
+    for chunk in chunks {
+        events.push(json!({
+            "type":"content_block_delta","index":index,
+            "delta":{"type":"text_delta","text":chunk}
+        }));
+    }
+    events.push(json!({"type":"content_block_stop","index":index}));
+    events
+}
+
+fn thinking_block(index: u64, text: &str) -> Vec<Value> {
+    vec![
+        json!({"type":"content_block_start","index":index,"content_block":{"type":"thinking","thinking":"","signature":""}}),
+        json!({"type":"content_block_delta","index":index,"delta":{"type":"thinking_delta","thinking":text}}),
+        json!({"type":"content_block_stop","index":index}),
+    ]
+}
+
+fn function_tool_block(index: u64, id: &str, name: &str, input_json: &str) -> Vec<Value> {
+    vec![
+        json!({"type":"content_block_start","index":index,"content_block":{"type":"tool_use","id":id,"name":name,"input":{}}}),
+        json!({"type":"content_block_delta","index":index,"delta":{"type":"input_json_delta","partial_json":input_json}}),
+        json!({"type":"content_block_stop","index":index}),
+    ]
+}
+
+fn tool_use_stop_events() -> Vec<Value> {
+    vec![
+        json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":20}}),
+        json!({"type":"message_stop"}),
+    ]
+}
+
+fn assert_output_done_indices_aligned(body: &str, output: &[Value]) {
+    let done_items: Vec<(usize, String)> = parse_ws_fixture_events(body)
+        .into_iter()
+        .filter(|ev| ev["type"] == "response.output_item.done")
+        .map(|ev| {
+            (
+                ev["output_index"].as_u64().unwrap() as usize,
+                ev["item"]["id"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    let expected: Vec<(usize, String)> = output
+        .iter()
+        .enumerate()
+        .map(|(idx, item)| (idx, item["id"].as_str().unwrap_or_default().to_owned()))
+        .collect();
+    // web_search_call emits added at start and done on completion; compare the final done per item order
+    let mut last_done: Vec<(usize, String)> = Vec::new();
+    for (idx, id) in done_items {
+        if let Some(pos) = last_done.iter().position(|(_, existing)| existing == &id) {
+            last_done.remove(pos);
+        }
+        last_done.push((idx, id));
+    }
+    assert_eq!(
+        last_done, expected,
+        "done indices must match completed output: {body}"
+    );
+}
+
+#[tokio::test]
+async fn skips_idless_empty_web_search_drops_banner_caption() {
+    let mut events = caption_text_block(0, &["Search results for query: "]);
+    events.extend(web_search_tool_block(1, None, ""));
+    events.extend(web_search_result_block(2, None, json!([])));
+    events.extend(thinking_block(3, "Read the file directly."));
+    events.extend(function_tool_block(
+        4,
+        "read_0_caption",
+        "read",
+        "{\"path\":\"SKILL.md\"}",
+    ));
+    events.extend(tool_use_stop_events());
+    let body = run_baidu_web_search_fixture_sse(events).await;
+    let output = assert_completed_response(&body);
+    assert!(
+        !body.contains("Search results for query:"),
+        "orphan caption of skipped empty search leaked: {body}"
+    );
+    assert_eq!(
+        output
+            .iter()
+            .map(|it| it["type"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["reasoning", "function_call"],
+        "{body}"
+    );
+    assert_output_done_indices_aligned(&body, &output);
+}
+
+#[tokio::test]
+async fn skips_empty_query_web_search_with_id_drops_banner_caption() {
+    let mut events = caption_text_block(0, &["Search results for ", "query: "]);
+    events.extend(web_search_tool_block(
+        1,
+        Some("srvtoolu_empty"),
+        "{\"query\":\"\"}",
+    ));
+    events.extend(web_search_result_block(
+        2,
+        Some("srvtoolu_empty"),
+        json!([]),
+    ));
+    events.extend(caption_text_block(3, &["Checked files locally."]));
+    events.extend(end_turn_events());
+    let body = run_baidu_web_search_fixture_sse(events).await;
+    let output = assert_completed_response(&body);
+    assert!(
+        !body.contains("Search results for query:"),
+        "caption of skipped id-having empty search leaked: {body}"
+    );
+    assert_eq!(output.len(), 1, "{output:?}");
+    assert_eq!(output[0]["type"], "message", "{output:?}");
+    assert_eq!(output[0]["phase"], "final_answer", "{output:?}");
+    assert_eq!(
+        output[0]["content"][0]["text"], "Checked files locally.",
+        "{output:?}"
+    );
+    assert_output_done_indices_aligned(&body, &output);
+}
+
+#[tokio::test]
+async fn consecutive_skipped_empty_web_searches_drop_all_captions() {
+    let mut events = Vec::new();
+    for base in [0, 3] {
+        events.extend(caption_text_block(base, &["Search results for query: "]));
+        events.extend(web_search_tool_block(base + 1, None, ""));
+        events.extend(web_search_result_block(base + 2, None, json!([])));
+    }
+    events.extend(thinking_block(6, "Continue locally."));
+    events.extend(function_tool_block(
+        7,
+        "grep_1_caption",
+        "read",
+        "{\"path\":\"README.md\"}",
+    ));
+    events.extend(tool_use_stop_events());
+    let body = run_baidu_web_search_fixture_sse(events).await;
+    let output = assert_completed_response(&body);
+    assert!(
+        !body.contains("Search results for query:"),
+        "consecutive skipped captions leaked: {body}"
+    );
+    assert_eq!(
+        output
+            .iter()
+            .map(|it| it["type"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["reasoning", "function_call"],
+        "{body}"
+    );
+    assert_output_done_indices_aligned(&body, &output);
+}
+
+#[tokio::test]
+async fn completed_web_search_keeps_caption_before_web_search_call() {
+    let mut events = caption_text_block(0, &["Search results for query: rust lang"]);
+    events.extend(web_search_tool_block(
+        1,
+        Some("srv_real_keep"),
+        "{\"query\":\"rust lang\"}",
+    ));
+    events.extend(web_search_result_block(
+        2,
+        Some("srv_real_keep"),
+        non_empty_search_content("Rust"),
+    ));
+    events.extend(caption_text_block(3, &["Rust summary."]));
+    events.extend(end_turn_events());
+    let body = run_baidu_web_search_fixture_sse(events).await;
+    let output = assert_completed_response(&body);
+    assert_eq!(
+        output
+            .iter()
+            .map(|it| it["type"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["message", "web_search_call", "message"],
+        "{body}"
+    );
+    assert_eq!(
+        output[0]["content"][0]["text"], "Search results for query: rust lang",
+        "{output:?}"
+    );
+    assert_eq!(output[0]["phase"], "commentary", "{output:?}");
+    assert_eq!(output[1]["action"]["query"], "rust lang", "{output:?}");
+    assert_eq!(output[1]["status"], "completed", "{output:?}");
+    assert_eq!(
+        output[2]["content"][0]["text"], "Rust summary.",
+        "{output:?}"
+    );
+    assert_eq!(output[2]["phase"], "final_answer", "{output:?}");
+    assert_output_done_indices_aligned(&body, &output);
+}
+
+#[tokio::test]
+async fn banner_like_text_not_attached_to_skipped_search_is_preserved() {
+    // Case A: a non-skipped exact bare banner prefix followed by a normal tool call
+    // must NOT be dropped (could be real model text).
+    let mut events = caption_text_block(0, &["Search results for query: "]);
+    events.extend(function_tool_block(
+        1,
+        "read_banner_a",
+        "read",
+        "{\"path\":\"a.txt\"}",
+    ));
+    events.extend(tool_use_stop_events());
+    let body = run_baidu_web_search_fixture_sse(events).await;
+    let output = assert_completed_response(&body);
+    assert_eq!(output[0]["type"], "message", "{output:?}");
+    assert_eq!(
+        output[0]["content"][0]["text"], "Search results for query: ",
+        "{output:?}"
+    );
+
+    // Case B: text that diverges from the banner prefix mid-way streams incrementally.
+    let mut events = caption_text_block(
+        0,
+        &["Search results for queries", " in general documentation."],
+    );
+    events.extend(end_turn_events());
+    let body = run_baidu_web_search_fixture_sse(events).await;
+    let output = assert_completed_response(&body);
+    let deltas: Vec<String> = parse_ws_fixture_events(&body)
+        .into_iter()
+        .filter(|ev| ev["type"] == "response.output_text.delta")
+        .map(|ev| ev["delta"].as_str().unwrap_or_default().to_owned())
+        .collect();
+    assert!(
+        deltas.len() >= 2,
+        "diverging non-caption text should stream incrementally: {deltas:?}"
+    );
+    assert_eq!(
+        output[0]["content"][0]["text"], "Search results for queries in general documentation.",
+        "{output:?}"
+    );
+
+    // Case C: a held bare banner followed by thinking (not directly a web_search)
+    // is preserved as commentary before reasoning and never dropped.
+    let mut events = caption_text_block(0, &["Search results for query: "]);
+    events.extend(thinking_block(1, "Plan without search."));
+    events.extend(caption_text_block(2, &["Final local answer."]));
+    events.extend(end_turn_events());
+    let body = run_baidu_web_search_fixture_sse(events).await;
+    let output = assert_completed_response(&body);
+    assert_eq!(
+        output
+            .iter()
+            .map(|it| it["type"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["message", "reasoning", "message"],
+        "{body}"
+    );
+    assert_eq!(
+        output[0]["content"][0]["text"], "Search results for query: ",
+        "{output:?}"
+    );
+    assert_eq!(output[0]["phase"], "commentary", "{output:?}");
+    assert_eq!(
+        output[2]["content"][0]["text"], "Final local answer.",
+        "{output:?}"
+    );
+    assert_eq!(output[2]["phase"], "final_answer", "{output:?}");
+    assert_output_done_indices_aligned(&body, &output);
+}
+
+#[tokio::test]
+async fn adjacent_plain_text_blocks_stay_one_final_answer() {
+    let mut events = caption_text_block(0, &["First sentence. "]);
+    events.extend(caption_text_block(1, &["Second sentence."]));
+    events.extend(end_turn_events());
+    let body = run_baidu_web_search_fixture_sse(events).await;
+    let output = assert_completed_response(&body);
+    let messages: Vec<&Value> = output.iter().filter(|it| it["type"] == "message").collect();
+    assert_eq!(
+        messages.len(),
+        1,
+        "adjacent plain text must stay one message: {body}"
+    );
+    assert_eq!(
+        messages[0]["content"][0]["text"], "First sentence. Second sentence.",
+        "final answer must contain both sentences: {body}"
+    );
+    assert_eq!(messages[0]["phase"], "final_answer", "{body}");
+}
+
+#[tokio::test]
+async fn caption_prefix_body_streams_on_first_non_whitespace_suffix() {
+    let mut events =
+        caption_text_block(0, &["Search results for query: ", "apples", " and oranges"]);
+    events.extend(end_turn_events());
+    let body = run_baidu_web_search_fixture_sse(events).await;
+    let output = assert_completed_response(&body);
+    let deltas: Vec<String> = parse_ws_fixture_events(&body)
+        .into_iter()
+        .filter(|ev| ev["type"] == "response.output_text.delta")
+        .map(|ev| ev["delta"].as_str().unwrap_or_default().to_owned())
+        .collect();
+    assert_eq!(
+        deltas,
+        vec!["Search results for query: apples", " and oranges"],
+        "first non-whitespace suffix must release buffered text immediately: {deltas:?}"
+    );
+    assert_eq!(
+        output[0]["content"][0]["text"], "Search results for query: apples and oranges",
+        "{output:?}"
+    );
+    assert_eq!(output[0]["phase"], "final_answer", "{output:?}");
+}
+
+#[tokio::test]
+async fn unconfirmed_caption_text_is_preserved_on_upstream_error_or_eof() {
+    // Case A: non-bare caption text followed by an upstream error event before block close.
+    let mut events = vec![
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Search results for query: apples"}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":" partial"}}),
+        json!({"type":"error","error":{"type":"api_error","message":"upstream boom"}}),
+    ];
+    let body = run_baidu_web_search_fixture_sse(std::mem::take(&mut events)).await;
+    assert!(body.contains("\"type\":\"response.failed\""), "{body}");
+    assert!(
+        body.contains("\"delta\":\"Search results for query: apples\""),
+        "received body text lost before failure: {body}"
+    );
+    assert!(
+        body.contains(" partial"),
+        "later body chunk lost before failure: {body}"
+    );
+
+    // Case B: a still-held bare banner (only trailing whitespace) then premature EOF.
+    let mut bare = caption_text_block(0, &["Search results for query: "]);
+    // Drop the final content_block_stop so stream cuts off right after text_delta.
+    bare.pop();
+    // Do NOT send message_delta/message_stop: premature EOF triggers failure path.
+    let body = run_baidu_web_search_fixture_sse(bare).await;
+    assert!(body.contains("\"type\":\"response.failed\""), "{body}");
+    assert!(
+        body.contains("Search results for query: "),
+        "received bare banner text lost on premature EOF: {body}"
+    );
+}
+
+fn redacted_thinking_block(index: u64, data: &str) -> Vec<Value> {
+    vec![
+        json!({"type":"content_block_start","index":index,"content_block":{"type":"redacted_thinking","data":data}}),
+        json!({"type":"content_block_stop","index":index}),
+    ]
+}
+
+#[tokio::test]
+async fn plain_text_around_thinking_keeps_order_and_unique_indices() {
+    for use_redacted in [false, true] {
+        let mut events = caption_text_block(0, &["text one"]);
+        if use_redacted {
+            events.extend(redacted_thinking_block(1, "redacted-payload"));
+        } else {
+            events.extend(thinking_block(1, "thinking step"));
+        }
+        events.extend(caption_text_block(2, &["text two"]));
+        events.extend(end_turn_events());
+        let body = run_baidu_web_search_fixture_sse(events).await;
+        let output = assert_completed_response(&body);
+        assert_eq!(
+            output
+                .iter()
+                .map(|it| it["type"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["message", "reasoning", "message"],
+            "redacted={use_redacted}: {body}"
+        );
+        assert_eq!(output[0]["content"][0]["text"], "text one", "{output:?}");
+        assert_eq!(output[0]["phase"], "commentary", "{output:?}");
+        assert_eq!(output[2]["content"][0]["text"], "text two", "{output:?}");
+        assert_eq!(output[2]["phase"], "final_answer", "{output:?}");
+
+        let events_parsed = parse_ws_fixture_events(&body);
+        for kind in ["response.output_item.added", "response.output_item.done"] {
+            let emitted: Vec<(u64, String)> = events_parsed
+                .iter()
+                .filter(|ev| ev["type"] == kind)
+                .map(|ev| {
+                    (
+                        ev["output_index"].as_u64().unwrap(),
+                        ev["item"]["id"].as_str().unwrap().to_owned(),
+                    )
+                })
+                .collect();
+            let expected: Vec<(u64, String)> = output
+                .iter()
+                .enumerate()
+                .map(|(idx, it)| (idx as u64, it["id"].as_str().unwrap().to_owned()))
+                .collect();
+            assert_eq!(
+                emitted, expected,
+                "{kind} indices mismatch (redacted={use_redacted}): {body}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn caption_in_second_adjacent_text_block_drops_only_its_own_block() {
+    // Reviewer case A: adjacent ordinary text then caption block then skipped search.
+    // Only the caption block's own text may be dropped; the preceding sentence survives.
+    let mut events = caption_text_block(0, &["I will look it up. "]);
+    events.extend(caption_text_block(1, &["Search results for query: "]));
+    events.extend(web_search_tool_block(2, None, ""));
+    events.extend(web_search_result_block(3, None, json!([])));
+    events.extend(caption_text_block(4, &["answer"]));
+    events.extend(end_turn_events());
+    let body = run_baidu_web_search_fixture_sse(events).await;
+    let output = assert_completed_response(&body);
+    let texts: Vec<&str> = output
+        .iter()
+        .filter(|it| it["type"] == "message")
+        .map(|it| it["content"][0]["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(texts, vec!["I will look it up. ", "answer"], "{body}");
+    assert!(!body.contains("Search results for query:"), "{body}");
+    assert_output_done_indices_aligned(&body, &output);
+}
+
+#[tokio::test]
+async fn caption_separated_by_thinking_from_skipped_search_is_kept() {
+    // Reviewer case B: caption text -> thinking -> skipped empty search -> answer.
+    // The banner is NOT directly adjacent to the search, so it must not be dropped.
+    let mut events = caption_text_block(0, &["Search results for query: "]);
+    events.extend(thinking_block(1, "Think before attempting any search."));
+    events.extend(web_search_tool_block(2, None, ""));
+    events.extend(web_search_result_block(3, None, json!([])));
+    events.extend(caption_text_block(4, &["answer"]));
+    events.extend(end_turn_events());
+    let body = run_baidu_web_search_fixture_sse(events).await;
+    let output = assert_completed_response(&body);
+    let texts: Vec<&str> = output
+        .iter()
+        .filter(|it| it["type"] == "message")
+        .map(|it| it["content"][0]["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        texts,
+        vec!["Search results for query: ", "answer"],
+        "{body}"
+    );
+    assert!(
+        output.iter().all(|it| it["type"] != "web_search_call"),
+        "{body}"
+    );
+    assert_output_done_indices_aligned(&body, &output);
+}
+
+#[tokio::test]
+async fn same_block_text_survives_empty_search_regardless_of_sse_chunking() {
+    let cases: Vec<(&str, Vec<&str>)> = vec![
+        ("Press Search", vec!["Press Search"]),
+        ("Press Search", vec!["Press ", "Search"]),
+        ("Press Search", vec!["Press", " Search"]),
+        (
+            "Print this label: Search results for query: ",
+            vec!["Print this label: ", "Search results for query: "],
+        ),
+        ("Search", vec!["Search"]),
+        ("Search", vec!["S", "earch"]),
+    ];
+    for with_id in [false, true] {
+        for (expected, chunks) in &cases {
+            let mut events = caption_text_block(0, chunks);
+            if with_id {
+                events.extend(web_search_tool_block(1, Some("srvtoolu_chunk_t"), ""));
+                events.extend(web_search_result_block(
+                    2,
+                    Some("srvtoolu_chunk_t"),
+                    json!([]),
+                ));
+            } else {
+                events.extend(web_search_tool_block(1, None, ""));
+                events.extend(web_search_result_block(2, None, json!([])));
+            }
+            events.extend(caption_text_block(3, &["Final answer."]));
+            events.extend(end_turn_events());
+            let body = run_baidu_web_search_fixture_sse(events).await;
+            let output = assert_completed_response(&body);
+            let texts: Vec<&str> = output
+                .iter()
+                .filter(|it| it["type"] == "message")
+                .map(|it| it["content"][0]["text"].as_str().unwrap())
+                .collect();
+            assert_eq!(
+                texts,
+                vec![*expected, "Final answer."],
+                "chunking/id dependence (chunks={chunks:?}, with_id={with_id}): {body}"
+            );
+            assert!(
+                output.iter().all(|it| it["type"] != "web_search_call"),
+                "{body}"
+            );
+        }
+    }
+}

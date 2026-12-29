@@ -444,3 +444,92 @@ async fn browser_completion_waits_for_usage_and_authoritative_terminal() {
         }
     }
 }
+
+async fn run_marker_caption_search_request(request: Value, text_chunks: &[&str]) -> Value {
+    let stream = request["stream"] == true;
+    let mut frames = vec![
+        json!({"type":"message_start","message":{"id":"fixture","model":"DeepSeek-V4-Flash","role":"assistant","content":[],"usage":{"input_tokens":8,"output_tokens":0}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":MARKER}}),
+        json!({"type":"content_block_stop","index":0}),
+    ];
+    if !text_chunks.is_empty() {
+        frames.push(json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}));
+        for chunk in text_chunks {
+            frames.push(json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":chunk}}));
+        }
+        frames.push(json!({"type":"content_block_stop","index":1}));
+    }
+    frames.extend([
+        json!({"type":"content_block_start","index":2,"content_block":{"type":"server_tool_use","name":"web_search"}}),
+        json!({"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":""}}),
+        json!({"type":"content_block_stop","index":2}),
+        json!({"type":"content_block_start","index":3,"content_block":{"type":"web_search_tool_result","content":[]}}),
+        json!({"type":"content_block_stop","index":3}),
+        json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":4}}),
+        json!({"type":"message_stop"}),
+    ]);
+    let sse = frames
+        .iter()
+        .map(|event| {
+            format!(
+                "event: {}\ndata: {event}\n\n",
+                event["type"].as_str().unwrap()
+            )
+        })
+        .collect::<String>();
+    let upstream = spawn_router(Router::new().route(
+        "/v1/messages",
+        post(move || {
+            let sse = sse.clone();
+            async move { ([(header::CONTENT_TYPE, "text/event-stream")], sse) }
+        }),
+    ))
+    .await;
+    let gateway = spawn_gateway(upstream).await;
+    let reply = reqwest::Client::new()
+        .post(format!("{gateway}/v1/responses"))
+        .bearer_auth("gateway-key")
+        .json(&request)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), StatusCode::OK);
+    if stream {
+        response_from_stream(reply.bytes().await.unwrap().to_vec())
+    } else {
+        reply.json::<Value>().await.unwrap()
+    }
+}
+
+#[tokio::test]
+async fn marker_followed_by_skipped_empty_web_search_still_needs_answer() {
+    for stream in [true, false] {
+        let mut request = browser_request();
+        request["stream"] = json!(stream);
+        let result =
+            run_marker_caption_search_request(request, &["Search results for query: "]).await;
+        assert_eq!(result["status"], "incomplete", "{result}");
+        assert_eq!(messages(&result), [("commentary", MARKER)], "{result}");
+    }
+}
+
+#[tokio::test]
+async fn marker_followed_by_partial_caption_word_and_skipped_search_completes() {
+    for stream in [true, false] {
+        for chunks in [vec!["Search"], vec!["Sea", "rch"]] {
+            let mut request = browser_request();
+            request["stream"] = json!(stream);
+            let result = run_marker_caption_search_request(request, &chunks).await;
+            assert_eq!(result["status"], "completed", "chunks={chunks:?}: {result}");
+            let texts: Vec<&str> = result["output"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|item| item["type"] == "message")
+                .map(|item| item["content"][0]["text"].as_str().unwrap())
+                .collect();
+            assert_eq!(texts, vec![MARKER, "Search"], "chunks={chunks:?}: {result}");
+        }
+    }
+}

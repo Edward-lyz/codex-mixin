@@ -380,7 +380,8 @@ pub(super) struct BrowserCompletion {
     block: Option<u64>,
     prefix: String,
     matched: bool,
-    has_answer: bool,
+    non_ws_text_at_marker: usize,
+    output_index_after_marker: usize,
     has_tool: bool,
 }
 
@@ -391,7 +392,8 @@ impl BrowserCompletion {
             block: None,
             prefix: String::new(),
             matched: false,
-            has_answer: false,
+            non_ws_text_at_marker: 0,
+            output_index_after_marker: 0,
             has_tool: false,
         }
     }
@@ -417,8 +419,11 @@ impl BrowserCompletion {
                 return self.flush(state);
             }
         }
-        if matches!(data["type"].as_str(), Some("tool_use" | "server_tool_use")) {
+        if data["type"] == "tool_use" {
             self.has_tool = true;
+            return self.flush(state);
+        }
+        if data["type"] == "server_tool_use" {
             return self.flush(state);
         }
 
@@ -449,9 +454,10 @@ impl BrowserCompletion {
                 let text = std::mem::take(&mut self.prefix);
                 let mut events = state.text_delta(&text[..length]);
                 events.extend(state.finish_text(AssistantMessagePhase::Commentary));
+                self.non_ws_text_at_marker = state.emitted_non_ws_text;
+                self.output_index_after_marker = state.output.len();
                 let answer = &text[length..];
                 if !answer.is_empty() {
-                    self.has_answer = !answer.trim().is_empty();
                     events.extend(state.text_delta(answer));
                 }
                 events
@@ -474,13 +480,9 @@ impl BrowserCompletion {
                     events.extend(self.flush(state));
                 }
                 let remainder = &text[end..];
-                self.has_answer |= self.matched && !remainder.trim().is_empty();
                 events.extend(state.text_delta(remainder));
             }
             return events;
-        }
-        if self.matched && !text.trim().is_empty() {
-            self.has_answer = true;
         }
         let mut events = if self.probing {
             self.flush(state)
@@ -504,12 +506,33 @@ impl BrowserCompletion {
         Vec::new()
     }
 
-    pub(super) fn needs_answer(&self) -> bool {
-        self.matched && !self.has_answer && !self.has_tool
+    pub(super) fn needs_answer(&self, state: &MapperState) -> bool {
+        if !self.matched || self.has_tool || state.emitted_non_ws_text > self.non_ws_text_at_marker
+        {
+            return false;
+        }
+        let delivered_tools = state
+            .output
+            .get(self.output_index_after_marker.min(state.output.len())..)
+            .unwrap_or(&[])
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item.get("type").and_then(Value::as_str),
+                    Some(
+                        "function_call"
+                            | "custom_tool_call"
+                            | "tool_search_call"
+                            | "web_search_call"
+                    )
+                )
+            })
+            .count();
+        delivered_tools == 0
     }
 
     pub(super) fn end_turn(&self, state: &mut MapperState) -> Option<Vec<Bytes>> {
-        if !self.needs_answer() {
+        if !self.needs_answer(state) {
             return None;
         }
         let mut events = state.finish_text(AssistantMessagePhase::Commentary);
