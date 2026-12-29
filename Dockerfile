@@ -3,7 +3,9 @@
 # dist/docker/{amd64,arm64}/codex-mixin (see the release workflow).
 FROM alpine:3.25
 ARG TARGETARCH
-RUN apk add --no-cache ca-certificates tzdata tini \
+# Use Alpine's native Node for node_stdio plugins on both image architectures.
+# The managed x64 musl binary needs C++ runtime libraries; arm64 has no pinned musl asset.
+RUN apk add --no-cache ca-certificates tzdata tini nodejs \
     && adduser -D -h /data codex
 COPY dist/docker/${TARGETARCH}/codex-mixin /usr/local/bin/codex-mixin
 COPY skills/ /usr/share/codex-mixin/skills/
