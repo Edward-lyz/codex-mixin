@@ -1,7 +1,7 @@
 //! Stage provider scopes separately from the invite so cancelling never widens a grant.
 use super::*;
 use crate::model::{QuotaEntry, ShareMeter};
-use crate::widgets::provider_logo;
+use crate::widgets::{provider_logo, provider_logo_for};
 use gpui_kit::ElementId;
 use gpui_kit::component::checkbox::Checkbox;
 use serde_json::{Value, json};
@@ -125,7 +125,6 @@ impl Selection {
 struct ProviderDraft {
     id: String,
     title: String,
-    icon: String,
     models: Vec<ShareModel>,
     picked: BTreeSet<String>,
     limit: Option<Limit>,
@@ -195,14 +194,6 @@ impl Picker {
         cx: &mut Context<Self>,
     ) -> Self {
         let store = Store::global(cx);
-        let icons: BTreeMap<_, _> = store
-            .read(cx)
-            .providers
-            .value
-            .iter()
-            .flat_map(|list| &list.providers)
-            .map(|p| (p.id.clone(), p.icon.clone()))
-            .collect();
         let mut groups: BTreeMap<String, Vec<ShareModel>> = BTreeMap::new();
         for model in models {
             if let Some(id) = model.owned_by.clone() {
@@ -232,7 +223,6 @@ impl Picker {
                 _ => String::new(),
             };
             providers.push(ProviderDraft {
-                icon: icons.get(&id).cloned().unwrap_or_default(),
                 id,
                 title,
                 models,
@@ -430,6 +420,10 @@ impl Render for Picker {
         let Some(provider) = self.providers.get(self.current) else {
             return div().child(t!("share.choose_model")).into_any_element();
         };
+        // Use the live snapshot so a late provider refresh also updates logos.
+        // Published model owners use the instance ID behind the official row.
+        let store = Store::global(cx);
+        let catalog = store.read(cx).providers.value.as_ref();
         let left = v_flex()
             .w(px(216.))
             .flex_none()
@@ -450,6 +444,21 @@ impl Render for Picker {
                     .min_h_0()
                     .overflow_y_scroll()
                     .children(self.providers.iter().enumerate().map(|(index, p)| {
+                        let logo = if p
+                            .models
+                            .iter()
+                            .any(|m| m.origin.as_ref().is_some_and(|o| o.route_kind.is_some()))
+                        {
+                            provider_logo("mixin", false, cx)
+                        } else if let Some(row) = catalog.and_then(|list| {
+                            list.providers.iter().find(|row| {
+                                row.id == p.id || row.instance_id.as_deref() == Some(p.id.as_str())
+                            })
+                        }) {
+                            provider_logo_for(row, false, cx)
+                        } else {
+                            provider_logo("custom", false, cx)
+                        };
                         h_flex()
                             .id(SharedString::from(format!("share-{}", p.id)))
                             .h_11()
@@ -462,7 +471,7 @@ impl Render for Picker {
                             .when(index != self.current, |row| {
                                 row.hover(|s| s.bg(colors.list_hover))
                             })
-                            .child(provider_logo(&p.icon, false, cx))
+                            .child(logo)
                             .child(
                                 div()
                                     .flex_1()
