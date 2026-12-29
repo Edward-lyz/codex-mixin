@@ -41,7 +41,7 @@
 //! - `POST /api/actions` with `{action, params?}` (see `actions.rs`) ->
 //!   `{ok: true, stdout, json}`. One action runs at a time; a concurrent
 //!   request gets HTTP 409 with code `busy`.
-//! - Errors: `{error: {code, message, stage, committed}}` copied from the
+//! - Errors: `{error: {code, reason, message, stage, committed}}` copied from the
 //!   CLI `--json-errors` envelope; `committed: true` means the change was
 //!   saved but a later step failed.
 
@@ -94,6 +94,8 @@ const PLUGIN_PAGE_FALLBACK_CSP: &str = "default-src 'none'; frame-ancestors 'sel
 const I18N_JS: &str = concat!(
     "\"use strict\";\nconst PLUGIN_TEXT_ZH = ",
     include_str!("assets/plugin_text_zh.json"),
+    ";\nconst ERROR_TEXT = ",
+    include_str!("../shared/locales/errors.json"),
     ";\nconst PLUGIN_GRANTS = ",
     include_str!("assets/plugin_grants.json"),
     ";\n",
@@ -1535,7 +1537,7 @@ async fn import_config(
         .await
         .map_err(|mut failure| {
             failure.committed = Value::Bool(true);
-            failure.stage = json!("gateway restart");
+            failure.stage = Some("gateway restart".to_owned());
             ApiError::from(failure)
         })?;
     Ok(Json(json!({ "ok": true })))

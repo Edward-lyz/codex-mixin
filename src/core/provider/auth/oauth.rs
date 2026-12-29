@@ -1,4 +1,5 @@
 //! Browser OAuth with PKCE, bounded callback lifetime and private owned storage.
+use crate::error::ErrorReason;
 use anyhow::{Context, ensure};
 use axum::{
     Router,
@@ -176,7 +177,7 @@ pub(crate) async fn receive_oauth_callback(
     tokio::select! {
         result = receive_http_callback(listener, expected_state) => result,
         result = receive_pasted_callback(interactive, expected_state, has_listener) => result,
-        _ = tokio::time::sleep(timeout) => anyhow::bail!("OAuth callback timed out"),
+        _ = tokio::time::sleep(timeout) => anyhow::bail!(ErrorReason::Timeout.error("OAuth callback timed out")),
     }
 }
 
@@ -598,10 +599,10 @@ async fn read_oauth_json(response: reqwest::Response) -> anyhow::Result<Value> {
         let detail = std::str::from_utf8(&bytes)
             .ok()
             .and_then(extract_oauth_error);
-        anyhow::bail!(
+        anyhow::bail!(ErrorReason::from_status(status).error(format!(
             "OAuth token endpoint returned {status}: {}",
             detail.as_deref().unwrap_or("no error details")
-        );
+        )));
     }
     serde_json::from_slice(&bytes).context("invalid OAuth token response")
 }
@@ -696,7 +697,9 @@ pub(super) fn normalize_openai_workspace(tokens: &mut Value) -> anyhow::Result<(
     ) {
         ensure!(
             owner == user,
-            "ChatGPT tokens belong to different users. Sign back in to the selected account."
+            ErrorReason::LoginRequired.error(
+                "ChatGPT tokens belong to different users. Sign back in to the selected account."
+            )
         );
     }
     // Codex can switch workspaces by replacing the access token and
@@ -707,7 +710,9 @@ pub(super) fn normalize_openai_workspace(tokens: &mut Value) -> anyhow::Result<(
     if let (Some(selected), Some(bearer)) = (selected, access) {
         ensure!(
             selected == bearer,
-            "ChatGPT access token belongs to another workspace. Sign back in to the selected workspace."
+            ErrorReason::LoginRequired.error(
+                "ChatGPT access token belongs to another workspace. Sign back in to the selected workspace.",
+            )
         );
     }
     if explicit.is_none()

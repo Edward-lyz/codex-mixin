@@ -9,7 +9,7 @@ use codex_mixin::catalog::{
     apply_auto_review_override, codex_catalog_from_models_with_metadata, load_template_catalog,
 };
 use codex_mixin::config::GatewayConfig;
-use codex_mixin::error::{TLS_TRUST_HINT, tls_trust_failure};
+use codex_mixin::error::{ErrorReason, TLS_TRUST_HINT, tls_trust_failure};
 use codex_mixin::server::AppState;
 use console::style;
 use indicatif::{ProgressBar, ProgressStyle};
@@ -367,12 +367,14 @@ where
     Launch: FnOnce(InteractiveStart, Option<PathBuf>) -> LaunchFuture,
     LaunchFuture: std::future::Future<Output = anyhow::Result<()>>,
 {
+    init_language();
     let json_errors = std::env::args_os().any(|arg| arg == "--json-errors");
     let args = secret_expanded_args().unwrap_or_else(|error| {
         if json_errors {
             eprintln!("{}", interface::argument_error(&format!("{error:#}")));
         } else {
-            eprintln!("Error: {error:#}");
+            let reason = ErrorReason::InvalidArguments;
+            eprintln!("Error: {}", reason.describe(&format!("{error:#}")));
         }
         std::process::exit(2);
     });
@@ -469,6 +471,21 @@ where
     }
 }
 
+/// Selects the language of user-facing error text. The variable overrides the
+/// system language where that is wrong or unavailable, such as in a container.
+fn init_language() {
+    let locale = std::env::var("CODEX_MIXIN_LANG")
+        .ok()
+        .filter(|locale| !locale.is_empty())
+        .or_else(sys_locale::get_locale)
+        .unwrap_or_default();
+    rust_i18n::set_locale(if locale.starts_with("zh") {
+        "zh-CN"
+    } else {
+        "en"
+    });
+}
+
 fn should_migrate_managed_codex_auth(command: Option<&Command>) -> bool {
     // Reading the model directory must leave managed client files alone.
     !matches!(
@@ -516,7 +533,13 @@ fn exit_with_command_error(
     if json_errors {
         eprintln!("{}", interface::command_error(&error));
     } else if !has_foreground_log || print_to_stderr {
-        eprintln!("Error: {rendered}");
+        let reason = ErrorReason::of(error.as_ref()).unwrap_or(ErrorReason::Unknown);
+        eprintln!(
+            "Error: {}\n  {}\n  {}: {rendered}",
+            reason.title(),
+            reason.hint(),
+            codex_mixin::error::details_label(),
+        );
         // Only the typed certificate rejection counts: an ordinary HTTP
         // error or a rejected request whose text happens to mention
         // certificates is not a TLS handshake failure.

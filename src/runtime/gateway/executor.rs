@@ -402,7 +402,7 @@ impl GatewayExecutor {
             return self.default_model_route(reference, model);
         }
         let resolved = self.providers.resolve(reference).ok_or_else(|| {
-            GatewayError::BadRequest(format!("model is not routable: {reference}"))
+            GatewayError::ModelUnavailable(format!("model is not routable: {reference}"))
         })?;
         self.bind_model_route(super::ResolvedModelRoute::Provider {
             catalog_slug: resolved.catalog_slug.to_owned(),
@@ -476,7 +476,7 @@ impl GatewayExecutor {
                     })
             })
             .ok_or_else(|| {
-                GatewayError::BadRequest(format!("model is not routable: {catalog_slug}"))
+                GatewayError::ModelUnavailable(format!("model is not routable: {catalog_slug}"))
             })
     }
 
@@ -500,7 +500,7 @@ impl GatewayExecutor {
             self.providers.resolve(catalog_slug)
         };
         selected.ok_or_else(|| {
-            GatewayError::BadRequest(format!("model is not routable: {catalog_slug}"))
+            GatewayError::ModelUnavailable(format!("model is not routable: {catalog_slug}"))
         })
     }
 

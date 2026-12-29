@@ -6,6 +6,7 @@ use serde::Serialize;
 
 use crate::config::{EchSettings, StoredGatewayConfig, load_stored_config, mutate_stored_config};
 use crate::ech::{OfficialEch, PLUS_DOH};
+use crate::error::ErrorReason;
 use crate::provider::auth::official;
 use crate::upstream::transport_log::{
     OfficialTransport, TransportTrace, attach_trace_for, take_trace,
@@ -68,7 +69,7 @@ fn require_provider(stored: &StoredGatewayConfig, provider_id: Option<&str>) -> 
     if let Some(id) = provider_id {
         ensure!(
             stored.providers.iter().any(|provider| provider.id == id),
-            "unknown provider: {id}"
+            ErrorReason::ProviderNotFound.error(format!("unknown provider: {id}"))
         );
     }
     Ok(())

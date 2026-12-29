@@ -1167,6 +1167,11 @@ details[open] > summary.agent-group-head::before { transform: rotate(45deg); }
 .toast-text { display: grid; gap: 2px; }
 .toast-title { font-weight: 600; }
 .toast-detail { color: var(--ink-64); font-size: var(--fs-xs); overflow-wrap: anywhere; }
+/* Match the compact controls' 4px gap and cap long traces at 160px so
+   the copy button stays within reach in a toast or narrow dialog. */
+.error-details { margin-top: 4px; color: var(--ink-64); font-size: var(--fs-xs); }
+.error-details summary { cursor: pointer; }
+.error-details p { max-height: 160px; margin: 4px 0; overflow: auto; overflow-wrap: anywhere; white-space: pre-wrap; user-select: text; }
 .toast.is-leaving { animation: toast-out 220ms var(--ease-in) both; }
 @keyframes toast-in { from { opacity: 0; transform: translateY(14px) scale(0.97); } }
 @keyframes toast-out { to { opacity: 0; transform: translateY(6px) scale(0.98); } }

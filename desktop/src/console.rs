@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::motion::transition;
+use gpui_kit::component::button::Button;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, StyledExt as _, TITLE_BAR_HEIGHT, TitleBar, WindowExt as _, h_flex,
@@ -13,8 +14,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     ActivationPolicy, Animation, AnimationExt as _, AnyElement, AnyWindowHandle, App,
-    AppContext as _, Bounds, Context, Entity, Global, InteractiveElement as _, IntoElement,
-    KeyBinding, Menu, MenuItem, OsAction, ParentElement as _, Render, SharedString,
+    AppContext as _, Bounds, ClipboardItem, Context, Entity, Global, InteractiveElement as _,
+    IntoElement, KeyBinding, Menu, MenuItem, OsAction, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, SystemMenuType, Task, Window,
     WindowBackgroundAppearance, WindowBounds, WindowOptions, div, prelude::FluentBuilder as _, px,
     size,
@@ -459,13 +460,36 @@ impl Console {
             }
             let notification = match result {
                 Ok(_) => Notification::success(t!("notice.done", label = label)),
-                Err(error) if error.committed == Some(true) => Notification::warning(t!(
-                    "notice.saved_with_error",
-                    label = label,
-                    error = error.message
-                )),
                 Err(error) => {
-                    Notification::error(t!("notice.failed", label = label, error = error.message))
+                    let text = error
+                        .report
+                        .as_ref()
+                        .map_or(&error.message, |report| &report.summary);
+                    let notification = if error.committed == Some(true) {
+                        Notification::warning(t!(
+                            "notice.saved_with_error",
+                            label = label,
+                            error = text
+                        ))
+                    } else {
+                        Notification::error(t!("notice.failed", label = label, error = text))
+                    };
+                    match &error.report {
+                        Some(report) => {
+                            let detail = report.detail.clone();
+                            notification.action(move |_, _, _| {
+                                let detail = detail.clone();
+                                Button::new("copy-error-details")
+                                    .label(t!("error.copy_details"))
+                                    .on_click(move |_, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            detail.clone(),
+                                        ));
+                                    })
+                            })
+                        }
+                        None => notification,
+                    }
                 }
             };
             window.push_notification(notification, cx);

@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use crate::error::ErrorReason;
 use anyhow::Context;
 use reqwest::Client;
 use serde::Deserialize;
@@ -55,10 +56,10 @@ pub(crate) async fn discover_baidu_models(
     let status = response.status();
     let body = response.text().await?;
     if !status.is_success() {
-        anyhow::bail!(
+        anyhow::bail!(ErrorReason::from_status(status).error(format!(
             "provider {} available-models endpoint returned {status}: {body}",
             provider.id()
-        );
+        )));
     }
     let available: BaiduAvailableModelsResponse = serde_json::from_str(&body)
         .context("provider available-models endpoint returned invalid JSON")?;

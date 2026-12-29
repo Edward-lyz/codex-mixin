@@ -976,10 +976,8 @@ async fn request_hook_rewrites_blocks_forbidden_fields_and_honors_disable() {
         let (status, body) = send_prompt(&router, prompt).await;
         assert_eq!(status, expected_status, "{prompt}: {body}");
         let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-        assert_eq!(
-            parsed["error"]["message"], expected_message,
-            "{prompt}: {body}"
-        );
+        let message = parsed["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains(expected_message), "{prompt}: {body}");
     }
     assert_eq!(
         captured.lock().unwrap().len(),

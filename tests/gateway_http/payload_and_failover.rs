@@ -615,8 +615,10 @@ async fn responses_timeout_keeps_collected_adapters_on_the_total_deadline() {
             let response = send.await;
             assert_eq!(response.status(), StatusCode::BAD_GATEWAY, "{path}");
             let payload: Value = response.json().await.unwrap();
+            // The localized stream failure is relayed once, not wrapped again.
             assert_eq!(
-                payload["error"]["message"], "upstream request timed out",
+                payload["error"]["message"],
+                "The request timed out. Check your network and try again. If a model is slow to respond, switch to another one. (Technical details: upstream request timed out)",
                 "{path}: {payload}"
             );
         }

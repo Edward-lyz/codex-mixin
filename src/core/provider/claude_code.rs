@@ -5,6 +5,7 @@
 use std::io::{BufReader, Read};
 use std::time::Duration;
 
+use crate::error::ErrorReason;
 use anyhow::Context;
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
@@ -104,10 +105,10 @@ pub(crate) async fn discover_models(
         && token.is_empty()
         && !crate::platform::oauth::claude_code_isolated_login_exists(provider.id())
     {
-        anyhow::bail!(
+        anyhow::bail!(ErrorReason::LoginRequired.error(format!(
             "Claude Code provider `{}` is not signed in; authorize it before refreshing models",
             provider.id()
-        );
+        )));
     }
     for (name, _) in std::env::vars_os() {
         let text = name.to_string_lossy();

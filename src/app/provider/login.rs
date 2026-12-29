@@ -8,6 +8,7 @@ use crate::config::{
     CommitStepError, PendingOAuthWrite, StoredGatewayConfig, mutate_stored_config_and_then,
     mutate_stored_config_with_credential, mutate_stored_config_with_credential_and_then,
 };
+use crate::error::ErrorReason;
 use crate::provider::{
     DefaultOpenAiAccount, LegacyDefaultAccount, OAuthCredentialSource, ProviderDefinition,
     ProviderOAuthBinding, ProviderPreset, allocate_default_provider_id, default_openai_instance,
@@ -212,8 +213,10 @@ fn bind_openai_account(
         let provider = &config.providers[index];
         anyhow::ensure!(
             provider.preset_id.as_deref() == Some(ProviderPreset::OpenAi.as_str()),
-            "provider {} changed while authorizing; retry",
-            provider.id
+            ErrorReason::ChangedElsewhere.error(format!(
+                "provider {} changed while authorizing; retry",
+                provider.id
+            ))
         );
         // Explicit sign-in can upgrade an ExternalCodex provider to a
         // Mixin-owned credential (Main for the active primary, Account for an
@@ -225,8 +228,10 @@ fn bind_openai_account(
         anyhow::ensure!(
             replaces_external
                 || provider.oauth_credential_path().as_deref() == Some(credential_path),
-            "provider {} changed while authorizing; retry",
-            provider.id
+            ErrorReason::ChangedElsewhere.error(format!(
+                "provider {} changed while authorizing; retry",
+                provider.id
+            ))
         );
         anyhow::ensure!(
             !provider.oauth.as_ref().is_some_and(|binding| {
@@ -303,7 +308,9 @@ fn bind_openai_account(
             ));
             provider_id
         }
-        (Some(_), Some(_)) => anyhow::bail!("provider was added while authorizing"),
+        (Some(_), Some(_)) => anyhow::bail!(
+            ErrorReason::ChangedElsewhere.error("provider was added while authorizing")
+        ),
     };
     let matches_codex_active = account_id.is_some()
         && crate::provider::current_external_codex_account_id().as_deref() == account_id;
@@ -463,8 +470,10 @@ fn finish_named_login(
     super::ensure_refresh_snapshot(provider, snapshot, &snapshot.id)?;
     anyhow::ensure!(
         provider.preset_id == snapshot.preset_id,
-        "provider {} changed while authorizing; retry",
-        snapshot.id
+        ErrorReason::ChangedElsewhere.error(format!(
+            "provider {} changed while authorizing; retry",
+            snapshot.id
+        ))
     );
     provider.auth.api_key.clear();
     provider.discovered_credential = None;

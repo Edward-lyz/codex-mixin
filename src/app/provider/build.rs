@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use crate::error::ErrorReason;
 use crate::provider::{
     AWS_BEDROCK_DEFAULT_REGION, MIN_MODEL_REFRESH_INTERVAL_SECONDS, ModelRefreshPolicy,
     ProviderDefinition, ProviderModel, ProviderModelSource, ProviderPreset, ProviderProtocol,
@@ -353,8 +354,11 @@ pub fn update_provider_from_input(
     input: UpdateProviderInput,
 ) -> Result<PreparedProvider, OperationError> {
     let config = crate::config::effective_stored_config().map_err(before_commit)?;
-    let id = resolve_provider_id(&config, &input.id)
-        .ok_or_else(|| before_commit(anyhow::anyhow!("unknown provider: {}", input.id)))?;
+    let id = resolve_provider_id(&config, &input.id).ok_or_else(|| {
+        before_commit(
+            ErrorReason::ProviderNotFound.error(format!("unknown provider: {}", input.id)),
+        )
+    })?;
     let refresh = input.key.is_some()
         || input.base_url.is_some()
         || input.protocol.is_some()
@@ -370,7 +374,9 @@ pub fn update_provider_from_input(
         .providers
         .into_iter()
         .find(|provider| provider.id == id)
-        .ok_or_else(|| before_commit(anyhow::anyhow!("unknown provider: {id}")))?;
+        .ok_or_else(|| {
+            before_commit(ErrorReason::ProviderNotFound.error(format!("unknown provider: {id}")))
+        })?;
     let mut provider = snapshot.clone();
     if provider.is_remote_mixin()
         && (refresh || input.clear_key || input.quota_url.is_some() || input.clear_quota)

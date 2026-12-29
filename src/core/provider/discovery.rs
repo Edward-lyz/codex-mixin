@@ -9,6 +9,7 @@ use serde::Deserialize;
 use crate::anthropic::{
     ModelInfo, ModelsResponse, is_json_api_error_value, models_response_envelope,
 };
+use crate::error::ErrorReason;
 
 use super::models_dev::fetch_models_dev_catalog;
 use super::resolver::{
@@ -334,9 +335,9 @@ async fn fetch_inference_profiles(
         let status = response.status();
         let body = response.text().await?;
         if !status.is_success() {
-            anyhow::bail!(
+            anyhow::bail!(ErrorReason::from_status(status).error(format!(
                 "AWS Bedrock {profile_type} inference profiles returned {status}: {body}"
-            );
+            )));
         }
         let page: InferenceProfilesResponse = serde_json::from_str(&body)
             .context("AWS Bedrock inference profiles returned invalid JSON")?;
@@ -386,7 +387,9 @@ async fn fetch_foundation_models(
     let status = response.status();
     let body = response.text().await?;
     if !status.is_success() {
-        anyhow::bail!("AWS Bedrock foundation models returned {status}: {body}");
+        anyhow::bail!(ErrorReason::from_status(status).error(format!(
+            "AWS Bedrock foundation models returned {status}: {body}"
+        )));
     }
     let response: FoundationModelsResponse = serde_json::from_str(&body)
         .context("AWS Bedrock foundation models returned invalid JSON")?;
@@ -572,10 +575,10 @@ async fn fetch_openai_catalog(
     } else {
         let body = response.text().await?;
         if !status.is_success() {
-            anyhow::bail!(
+            anyhow::bail!(ErrorReason::from_status(status).error(format!(
                 "provider {} models endpoint returned {status}: {body}",
                 provider.id()
-            );
+            )));
         }
         body
     };

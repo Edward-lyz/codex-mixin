@@ -1,4 +1,5 @@
 use codex_mixin::config::GatewayConfig;
+use codex_mixin::error::ErrorReason;
 use serde_json::json;
 
 use crate::cli::runtime::{load_runtime_metadata, pid_is_running};
@@ -32,7 +33,7 @@ async fn proxy_benchmark_request(
 ) -> anyhow::Result<()> {
     let runtime = load_runtime_metadata()?
         .filter(|runtime| pid_is_running(runtime.pid).unwrap_or(false))
-        .ok_or_else(|| anyhow::anyhow!("gateway is not running"))?;
+        .ok_or_else(|| ErrorReason::GatewayNotRunning.error("gateway is not running"))?;
     let config = GatewayConfig::from_stored_config()?;
     let url = format!(
         "http://{}/v1/model-benchmarks",

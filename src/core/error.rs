@@ -5,6 +5,10 @@ use std::error::Error;
 pub enum GatewayError {
     #[error("bad request: {0}")]
     BadRequest(String),
+    /// A rejected request whose model is unknown, disabled or not routable.
+    /// Reported exactly like `BadRequest`, with its own user-facing reason.
+    #[error("bad request: {0}")]
+    ModelUnavailable(String),
     #[error("unauthorized")]
     Unauthorized,
     #[error("forbidden: {0}")]
@@ -13,6 +17,10 @@ pub enum GatewayError {
     PayloadTooLarge,
     #[error("upstream error: {0}")]
     Upstream(String),
+    /// A failure whose text already comes from the provider or from a
+    /// localized stream event. It is relayed unchanged.
+    #[error("upstream error: {0}")]
+    UpstreamReported(String),
     // A relay may echo credentials or the entire prompt in an error. Only the
     // HTTP passthrough adapter should copy that body, never Display or a log.
     #[error("{context} returned {status}")]
@@ -30,6 +38,199 @@ pub enum GatewayError {
     Json(#[from] serde_json::Error),
     #[error(transparent)]
     Other(#[from] anyhow::Error),
+}
+
+/// Why an operation failed, in terms a user can act on.
+///
+/// The serialized name is the `error.reason` value of the CLI JSON contract
+/// and the key of the localized text in `shared/locales/errors.json`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorReason {
+    ConnectionFailed,
+    Timeout,
+    CertificateUntrusted,
+    LoginRequired,
+    CredentialsRejected,
+    AccessDenied,
+    QuotaExhausted,
+    RateLimited,
+    ProviderUnavailable,
+    EndpointNotFound,
+    RequestRejected,
+    RequestInvalid,
+    RequestTooLarge,
+    RequestBlocked,
+    GatewayKeyRejected,
+    ModelUnavailable,
+    SessionExpired,
+    SetupRequired,
+    ProviderNotFound,
+    GatewayNotRunning,
+    GatewayStartFailed,
+    GatewayStopFailed,
+    PortInUse,
+    ChangedElsewhere,
+    PermissionDenied,
+    DiskFull,
+    InvalidArguments,
+    Internal,
+    /// Display only. Unclassified JSON errors still carry a null reason.
+    Unknown,
+}
+
+/// A failure whose reason is known where it is raised. `Display` is the plain
+/// message, so adding a reason never changes logs or `error.message`; an
+/// `anyhow` context would.
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+pub struct ReasonedError {
+    reason: ErrorReason,
+    message: String,
+}
+
+impl ErrorReason {
+    /// Builds an error with this reason.
+    pub fn error(self, message: impl Into<String>) -> anyhow::Error {
+        ReasonedError {
+            reason: self,
+            message: message.into(),
+        }
+        .into()
+    }
+
+    /// The reason behind a failed response from a provider.
+    pub fn from_status(status: StatusCode) -> Self {
+        match status {
+            StatusCode::UNAUTHORIZED => Self::CredentialsRejected,
+            StatusCode::PAYMENT_REQUIRED => Self::QuotaExhausted,
+            StatusCode::FORBIDDEN => Self::AccessDenied,
+            StatusCode::NOT_FOUND => Self::EndpointNotFound,
+            StatusCode::PAYLOAD_TOO_LARGE => Self::RequestTooLarge,
+            StatusCode::TOO_MANY_REQUESTS => Self::RateLimited,
+            StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT => Self::Timeout,
+            _ if status.is_client_error() => Self::RequestRejected,
+            _ => Self::ProviderUnavailable,
+        }
+    }
+
+    /// Finds the reason in an error chain. Only error types, I/O kinds and
+    /// HTTP statuses count; message text is never inspected, because it can
+    /// quote a provider or a prompt.
+    pub fn of(error: &(dyn Error + 'static)) -> Option<Self> {
+        if tls_trust_failure(error) {
+            return Some(Self::CertificateUntrusted);
+        }
+        let mut current = Some(error);
+        while let Some(error) = current {
+            if let Some(reason) = Self::of_type(error) {
+                return Some(reason);
+            }
+            current = error.source();
+        }
+        None
+    }
+
+    fn of_type(error: &(dyn Error + 'static)) -> Option<Self> {
+        if let Some(error) = error.downcast_ref::<ReasonedError>() {
+            Some(error.reason)
+        } else if let Some(error) = error.downcast_ref::<GatewayError>() {
+            Self::of_gateway(error)
+        } else if let Some(error) = error.downcast_ref::<reqwest::Error>() {
+            Self::of_http(error)
+        } else if error.is::<tokio::time::error::Elapsed>() {
+            Some(Self::Timeout)
+        } else {
+            error.downcast_ref::<std::io::Error>().and_then(Self::of_io)
+        }
+    }
+
+    fn of_gateway(error: &GatewayError) -> Option<Self> {
+        match error {
+            GatewayError::BadRequest(_) | GatewayError::Json(_) => Some(Self::RequestInvalid),
+            GatewayError::ModelUnavailable(_) => Some(Self::ModelUnavailable),
+            GatewayError::Unauthorized => Some(Self::GatewayKeyRejected),
+            GatewayError::Forbidden(_) => Some(Self::RequestBlocked),
+            GatewayError::PayloadTooLarge => Some(Self::RequestTooLarge),
+            GatewayError::Upstream(_) => Some(Self::ProviderUnavailable),
+            GatewayError::UpstreamReported(_) => None,
+            GatewayError::UpstreamStatus { status, .. } => Some(Self::from_status(*status)),
+            // Transparent variants skip the wrapped error in `source`.
+            GatewayError::Http(error) => Self::of(error),
+            GatewayError::Io(error) => Self::of(error).or(Some(Self::Internal)),
+            GatewayError::Other(error) => Self::of(error.as_ref()).or(Some(Self::Internal)),
+        }
+    }
+
+    fn of_http(error: &reqwest::Error) -> Option<Self> {
+        if error.is_timeout() {
+            Some(Self::Timeout)
+        } else if let Some(status) = error.status() {
+            Some(Self::from_status(status))
+        } else if error.is_builder() {
+            None
+        } else if error.is_decode() {
+            Some(Self::ProviderUnavailable)
+        } else {
+            Some(Self::ConnectionFailed)
+        }
+    }
+
+    fn of_io(error: &std::io::Error) -> Option<Self> {
+        match error.kind() {
+            std::io::ErrorKind::AddrInUse => Some(Self::PortInUse),
+            std::io::ErrorKind::PermissionDenied => Some(Self::PermissionDenied),
+            std::io::ErrorKind::StorageFull => Some(Self::DiskFull),
+            std::io::ErrorKind::TimedOut => Some(Self::Timeout),
+            _ => None,
+        }
+    }
+
+    /// What happened, in the current language.
+    pub fn title(self) -> String {
+        self.text("title")
+    }
+
+    /// What to do about it, in the current language.
+    pub fn hint(self) -> String {
+        self.text("hint")
+    }
+
+    fn text(self, part: &str) -> String {
+        let name = serde_json::to_value(self).unwrap_or_default();
+        let name = name.as_str().unwrap_or("unknown");
+        rust_i18n::t!(format!("error.reason.{name}.{part}")).into_owned()
+    }
+
+    /// One readable line that keeps the original message as its detail.
+    pub fn describe(self, detail: &str) -> String {
+        rust_i18n::t!(
+            "error.inline",
+            title = self.title(),
+            hint = self.hint(),
+            detail = detail
+        )
+        .into_owned()
+    }
+}
+
+/// The label shown before an original error message.
+pub fn details_label() -> String {
+    rust_i18n::t!("error.details").into_owned()
+}
+
+/// The text a coding client shows for a gateway failure. The error's own
+/// message must already be safe to send to the client.
+pub fn client_message(error: &(dyn Error + 'static)) -> String {
+    // Display adds a log prefix. A relayed stream event already has its final text.
+    if let Some(GatewayError::UpstreamReported(message)) = error.downcast_ref::<GatewayError>() {
+        return message.clone();
+    }
+    let message = error.to_string();
+    match ErrorReason::of(error) {
+        Some(reason) => reason.describe(&message),
+        None => message,
+    }
 }
 
 /// Whether an error chain carries the certificate decision rustls actually

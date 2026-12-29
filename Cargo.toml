@@ -96,6 +96,8 @@ crossterm = "0.29.0"
 portable-pty = "0.9"
 vt100 = "0.15"
 prost = "0.14"
+rust-i18n = "4.2"
+sys-locale = "0.3"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1", features = ["process"] }

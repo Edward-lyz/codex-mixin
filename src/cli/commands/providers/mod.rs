@@ -5,6 +5,7 @@ use std::time::UNIX_EPOCH;
 use codex_mixin::config::{
     GatewayConfig, StoredGatewayConfig, effective_stored_config, load_stored_config,
 };
+use codex_mixin::error::ErrorReason;
 use codex_mixin::provider::capabilities::ProviderCapabilities;
 use codex_mixin::provider::{
     ModelOrigin, ModelSelectionMode, OAuthBindingIssue, OAuthBindingState, ProviderDefinition,
@@ -573,7 +574,8 @@ fn official_models_refreshed_at_ms() -> Option<u64> {
 }
 
 fn required_config() -> anyhow::Result<StoredGatewayConfig> {
-    load_stored_config()?.ok_or_else(|| anyhow::anyhow!("provider configuration is missing"))
+    load_stored_config()?
+        .ok_or_else(|| ErrorReason::SetupRequired.error("provider configuration is missing"))
 }
 
 fn sync_imagegen_skill() -> anyhow::Result<()> {

@@ -19,13 +19,13 @@ pub(crate) fn is_local_worker_busy(error: &GatewayError) -> bool {
 /// categories in the final request and failover logs as well as telemetry.
 pub(crate) fn safe_error_kind(error: &GatewayError) -> &'static str {
     match error {
-        GatewayError::BadRequest(_) => "bad_request",
+        GatewayError::BadRequest(_) | GatewayError::ModelUnavailable(_) => "bad_request",
         GatewayError::Unauthorized => "unauthorized",
         GatewayError::Forbidden(_) => "forbidden",
         GatewayError::PayloadTooLarge => "payload_too_large",
         GatewayError::UpstreamStatus { .. } if is_local_worker_busy(error) => "local_worker_busy",
         GatewayError::UpstreamStatus { .. } => "upstream_status",
-        GatewayError::Upstream(_) => "upstream_error",
+        GatewayError::Upstream(_) | GatewayError::UpstreamReported(_) => "upstream_error",
         GatewayError::Http(_) => "http_error",
         GatewayError::Io(_) => "io_error",
         GatewayError::Json(_) => "json_error",
@@ -61,7 +61,9 @@ pub(crate) fn log_provider_failure(
             };
             (None, diagnosis)
         }
-        GatewayError::Upstream(_) => (None, ("upstream_error", "check_provider_status")),
+        GatewayError::Upstream(_) | GatewayError::UpstreamReported(_) => {
+            (None, ("upstream_error", "check_provider_status"))
+        }
         _ => return,
     };
     tracing::warn!(

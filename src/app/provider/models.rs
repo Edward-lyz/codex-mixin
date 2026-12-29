@@ -5,6 +5,7 @@ use std::time::Duration;
 use anyhow::Context;
 
 use crate::config::{GatewayConfig, mutate_stored_config};
+use crate::error::ErrorReason;
 use crate::provider::capabilities::{ProviderCapabilities, ProviderProbeSummary};
 use crate::provider::{
     AWS_BEDROCK_DEFAULT_REGION, AWS_BEDROCK_RUNTIME_SERVICE, AwsSigV4AuthConfig,
@@ -244,7 +245,9 @@ pub async fn probe_provider_models(
             current.base_url == provider.base_url
                 && current.model_source == provider.model_source
                 && current.auth == provider.auth,
-            "provider {id} settings changed during capability probing; retry"
+            ErrorReason::ChangedElsewhere.error(format!(
+                "provider {id} settings changed during capability probing; retry"
+            ))
         );
         capabilities.annotate_provider(current);
         current.validate()
@@ -280,12 +283,14 @@ pub struct ProviderTestResult {
 
 pub async fn test_provider(input: TestProviderInput) -> anyhow::Result<ProviderTestResult> {
     let config = crate::config::load_stored_config()?
-        .ok_or_else(|| anyhow::anyhow!("provider configuration is missing"))?;
+        .ok_or_else(|| ErrorReason::SetupRequired.error("provider configuration is missing"))?;
     let mut provider = config
         .providers
         .into_iter()
         .find(|provider| provider.id == input.id)
-        .ok_or_else(|| anyhow::anyhow!("unknown provider: {}", input.id))?;
+        .ok_or_else(|| {
+            ErrorReason::ProviderNotFound.error(format!("unknown provider: {}", input.id))
+        })?;
     if let Some(key) = input.key {
         provider.auth.api_key = required("key", key)?;
         provider.auth.aws_sigv4 = None;

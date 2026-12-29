@@ -6,6 +6,11 @@
 //! Every leaf module is also re-exported at the crate root under its historic
 //! name, so existing `crate::*` and `codex_mixin::*` paths keep resolving.
 
+// Error text shared by the CLI, gateway, web panel and desktop app.
+rust_i18n::i18n!("shared/locales", fallback = "en");
+// The macro reads the file without telling Cargo; this rebuilds after edits.
+const _: &str = include_str!("../shared/locales/errors.json");
+
 pub mod app;
 pub mod core;
 pub mod infra;

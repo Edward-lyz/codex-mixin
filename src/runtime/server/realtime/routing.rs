@@ -33,7 +33,7 @@ pub(super) async fn resolve_realtime_route<'a>(
         && let Some(resolved) = state.providers.resolve_known(requested_model)
     {
         if !resolved.provider.definition().enabled || resolved.model.is_none() {
-            return Err(GatewayError::BadRequest(format!(
+            return Err(GatewayError::ModelUnavailable(format!(
                 "realtime model {requested_model} is unavailable"
             )));
         }
@@ -99,7 +99,7 @@ pub(super) async fn resolve_realtime_route<'a>(
         })
         .collect::<Vec<_>>();
     if matches.is_empty() {
-        return Err(GatewayError::BadRequest(format!(
+        return Err(GatewayError::ModelUnavailable(format!(
             "realtime model {requested_model} is unavailable: no official OAuth session and no enabled custom provider reports it"
         )));
     }

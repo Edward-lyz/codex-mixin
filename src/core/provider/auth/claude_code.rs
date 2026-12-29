@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::time::Duration;
 
+use crate::error::ErrorReason;
 use anyhow::{Context, bail, ensure};
 use codex_mixin_platform::oauth as platform;
 use serde_json::Value;
@@ -91,7 +92,7 @@ where
             .context("invalid Claude Code account status JSON")?;
         ensure!(
             status["loggedIn"].as_bool() == Some(true),
-            "Claude Code account is not signed in"
+            ErrorReason::LoginRequired.error("Claude Code account is not signed in")
         );
         Ok(status)
     })

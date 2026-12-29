@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 
 use super::{FrameworkModel, engine};
 use crate::clients::IntegrationStatus;
+use crate::error::ErrorReason;
 
 const ACCOUNT_ID: &str = "codex-mixin-crommacode";
 const RECORD_KIND: &str = "crommacode";
@@ -113,7 +114,9 @@ fn write_store(path: &Path, before: &str, contents: &str) -> anyhow::Result<()> 
     let current = read_text(path)?.context("CrommaCode provider store disappeared")?;
     anyhow::ensure!(
         current == before,
-        "CrommaCode provider store changed during the operation; refusing to overwrite it"
+        ErrorReason::ChangedElsewhere.error(
+            "CrommaCode provider store changed during the operation; refusing to overwrite it"
+        )
     );
     crate::platform::write_owner_only(path, contents.as_bytes())
 }

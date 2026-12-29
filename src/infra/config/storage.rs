@@ -5,6 +5,7 @@ use super::{
     validate_fusion_profiles,
 };
 use crate::config::ensure_config_version;
+use crate::error::ErrorReason;
 use crate::provider::{CONFIG_VERSION, ProviderRegistry};
 use anyhow::{Context, anyhow};
 use base64::Engine;
@@ -612,7 +613,7 @@ fn export_stored_config_from_path(
     let stored_path = std::path::absolute(stored_path)?;
     let path = std::path::absolute(path)?;
     let mut config = load_stored_config_from_path(&stored_path)?
-        .ok_or_else(|| anyhow!("provider configuration is missing"))?;
+        .ok_or_else(|| ErrorReason::SetupRequired.error("provider configuration is missing"))?;
     // A persisted listener is machine-local runtime state. Let the target host
     // ask the OS for an available port instead of importing a likely collision.
     config.gateway_bind = None;

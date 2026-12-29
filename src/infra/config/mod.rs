@@ -6,6 +6,7 @@ use std::time::Duration;
 use anyhow::{Context, anyhow};
 use serde::{Deserialize, Serialize};
 
+use crate::error::ErrorReason;
 use crate::provider::{CONFIG_VERSION, DefaultOpenAiAccount, ProviderDefinition, ProviderRegistry};
 
 mod context;
@@ -176,7 +177,9 @@ impl GatewayConfig {
                 anyhow::ensure!(
                     crate::provider::official_auth_available(&default_codex_auth_path())?
                         || !crate::provider::local_oauth::discover(&[])?.is_empty(),
-                    "provider configuration is missing; run providers add --preset openai or add another provider"
+                    ErrorReason::SetupRequired.error(
+                        "provider configuration is missing; run providers add --preset openai or add another provider",
+                    )
                 );
                 initial_stored_config()?
             }

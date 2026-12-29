@@ -11,6 +11,7 @@ use codex_mixin::application::lifecycle::{
     GatewayLifecycleAction, GatewayObservation, gateway_lifecycle_action,
 };
 use codex_mixin::config::{GatewayConfig, load_stored_config, save_stored_config};
+use codex_mixin::error::ErrorReason;
 use codex_mixin::platform::{
     DesktopNotification, StartupServiceSpec, StartupServiceStatus, install_startup_service,
     remove_startup_service, show_notification, start_startup_service, startup_service_status,
@@ -430,7 +431,9 @@ async fn wait_for_gateway_ready(config: &GatewayConfig) -> anyhow::Result<()> {
             tokio::time::sleep(GATEWAY_READINESS_DELAY).await;
         }
     }
-    anyhow::bail!("gateway did not become ready within 90 seconds: {last_failure}")
+    anyhow::bail!(ErrorReason::GatewayStartFailed.error(format!(
+        "gateway did not become ready within 90 seconds: {last_failure}"
+    )))
 }
 
 async fn wait_for_gateway_stopped() -> anyhow::Result<()> {
@@ -454,7 +457,10 @@ async fn wait_for_gateway_stopped() -> anyhow::Result<()> {
         }
         tokio::time::sleep(GATEWAY_STOP_DELAY).await;
     }
-    anyhow::bail!("gateway did not stop within 5 seconds; refusing to start a duplicate")
+    anyhow::bail!(
+        ErrorReason::GatewayStopFailed
+            .error("gateway did not stop within 5 seconds; refusing to start a duplicate")
+    )
 }
 
 pub(in crate::cli) use daemon::{logs, restart, start_daemon, stop};

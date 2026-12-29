@@ -22,9 +22,48 @@ mod updater;
 mod widgets;
 mod windmill;
 
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::LazyLock;
+
 use gpui_kit::{ActivationPolicy, QuitMode};
 
-rust_i18n::i18n!("locales", fallback = "en");
+rust_i18n::i18n!("locales", fallback = "en", backend = error_text());
+
+/// Error text shared with the CLI and the web panel.
+static ERROR_TEXT: LazyLock<serde_json::Value> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("../../shared/locales/errors.json"))
+        .expect("invalid bundled error translations")
+});
+
+fn error_text() -> rust_i18n::SimpleBackend {
+    fn collect(
+        prefix: &str,
+        value: &serde_json::Value,
+        locales: &mut HashMap<String, HashMap<Cow<'static, str>, Cow<'static, str>>>,
+    ) {
+        for (name, value) in value.as_object().into_iter().flatten() {
+            if let Some(text) = value.as_str() {
+                locales
+                    .entry(name.clone())
+                    .or_default()
+                    .insert(prefix.to_owned().into(), text.to_owned().into());
+            } else if prefix.is_empty() {
+                collect(name, value, locales);
+            } else {
+                collect(&format!("{prefix}.{name}"), value, locales);
+            }
+        }
+    }
+
+    let mut locales = HashMap::new();
+    collect("", &ERROR_TEXT, &mut locales);
+    let mut backend = rust_i18n::SimpleBackend::new();
+    for (locale, messages) in locales {
+        backend.add_translations(locale.into(), messages);
+    }
+    backend
+}
 
 /// Translates a key into a `SharedString` for GPUI builders.
 macro_rules! tr {

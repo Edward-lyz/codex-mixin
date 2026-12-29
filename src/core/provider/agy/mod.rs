@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
+use crate::error::ErrorReason;
 use anyhow::{Context, bail, ensure};
 use serde::Deserialize;
 use serde_json::Value;
@@ -311,8 +312,8 @@ async fn fetch_json(
     let response = request.send().await?;
     ensure!(
         response.status().is_success(),
-        "AGY {operation} returned {}",
-        response.status()
+        ErrorReason::from_status(response.status())
+            .error(format!("AGY {operation} returned {}", response.status()))
     );
     bounded_json(response, operation).await
 }

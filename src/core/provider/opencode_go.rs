@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use crate::error::ErrorReason;
 use anyhow::{bail, ensure};
 use reqwest::{StatusCode, Url, header::ACCEPT};
 use serde_json::{Value, json};
@@ -54,11 +55,13 @@ pub(super) async fn fetch_windows(
         .map_err(reqwest::Error::without_url)?;
     match response.status() {
         StatusCode::UNAUTHORIZED => {
-            bail!("OpenCode Go rejected the API key (401). Check the configured key.")
+            bail!(ErrorReason::CredentialsRejected.error(
+                "OpenCode Go rejected the API key (401). Check the configured key.",
+            ))
         }
-        StatusCode::FORBIDDEN => bail!(
-            "OpenCode Go denied access (403). Check that this key belongs to a workspace and member covered by the subscription."
-        ),
+        StatusCode::FORBIDDEN => bail!(ErrorReason::AccessDenied.error(
+            "OpenCode Go denied access (403). Check that this key belongs to a workspace and member covered by the subscription.",
+        )),
         _ => {}
     }
     let value = read_quota_response(response).await?;

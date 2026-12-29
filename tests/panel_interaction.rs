@@ -313,6 +313,28 @@ async fn saved_provider_progress_arrives_before_discovery_and_cancel_releases_lo
 }
 
 #[tokio::test]
+async fn failed_actions_carry_the_reason_behind_the_localized_text() {
+    let root = tempfile::tempdir().unwrap();
+    let panel = Panel::start(root.path()).await;
+    let response = panel
+        .post("/api/actions")
+        .json(&json!({"action":"provider_disable", "params":{"id":"missing"}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 502);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["error"]["reason"], "setup_required");
+    let script = reqwest::get(format!("{}/i18n.js", panel.url))
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(script.contains("\"setup_required\""));
+}
+
+#[tokio::test]
 async fn fresh_panel_adds_first_provider_before_gateway_start() {
     let root = tempfile::tempdir().unwrap();
     let config_path = root.path().join("config.json");

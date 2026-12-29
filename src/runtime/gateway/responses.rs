@@ -4,7 +4,7 @@ use bytes::Bytes;
 use futures_util::StreamExt;
 use serde_json::Value;
 
-use crate::error::GatewayError;
+use crate::error::{ErrorReason, GatewayError};
 use crate::protocol::openai_events::UpstreamAttemptMetadata;
 use crate::protocol::sse::{
     SseDecoder, encode_raw_event, event_contains_response_metadata, public_stream_message,
@@ -55,6 +55,7 @@ where
         let mut observer = observation.map(super::UpstreamCacheObserver::new);
         let mut response_id = None;
         let mut failure = None;
+        let mut failure_reason = ErrorReason::ProviderUnavailable;
         tokio::pin!(upstream);
         'read: while let Some(chunk) = upstream.next().await {
             match chunk {
@@ -187,6 +188,7 @@ where
                             "upstream Responses stream failed"
                         );
                         if error.is_timeout() {
+                            failure_reason = ErrorReason::Timeout;
                             timeout_message.to_owned()
                         } else {
                             "upstream stream interrupted".to_owned()
@@ -209,6 +211,7 @@ where
             // Only custom streams stop at their terminal frame. A later
             // official transport error must not fail an already completed ID.
             let response_id = custom_timeout.and(response_id);
+            let message = failure_reason.describe(&message);
             let payload = response_failed_payload(response_id, Some(&downstream_model), message, "server_error");
             yield Ok(encode_raw_event("response.failed", &payload.to_string()));
         } else if !decoder.remaining().is_empty() {
@@ -523,7 +526,7 @@ async fn collect_terminal_response(
         }
     }
     if let Some(message) = terminal_error {
-        return Err(GatewayError::Upstream(message));
+        return Err(GatewayError::UpstreamReported(message));
     }
     let mut response = completed.ok_or_else(|| {
         GatewayError::Upstream("upstream ended without response.completed".to_owned())

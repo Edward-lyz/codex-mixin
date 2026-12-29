@@ -5,6 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, ensure};
+use codex_mixin::error::ErrorReason;
 use serde::{Deserialize, Serialize};
 
 use crate::cli::commands::connect::codex::managed_auth::{managed_apikey_auth, managed_auth_bytes};
@@ -677,8 +678,10 @@ fn rollback(journal: &CodexJournal) -> anyhow::Result<()> {
             }
             ensure!(
                 current == change.after,
-                "external edit prevents rollback of {}",
-                change.path.display()
+                ErrorReason::ChangedElsewhere.error(format!(
+                    "external edit prevents rollback of {}",
+                    change.path.display()
+                ))
             );
             replace(&change.path, change.before.as_deref())
         })();

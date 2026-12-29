@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use crate::config::{
     CommitStepError, StoredGatewayConfig, mutate_stored_config, mutate_stored_config_and_then,
 };
+use crate::error::ErrorReason;
 use crate::provider::capabilities::ProviderCapabilities;
 use crate::provider::{
     DefaultOpenAiAccount, ModelDiscoveryChanges, ProviderDefinition, ProviderModel, ProviderPreset,
@@ -99,12 +100,12 @@ pub struct DiscoveredQuota {
 
 pub fn provider_for_refresh(id: &str) -> anyhow::Result<ProviderDefinition> {
     let config = crate::config::load_stored_config()?
-        .ok_or_else(|| anyhow::anyhow!("provider configuration is missing"))?;
+        .ok_or_else(|| ErrorReason::SetupRequired.error("provider configuration is missing"))?;
     config
         .providers
         .into_iter()
         .find(|provider| provider.id == id)
-        .ok_or_else(|| anyhow::anyhow!("unknown provider: {id}"))
+        .ok_or_else(|| ErrorReason::ProviderNotFound.error(format!("unknown provider: {id}")))
 }
 
 pub fn record_refresh_failure(
@@ -196,7 +197,9 @@ fn apply_detected_endpoint(
     let current = provider_mut(config, id)?;
     anyhow::ensure!(
         current == snapshot,
-        "provider {id} changed during protocol detection; retry"
+        ErrorReason::ChangedElsewhere.error(format!(
+            "provider {id} changed during protocol detection; retry"
+        ))
     );
     current.base_url = base_url;
     current.protocol = protocol;
@@ -216,7 +219,9 @@ fn ensure_refresh_snapshot(
             && current.model_source == snapshot.model_source
             && current.auth == snapshot.auth
             && current.oauth == snapshot.oauth,
-        "provider {id} discovery settings changed during refresh; retry"
+        ErrorReason::ChangedElsewhere.error(format!(
+            "provider {id} discovery settings changed during refresh; retry"
+        ))
     );
     Ok(())
 }
@@ -367,7 +372,7 @@ pub fn update_provider_config(
     let current = provider_mut(config, id)?;
     anyhow::ensure!(
         current == snapshot,
-        "provider {id} changed during update; retry"
+        ErrorReason::ChangedElsewhere.error(format!("provider {id} changed during update; retry"))
     );
     let maps_titles = provider.codex_thread_title_model.is_some();
     let overrides_review = provider.auto_review_model.is_some();
@@ -404,7 +409,7 @@ pub fn remove_provider(id: &str) -> Result<(), OperationError> {
                     return Ok(Some(preset_id));
                 }
                 require_providers(config)?;
-                return Err(anyhow::anyhow!("unknown provider: {id}"));
+                return Err(ErrorReason::ProviderNotFound.error(format!("unknown provider: {id}")));
             };
             require_providers(config)?;
             owned_oauth_path = config
@@ -519,7 +524,7 @@ pub fn set_auxiliary_upstream(
         .providers
         .iter()
         .position(|provider| provider.id == id)
-        .ok_or_else(|| anyhow::anyhow!("unknown provider: {id}"))?;
+        .ok_or_else(|| ErrorReason::ProviderNotFound.error(format!("unknown provider: {id}")))?;
     if enabled {
         for provider in &mut config.providers {
             provider.auxiliary_model_upstream = false;
@@ -545,7 +550,7 @@ fn invalidate_provider_caches() -> Result<(), OperationError> {
 fn require_providers(config: &StoredGatewayConfig) -> anyhow::Result<()> {
     anyhow::ensure!(
         !config.providers.is_empty(),
-        "provider configuration is missing"
+        ErrorReason::SetupRequired.error("provider configuration is missing")
     );
     Ok(())
 }
@@ -558,7 +563,7 @@ fn provider_mut<'a>(
         .providers
         .iter_mut()
         .find(|provider| provider.id == id)
-        .ok_or_else(|| anyhow::anyhow!("unknown provider: {id}"))
+        .ok_or_else(|| ErrorReason::ProviderNotFound.error(format!("unknown provider: {id}")))
 }
 
 /// The published name of the default ChatGPT account in the version 1 CLI.
@@ -599,7 +604,8 @@ pub fn resolve_provider_id(config: &StoredGatewayConfig, id: &str) -> Option<Str
 }
 
 fn resolved_provider_id(config: &StoredGatewayConfig, id: &str) -> anyhow::Result<String> {
-    resolve_provider_id(config, id).ok_or_else(|| anyhow::anyhow!("unknown provider: {id}"))
+    resolve_provider_id(config, id)
+        .ok_or_else(|| ErrorReason::ProviderNotFound.error(format!("unknown provider: {id}")))
 }
 
 /// The instance that carries the default ChatGPT account, if this configuration
@@ -643,7 +649,7 @@ pub fn reorder_provider_config(
         );
         anyhow::ensure!(
             config.providers.iter().any(|provider| provider.id == *id),
-            "unknown provider: {id}"
+            ErrorReason::ProviderNotFound.error(format!("unknown provider: {id}"))
         );
     }
     let mut reordered = Vec::with_capacity(config.providers.len());
@@ -664,7 +670,7 @@ pub fn remove_provider_config(config: &mut StoredGatewayConfig, id: &str) -> any
         .providers
         .iter()
         .position(|provider| provider.id == id)
-        .ok_or_else(|| anyhow::anyhow!("unknown provider: {id}"))?;
+        .ok_or_else(|| ErrorReason::ProviderNotFound.error(format!("unknown provider: {id}")))?;
     let was_primary = config
         .default_openai_account
         .as_ref()

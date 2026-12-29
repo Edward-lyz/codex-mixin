@@ -336,7 +336,7 @@ async fn handle_custom_ws_request(
                 context.client_sender,
                 None,
                 None,
-                error,
+                crate::error::client_message(error.as_ref()),
                 "invalid_request_error",
             )
             .await?;

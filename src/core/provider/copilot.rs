@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::time::Duration;
 
+use crate::error::ErrorReason;
 use anyhow::Context;
 use serde::Deserialize;
 use serde_json::Value;
@@ -55,9 +56,10 @@ pub(crate) async fn discover_models(
     client: &reqwest::Client,
     auth: &CopilotAuthStore,
 ) -> anyhow::Result<Vec<ProviderModel>> {
-    let path = provider
-        .oauth_credential_path()
-        .context("Copilot OAuth credentials are missing; authorize the provider")?;
+    let path = provider.oauth_credential_path().ok_or_else(|| {
+        ErrorReason::LoginRequired
+            .error("Copilot OAuth credentials are missing; authorize the provider")
+    })?;
     let session = auth.session(&path, client).await?;
     let headers =
         CopilotAuthStore::build_request_headers(&session.token, API_VERSION_MODELS, false, false)?;

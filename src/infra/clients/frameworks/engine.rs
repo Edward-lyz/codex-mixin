@@ -7,6 +7,7 @@ use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::error::ErrorReason;
 use crate::platform::{ensure_owner_only_dir, write_owner_only};
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -441,7 +442,7 @@ fn complete_refresh(manifest: &Path, journal: &mut Journal) -> anyhow::Result<()
             .context("agent config disappeared during catalog refresh")?;
         anyhow::ensure!(
             current == pending.before || current == pending.entry.applied,
-            "agent config changed during catalog refresh"
+            ErrorReason::ChangedElsewhere.error("agent config changed during catalog refresh")
         );
     }
     for pending in journal.refresh.drain(..) {

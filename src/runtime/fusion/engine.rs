@@ -4,6 +4,7 @@ use std::sync::atomic::Ordering;
 use futures_util::future::join_all;
 
 use crate::config::{FusionEffort, FusionWorkflowPattern};
+use crate::error::{ErrorReason, client_message};
 use crate::gateway::FusionContextTurn;
 
 use super::analysis::*;
@@ -274,7 +275,7 @@ impl FusionEngine {
             let context = match FusionContextTurn::prepare(&self.executor, &body, &self.headers).await {
                 Ok(context) => context,
                 Err(error) => {
-                    yield Ok(failed_event(&self.downstream_model, &error.to_string()));
+                    yield Ok(failed_event(&self.downstream_model, &client_message(&error)));
                     return;
                 }
             };
@@ -284,7 +285,7 @@ impl FusionEngine {
             ).await {
                 Ok(plan) => plan,
                 Err(error) => {
-                    yield Ok(failed_event(&self.downstream_model, &error.to_string()));
+                    yield Ok(failed_event(&self.downstream_model, &client_message(&error)));
                     return;
                 }
             };
@@ -355,13 +356,18 @@ impl FusionEngine {
                     }
                 }
                 Err(error) => {
-                    let message = if is_recoverable_upstream_error(&error) {
-                        "upstream request failed".to_owned()
+                    // Provider details stay hidden, so a relayed failure needs its own text.
+                    let (message, reason) = if is_recoverable_upstream_error(&error) {
+                        ("upstream request failed".to_owned(), Some(ErrorReason::ProviderUnavailable))
                     } else {
-                        error.to_string()
+                        (error.to_string(), None)
                     };
                     tracing::warn!(model = active_model, error = %message, "fusion time route failed");
-                    yield Ok(failed_event(&fusion_model, &message));
+                    let text = match ErrorReason::of(&error).or(reason) {
+                        Some(reason) => reason.describe(&message),
+                        None => message,
+                    };
+                    yield Ok(failed_event(&fusion_model, &text));
                 }
             }
         };
@@ -516,7 +522,7 @@ impl FusionEngine {
                                     error = %fallback_error,
                                     "fusion fallback single model failed"
                                 );
-                                yield Ok(failed_event(&fusion_model, &fallback_error.to_string()));
+                                yield Ok(failed_event(&fusion_model, &client_message(&fallback_error)));
                                 return;
                             }
                         }
@@ -526,7 +532,7 @@ impl FusionEngine {
                         error = %primary_error,
                         "fusion single model request failed"
                     );
-                    yield Ok(failed_event(&fusion_model, &primary_error.to_string()));
+                    yield Ok(failed_event(&fusion_model, &client_message(&primary_error)));
                 }
             }
         };
@@ -1143,7 +1149,7 @@ impl FusionEngine {
                             error = %err_msg,
                             "fusion critique root draft failed with no healthy fallback"
                         );
-                        yield Ok(failed_event(&fusion_model, &err_msg));
+                        yield Ok(failed_event(&fusion_model, &ErrorReason::ProviderUnavailable.describe(&err_msg)));
                         return;
                     };
                     self.runtime.metrics().record_runtime_fallback();
@@ -1569,7 +1575,7 @@ impl FusionEngine {
                         error = %error,
                         "fusion final model request failed"
                     );
-                    yield Ok(failed_event(&fusion_model, &error.to_string()));
+                    yield Ok(failed_event(&fusion_model, &client_message(&error)));
                 }
             }
         };
@@ -1848,7 +1854,10 @@ fn is_transient_gateway_error(error: &GatewayError) -> bool {
 fn is_recoverable_upstream_error(error: &GatewayError) -> bool {
     matches!(
         error,
-        GatewayError::UpstreamStatus { .. } | GatewayError::Upstream(_) | GatewayError::Http(_)
+        GatewayError::UpstreamStatus { .. }
+            | GatewayError::Upstream(_)
+            | GatewayError::UpstreamReported(_)
+            | GatewayError::Http(_)
     )
 }
 

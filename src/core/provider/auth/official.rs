@@ -1,4 +1,5 @@
 //! Official OAuth credentials shared by discovery, quota and inference.
+use crate::error::ErrorReason;
 use anyhow::{Context, ensure};
 use reqwest::header::HeaderValue;
 use serde_json::{Value, json};
@@ -180,7 +181,9 @@ pub fn available_at(path: &Path) -> anyhow::Result<bool> {
 }
 
 fn auth_pair(document: &Value) -> anyhow::Result<OfficialAuthHeaders> {
-    let token = access_token(document).context("official OAuth access_token is missing")?;
+    let token = access_token(document).ok_or_else(|| {
+        ErrorReason::LoginRequired.error("official OAuth access_token is missing")
+    })?;
     let account = document_account(document)
         .as_deref()
         .map(HeaderValue::from_str)
@@ -252,12 +255,12 @@ enum AccountExpectation<'a> {
 fn ensure_bound_account(account: Option<&str>, expected: &str) -> anyhow::Result<()> {
     match account {
         Some(found) if found == expected => Ok(()),
-        Some(_) => anyhow::bail!(
+        Some(_) => anyhow::bail!(ErrorReason::LoginRequired.error(
             "the provider login belongs to a different ChatGPT account; re-authorize the provider"
-        ),
-        None => anyhow::bail!(
+        )),
+        None => anyhow::bail!(ErrorReason::LoginRequired.error(
             "the provider login does not name the bound ChatGPT account; re-authorize the provider"
-        ),
+        )),
     }
 }
 
@@ -270,9 +273,9 @@ fn ensure_expected_account(
         AccountExpectation::Exact(expected) => ensure_bound_account(account, expected),
         AccountExpectation::None => match account {
             None => Ok(()),
-            Some(_) => anyhow::bail!(
+            Some(_) => anyhow::bail!(ErrorReason::LoginRequired.error(
                 "the provider login now names a ChatGPT account; re-authorize the provider"
-            ),
+            )),
         },
     }
 }
@@ -329,9 +332,10 @@ async fn headers_checked(
         )?;
         return Ok(((cached.authorization.clone(), cached.account.clone()), true));
     }
-    let mut document = read_owned_document(&path)
-        .await?
-        .context("OpenAI OAuth login is missing; run providers reauthorize <provider-id>")?;
+    let mut document = read_owned_document(&path).await?.ok_or_else(|| {
+        ErrorReason::LoginRequired
+            .error("OpenAI OAuth login is missing; run providers reauthorize <provider-id>")
+    })?;
     ensure_expected_account(document_account(&document).as_deref(), expectation)?;
     // The renewal window must not shorten the lifetime of an access-only
     // login. External Codex credentials stay read-only even if renewable.
@@ -353,13 +357,13 @@ async fn headers_checked(
     }
     if expires_within(access_expires_at, 0) {
         if external {
-            anyhow::bail!(
-                "Local Codex OAuth access token expired. Sign back into this account in Codex or run `codex-mixin --no-tui providers list` for its reauthorization command."
-            );
+            anyhow::bail!(ErrorReason::LoginRequired.error(
+                "Local Codex OAuth access token expired. Sign back into this account in Codex or run `codex-mixin --no-tui providers list` for its reauthorization command.",
+            ));
         }
-        anyhow::bail!(
-            "OpenAI OAuth access token expired. Run `codex-mixin --no-tui providers list` for the command to reauthorize this account."
-        );
+        anyhow::bail!(ErrorReason::LoginRequired.error(
+            "OpenAI OAuth access token expired. Run `codex-mixin --no-tui providers list` for the command to reauthorize this account.",
+        ));
     }
     let (authorization, account) = auth_pair(&document)?;
     *cache = modified.map(|file_modified| CachedOfficialAuth {
@@ -481,7 +485,9 @@ async fn refresh_owned(
         let expected = document_account(&original);
         ensure!(
             document_account(&document) == expected,
-            "the ChatGPT login changed accounts during refresh; re-authorize the provider"
+            ErrorReason::LoginRequired.error(
+                "the ChatGPT login changed accounts during refresh; re-authorize the provider"
+            )
         );
         if refresh_token(&original) != refresh_token(&document)
             || original["tokens"]["access_token"] != document["tokens"]["access_token"]
@@ -489,7 +495,11 @@ async fn refresh_owned(
             return Ok(document);
         }
         let refresh = refresh_token(&document)
-            .context("official OAuth credentials have no refresh_token; re-authorize the provider")?
+            .ok_or_else(|| {
+                ErrorReason::LoginRequired.error(
+                    "official OAuth credentials have no refresh_token; re-authorize the provider",
+                )
+            })?
             .to_owned();
         let refreshed = request_refresh(&client, &refresh, reason).await?;
         ensure_refreshed_account(expected.as_deref(), &refreshed)?;
@@ -550,9 +560,13 @@ async fn request_refresh(
             "refresh_token_expired",
         ];
         if reauthorize.iter().any(|code| detail.contains(code)) {
-            anyhow::bail!("OpenAI refresh requires re-authentication ({status}): {detail}");
+            anyhow::bail!(ErrorReason::LoginRequired.error(format!(
+                "OpenAI refresh requires re-authentication ({status}): {detail}"
+            )));
         }
-        anyhow::bail!("OpenAI refresh endpoint returned {status}: {detail}");
+        anyhow::bail!(ErrorReason::from_status(status).error(format!(
+            "OpenAI refresh endpoint returned {status}: {detail}"
+        )));
     }
     let refreshed: Value =
         serde_json::from_slice(&body).context("invalid OpenAI refresh response")?;
@@ -581,7 +595,9 @@ fn ensure_refreshed_account(expected: Option<&str>, refreshed: &Value) -> anyhow
             }
             Some(expected) => ensure!(
                 account == expected,
-                "the refreshed ChatGPT login belongs to a different account; re-authorize the provider"
+                ErrorReason::LoginRequired.error(
+                    "the refreshed ChatGPT login belongs to a different account; re-authorize the provider",
+                )
             ),
         }
     }
@@ -682,8 +698,10 @@ async fn fetch_with_headers(
     let mut response = request.send().await?;
     ensure!(
         response.status().is_success(),
-        "official provider endpoint returned {}",
-        response.status()
+        ErrorReason::from_status(response.status()).error(format!(
+            "official provider endpoint returned {}",
+            response.status()
+        ))
     );
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await? {
