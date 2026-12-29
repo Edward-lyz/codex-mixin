@@ -2,61 +2,259 @@
 //! without seeing keys, model catalogs or the events inside the TLS stream.
 use super::*;
 use axum::body::{Body, Bytes};
+use bytes::{Buf, BufMut, BytesMut};
 use futures_util::{SinkExt, StreamExt};
-use std::convert::Infallible;
-use tokio::net::TcpListener;
-use tokio_tungstenite::{accept_async, tungstenite::Message};
+use std::{collections::HashMap, convert::Infallible};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_tungstenite::{
+    WebSocketStream, accept_hdr_async,
+    tungstenite::{Message, handshake::server},
+};
 use tokio_util::task::AbortOnDropHandle;
 
-async fn ferry(listener: TcpListener, frames: Arc<AtomicUsize>) {
-    let mut control = accept_async(listener.accept().await.unwrap().0)
-        .await
-        .unwrap();
-    control.send(Message::text("ready")).await.unwrap();
-    loop {
-        let stream = tokio::select! {
-            msg = control.next() => {
-                let Some(Ok(Message::Ping(_))) = msg else { return };
-                // tungstenite queues the RFC 6455 Pong on read.
-                control.flush().await.unwrap();
-                continue;
-            }
-            socket = listener.accept() => socket.unwrap().0,
-        };
-        let mut client = accept_async(stream).await.unwrap();
-        control
-            .send(Message::text(uuid::Uuid::new_v4().to_string()))
-            .await
-            .unwrap();
-        let mut host = accept_async(listener.accept().await.unwrap().0)
-            .await
-            .unwrap();
-        let count = frames.clone();
-        tokio::spawn(async move {
-            loop {
-                let result = tokio::select! {
-                    Some(Ok(msg)) = client.next() => host.send(msg).await,
-                    Some(Ok(msg)) = host.next() => {
-                        if msg.is_binary() { count.fetch_add(1, Ordering::Relaxed); }
-                        client.send(msg).await
-                    },
-                    else => break,
-                };
-                if result.is_err() {
-                    break;
-                }
-            }
-        });
+// Match v2 wire limits independently of the production parser.
+const FRAME: usize = 1 << 20;
+const MAX_RECORDS: usize = 64;
+#[derive(Default)]
+struct Traffic {
+    host: AtomicUsize,
+    clients: AtomicUsize,
+    peak: AtomicUsize,
+    uploads: Mutex<Vec<usize>>,
+}
+
+struct Endpoint<'a>(&'a str);
+
+impl server::Callback for Endpoint<'_> {
+    fn on_request(
+        self,
+        request: &server::Request,
+        response: server::Response,
+    ) -> Result<server::Response, server::ErrorResponse> {
+        let role = self.0;
+        assert!(
+            request
+                .uri()
+                .path()
+                .starts_with(&format!("/_mixin/v2/{role}/"))
+        );
+        Ok(response)
     }
 }
 
+async fn upgrade(stream: TcpStream, role: &str) -> WebSocketStream<TcpStream> {
+    accept_hdr_async(stream, Endpoint(role)).await.unwrap()
+}
+
+fn packet(op: u8, id: u16, bytes: &[u8]) -> Message {
+    let mut frame = BytesMut::new();
+    frame.put_u8(op);
+    frame.put_u16(id);
+    frame.extend_from_slice(bytes);
+    Message::Binary(frame.freeze())
+}
+
+fn unpack(mut bytes: Bytes) -> Vec<(u16, Option<Bytes>)> {
+    assert!(bytes.len() <= FRAME);
+    match bytes.get_u8() {
+        0x00 => {
+            let id = bytes.get_u16();
+            assert!(!bytes.is_empty());
+            vec![(id, Some(bytes))]
+        }
+        0x02 => {
+            let id = bytes.get_u16();
+            assert!(bytes.is_empty());
+            vec![(id, None)]
+        }
+        0x10 => {
+            let mut records = Vec::new();
+            while !bytes.is_empty() {
+                let id = bytes.get_u16();
+                let len = bytes.get_u32();
+                assert_ne!(len, 0);
+                records.push((id, (len != u32::MAX).then(|| bytes.split_to(len as usize))));
+            }
+            assert!((1..=MAX_RECORDS).contains(&records.len()));
+            records
+        }
+        op => panic!("unexpected mux opcode {op}"),
+    }
+}
+
+type Peer = futures_util::stream::SplitSink<WebSocketStream<TcpStream>, Message>;
+
+async fn downlink(msg: Message, peers: &mut HashMap<u16, Peer>, traffic: &Traffic) {
+    let Message::Binary(bytes) = msg else {
+        panic!("expected binary host frame")
+    };
+    traffic.host.fetch_add(1, Ordering::Relaxed);
+    for (id, data) in unpack(bytes) {
+        if let Some(data) = data {
+            if let Some(peer) = peers.get_mut(&id) {
+                let _ = peer.send(Message::Binary(data)).await;
+            }
+        } else {
+            peers.remove(&id);
+        }
+    }
+}
+
+async fn ferry(listener: TcpListener, traffic: Arc<Traffic>) {
+    let mut control = upgrade(listener.accept().await.unwrap().0, "host").await;
+    // READY with epoch one, followed by compact u16 slot identifiers.
+    control
+        .send(Message::Binary(Bytes::from_static(&[3, 0, 0, 0, 1])))
+        .await
+        .unwrap();
+    let mut peers = HashMap::new();
+    let mut readers = tokio::task::JoinSet::new();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+    let mut id = 0u16;
+    loop {
+        tokio::select! {
+            msg=control.next()=>match msg {
+                Some(Ok(Message::Ping(_)))=>control.flush().await.unwrap(),
+                Some(Ok(msg))=>downlink(msg,&mut peers,&traffic).await,
+                _=>return,
+            },
+            Some(packet)=rx.recv()=>control.send(packet).await.unwrap(),
+            Some(result)=readers.join_next()=>{
+                let closed=result.unwrap();
+                if peers.remove(&closed).is_some() {control.send(packet(2,closed,&[])).await.unwrap();}
+            }
+            socket=listener.accept()=>{
+                let (writer,mut reader)=upgrade(socket.unwrap().0,"client").await.split();
+                id+=1;
+                peers.insert(id,writer);
+                traffic.clients.fetch_add(1,Ordering::Relaxed);
+                traffic.peak.fetch_max(peers.len(),Ordering::Relaxed);
+                control.send(packet(1,id,&[])).await.unwrap();
+                let tx=tx.clone();
+                let traffic=traffic.clone();
+                readers.spawn(async move {
+                    let mut first=true;
+                    while let Some(Ok(Message::Binary(bytes)))=reader.next().await {
+                        assert!((1..=FRAME).contains(&bytes.len()));
+                        if first {
+                            // TLS Handshake record, with no out-of-band DER.
+                            assert_eq!(bytes[0],0x16);
+                            first=false;
+                        }
+                        traffic.uploads.lock().unwrap().push(bytes.len());
+                        tx.send(packet(0,id,&bytes)).await.unwrap();
+                    }
+                    id
+                });
+            }
+        }
+    }
+}
+
+fn verify_events(text: &str) {
+    let mut visible = String::new();
+    let mut arguments = String::new();
+    let mut tools = 0;
+    let mut sequence = 0;
+    let mut annotated = 0;
+    for value in text
+        .lines()
+        .filter_map(|s| serde_json::from_str::<Value>(s.strip_prefix("data:")?).ok())
+    {
+        if let Some(number) = value["sequence_number"].as_u64() {
+            assert_eq!(number, sequence);
+            sequence += 1;
+        }
+        match value["type"].as_str() {
+            Some("response.output_text.delta") => {
+                assert!(value["sequence_number"].is_u64());
+                if !value["logprobs"].is_null() {
+                    assert_eq!(value["delta"], "chunk-050");
+                    assert_eq!(
+                        value["logprobs"],
+                        json!([{"token":"chunk-050","logprob":-0.5}])
+                    );
+                    assert_eq!(value["citations"], json!([{"id":"source"}]));
+                    annotated += 1;
+                }
+                visible.push_str(value["delta"].as_str().unwrap())
+            }
+            Some("response.function_call_arguments.delta") => {
+                assert!(value["sequence_number"].is_u64());
+                arguments.push_str(value["delta"].as_str().unwrap());
+                tools += 1;
+            }
+            Some("response.completed") => assert!(value["sequence_number"].is_u64()),
+            _ => (),
+        }
+    }
+    assert_eq!(
+        visible,
+        (0..100)
+            .map(|n| format!("chunk-{n:03}"))
+            .collect::<String>()
+    );
+    assert_eq!(
+        arguments,
+        (0..50).map(|n| format!("arg-{n:03}")).collect::<String>()
+    );
+    assert_eq!(annotated, 1);
+    assert!(tools < 5);
+    assert!(text.contains("response.completed"));
+    assert!(!text.contains("mixin.route"));
+}
+
+async fn history_turns(http: &reqwest::Client, url: &str, traffic: &Traffic) {
+    // 50,000 fixed-width 24-byte records make ~1.14 MiB. Use the high
+    // 24 bits of a Fibonacci hash for varied, reproducible hex IDs.
+    // Plain zstd must still carry the IDs, even with the repeated label.
+    let mut records = (0..52_500u32).map(|n| {
+        let id = n.wrapping_mul(0x9e37_79b9) >> 8;
+        format!("message number {id:08x}\n")
+    });
+    let history = records.by_ref().take(50_000).collect::<String>();
+    // Keep the first 95% verbatim and replace the last 2,500 records.
+    let mut followup = history[..history.len() * 95 / 100].to_owned();
+    followup.extend(records);
+    let mut totals = Vec::new();
+    for (input, max) in [(history, 2), (followup, 1)] {
+        traffic.uploads.lock().unwrap().clear();
+        let response = http
+            .post(format!("{url}/responses"))
+            .json(&json!({"model":"first-fixture-source","input":input,"stream":true}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(response.contains("response.completed"));
+        let sizes = traffic.uploads.lock().unwrap();
+        // Ignore TLS-wrapped H2 acknowledgements and window updates. The
+        // deliberately varied new tail alone exceeds one 512-byte block.
+        let frames = sizes.iter().filter(|&&bytes| bytes > 512).count();
+        assert!((1..=max).contains(&frames), "upload sizes {sizes:?}");
+        totals.push(sizes.iter().sum::<usize>());
+    }
+    // Plain compression must be observably larger than a warm dictionary.
+    assert!(
+        totals[0] > 100 * 1024 && totals[0] < FRAME,
+        "upload bytes {totals:?}"
+    );
+    assert!(
+        totals[1] < 25 * 1024 && totals[1] * 4 < totals[0],
+        "upload bytes {totals:?}"
+    );
+}
 #[tokio::test]
 async fn live_catalog_and_batched_stream() {
     let host = tempfile::tempdir().unwrap();
     let client = tempfile::tempdir().unwrap();
     let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = relay.local_addr().unwrap().port();
-    let frames = Arc::new(AtomicUsize::new(0));
+    let frames = Arc::new(Traffic::default());
     let _relay = AbortOnDropHandle::new(tokio::spawn(ferry(relay, frames.clone())));
     let release = Arc::new(Notify::new());
     let held = release.clone();
@@ -75,18 +273,34 @@ async fn live_catalog_and_batched_stream() {
     };
     let path = host.path().join("config.json");
     save_stored_config_to_path(&path, &stored).unwrap();
-    let app = Router::new().route("/v1/responses", post(move || {
+    let app = Router::new().route("/v1/responses", post(move |body:Bytes| {
         let held = held.clone();
         async move {
             let events = async_stream::stream! {
                 yield Ok::<_, Infallible>(Bytes::from_static(b"data: {\"type\":\"response.created\",\"response\":{\"id\":\"fixture\"}}\n\n"));
+                if body.len()>FRAME {
+                    assert!(memchr::memmem::find(&body,b"message number 00000000").is_some());
+                    yield Ok(Bytes::from(quota_warmup_sse("first")));
+                    return;
+                }
                 held.notified().await;
                 for n in 0..100 {
-                    let chunk=json!({"type":"response.output_text.delta","delta":format!("chunk-{n:03}")});
+                    let mut chunk=json!({"type":"response.output_text.delta","sequence_number":n,"delta":format!("chunk-{n:03}")});
+                    // Place one metadata barrier halfway through a visible burst.
+                    if n==50 {
+                        chunk["logprobs"]=json!([{"token":"chunk-050","logprob":-0.5}]);
+                        chunk["citations"]=json!([{"id":"source"}]);
+                    }
                     yield Ok(Bytes::from(format!("data: {chunk}\n\n")));
                     tokio::time::sleep(Duration::from_millis(2)).await;
                 }
-                yield Ok(Bytes::from(quota_warmup_sse("first")));
+                for n in 0..50 {
+                    let chunk=json!({"type":"response.function_call_arguments.delta","sequence_number":100+n,"item_id":"call","output_index":1,"delta":format!("arg-{n:03}")});
+                    yield Ok(Bytes::from(format!("data: {chunk}\n\n")));
+                }
+                // Number the completion after all 100 visible and 50 tool events.
+                let end=quota_warmup_sse("first").replacen("data: {","data: {\"sequence_number\":150,",1);
+                yield Ok(Bytes::from(end));
             };
             ([(header::CONTENT_TYPE, "text/event-stream")], Body::from_stream(events))
         }
@@ -151,6 +365,7 @@ async fn live_catalog_and_batched_stream() {
         "{}",
         String::from_utf8_lossy(&join.stderr)
     );
+    let paired = frames.clients.load(Ordering::Relaxed);
     let mut gateway = start(client.path());
     let runtime = wait_for_runtime(&client.path().join("runtime.json"), &mut gateway.0).await;
     let http = reqwest::Client::builder()
@@ -173,6 +388,11 @@ async fn live_catalog_and_batched_stream() {
             .iter()
             .any(|p| p["id"] == "source" && p["remote_relay"] == true)
     );
+    assert_eq!(
+        frames.clients.load(Ordering::Relaxed),
+        paired,
+        "idle startup must not dial the relay"
+    );
     let mut reply = http
         .post(format!("{url}/responses"))
         .json(&json!({"model":"first-fixture-source","input":"hello","stream":true}))
@@ -186,21 +406,30 @@ async fn live_catalog_and_batched_stream() {
         body.extend_from_slice(&reply.chunk().await.unwrap().unwrap());
     }
     // No completion, and no next token, until the client receives the first event.
-    let before = frames.load(Ordering::Relaxed);
+    // A second process opens its own TLS session while inference is held.
+    let discover = cmd(client.path())
+        .args(["providers", "discover", "source"])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        discover.status.success(),
+        "{}",
+        String::from_utf8_lossy(&discover.stderr)
+    );
+    assert!(frames.peak.load(Ordering::Relaxed) >= 2);
+    let before = frames.host.load(Ordering::Relaxed);
     release.notify_one();
     body.extend_from_slice(&reply.bytes().await.unwrap());
     let text = String::from_utf8(body).unwrap();
-    let count = frames.load(Ordering::Relaxed) - before;
-    eprintln!("100 tiny deltas and completion: {count} publisher WebSocket messages");
+    let count = frames.host.load(Ordering::Relaxed) - before;
+    // Allow a few H2 control frames alongside the visible and tool batches.
     assert!(
-        count < 60,
+        count < 20,
         "expected batching, saw {count} encrypted messages"
     );
-    let mut remaining = text.as_str();
-    for n in 0..100 {
-        remaining = remaining.split_once(&format!("chunk-{n:03}")).unwrap().1;
-    }
-    assert!(remaining.contains("response.completed"));
+    verify_events(&text);
+    history_turns(&http, &url, &frames).await;
     // Live host changes must reach an idle receiver well before its former
     // five-minute check, without a manual refresh or another model invocation.
     stored.providers[0].cached_models.push(ProviderModel {
