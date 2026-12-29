@@ -269,8 +269,8 @@ pub(super) async fn authorize(
     let scope = uuid::Uuid::parse_str(&device).map_err(|_| GatewayError::Unauthorized)?;
     for name in [
         "thread-id",
-        "session-id",
-        "session_id",
+        crate::provider::SESSION_HEADER,
+        crate::provider::SESSION_HEADER_ALIAS,
         "x-session-id",
         "x-codex-parent-thread-id",
         crate::provider::OPENCODE_SESSION_HEADER,

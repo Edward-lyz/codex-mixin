@@ -625,7 +625,13 @@ async fn forward_official_compact(
         .gateway
         .prepare_budget(&endpoint.provider_id, upstream_model_id, &mut body, true)
         .await?;
-    let body = crate::gateway::prepare_compaction_replay(body, true).await?;
+    let mut body = crate::gateway::prepare_compaction_replay(body, true).await?;
+    let routing = crate::gateway::stable_session_routing(headers, &body)?;
+    let (affinity_headers, _) = crate::upstream::prepare_official_session_affinity(
+        headers,
+        &mut body,
+        routing.as_ref().map(|route| route.hash_key.as_str()),
+    );
     let (authorization, account_id) = state
         .upstream
         .bound_responses_auth(endpoint)
@@ -647,12 +653,11 @@ async fn forward_official_compact(
     if let Some(account_id) = account_id {
         request = request.header("chatgpt-account-id", account_id);
     }
-    let request = forward_official_headers(request, headers);
+    let request = forward_official_headers(request, &affinity_headers);
     let mut transport = state.upstream.clone();
     if budget.is_some() {
         std::sync::Arc::make_mut(&mut transport).budget = budget;
     }
-    let mut body = body;
     crate::protocol::call_ids::Projection::apply(&mut body, None);
     let upstream = transport.send_json(request, body, None).await?;
     let status = upstream.status();

@@ -523,8 +523,8 @@ impl WarmupManager {
             let mut headers = HeaderMap::new();
             for name in [
                 "thread-id",
-                "session-id",
-                "session_id",
+                crate::provider::SESSION_HEADER,
+                crate::provider::SESSION_HEADER_ALIAS,
                 "x-session-id",
                 "anthropic-beta",
             ] {

@@ -3515,6 +3515,7 @@ async fn remote_mixin_pairs_once_and_revokes_live_model_and_quota_access() {
             .with_state(requests.clone());
     let vendor = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let mut provider = ProviderPreset::Custom.create("vendor", "vendor-only");
+    provider.request_policy.session_affinity_header = Some("session-id".into());
     provider.base_url = upstream.clone();
     provider.quota_url = Some(format!("{upstream}/quota"));
     provider.model_source = ProviderModelSource::Static;
@@ -3610,6 +3611,10 @@ async fn remote_mixin_pairs_once_and_revokes_live_model_and_quota_access() {
         .unwrap();
     assert_eq!(config.providers.len(), 1);
     let remote = &config.providers[0];
+    assert_eq!(
+        remote.request_policy.session_affinity_header.as_deref(),
+        Some("session-id")
+    );
     assert_eq!(remote.effective_selected_models().len(), 13);
     assert_ne!(remote.auth.api_key, "vendor-only");
     let directory = client
@@ -3735,6 +3740,11 @@ async fn remote_mixin_pairs_once_and_revokes_live_model_and_quota_access() {
         client
             .post(format!("{root}/mixin/v1/responses"))
             .bearer_auth(&remote.auth.api_key)
+            .header(
+                "session_id",
+                uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, b"thread-id\0laptop-thread")
+                    .to_string(),
+            )
             .json(&json!({"model":"auto/work","input":"hello","stream":true}))
             .send()
     };
@@ -3752,6 +3762,8 @@ async fn remote_mixin_pairs_once_and_revokes_live_model_and_quota_access() {
     // The laptop deliberately keeps the original menu. A new fallback on
     // the host must still be accounted to the provider that served it.
     let mut manual = config.clone();
+    // Simulate a pairing saved before the remote preset sent session-id.
+    manual.providers[0].request_policy.session_affinity_header = None;
     manual.providers[0].model_refresh = Some(codex_mixin::provider::ModelRefreshPolicy {
         enabled: false,
         interval_seconds: codex_mixin::provider::MIN_MODEL_REFRESH_INTERVAL_SECONDS,
@@ -3769,6 +3781,7 @@ async fn remote_mixin_pairs_once_and_revokes_live_model_and_quota_access() {
     let listening = wait_for_runtime(&laptop.path().join("runtime.json"), &mut local.0).await;
     let reply = client
         .post(format!("http://{}/v1/responses", listening.bind))
+        .header("thread-id", "laptop-thread")
         .json(&json!({"model":"vps/auto/work","stream":true,"input":"from laptop"}))
         .send()
         .await
@@ -3780,6 +3793,17 @@ async fn remote_mixin_pairs_once_and_revokes_live_model_and_quota_access() {
         .unwrap();
     assert!(reply.contains("response.completed"));
     assert!(!reply.contains("mixin.route"));
+    {
+        let calls = requests.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        let key = &calls[0].headers["session-id"];
+        assert_ne!(key, "laptop-thread");
+        assert!(
+            calls
+                .iter()
+                .all(|call| call.headers.get("session-id") == Some(key))
+        );
+    }
     let local_turns = common::tokio_cli(laptop.path())
         .args([
             "--no-tui",

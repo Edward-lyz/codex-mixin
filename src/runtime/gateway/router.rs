@@ -171,7 +171,10 @@ pub(crate) fn stable_session_routing(
         .and_then(|value| uuid::Uuid::parse_str(value).ok());
     let namespace = device.unwrap_or(uuid::Uuid::NAMESPACE_URL);
     let x_session_id = read_header("x-session-id")?;
-    let session_id = read_header("session-id")?;
+    let session_id = match read_header(crate::provider::SESSION_HEADER)? {
+        Some(value) => Some(value),
+        None => read_header(crate::provider::SESSION_HEADER_ALIAS)?,
+    };
     let opencode_session = read_header(crate::provider::OPENCODE_SESSION_HEADER)?;
     // WebSocket turns carry the parent only in client_metadata.
     let parent_thread_id = match read_header(CODEX_PARENT_THREAD_ID)? {

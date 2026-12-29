@@ -2482,6 +2482,7 @@ async fn forwards_official_compact_request_and_opaque_token() {
         .post(format!("{gateway_url}/v1/responses/compact"))
         .bearer_auth("gateway-key")
         .header("x-request-id", "request-123")
+        .header("thread-id", "compact-thread")
         .json(&request_body)
         .send()
         .await
@@ -2502,6 +2503,10 @@ async fn forwards_official_compact_request_and_opaque_token() {
         &[Some("account-1".to_owned())]
     );
     let forwarded = forwarded_headers.lock().unwrap();
+    assert_eq!(
+        forwarded[0]["session-id"],
+        uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, b"thread-id\0compact-thread").to_string()
+    );
     assert_eq!(
         forwarded[0]
             .get("x-request-id")

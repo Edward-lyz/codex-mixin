@@ -179,13 +179,15 @@ async fn handle_official_ws_request(
     let body = crate::upstream::normalize_official_responses_body(body)?;
     let (mut body, _) = crate::images::normalize_provider_images_blocking(body).await?;
     *context.custom_state = None;
-    let session = crate::gateway::stable_session_routing(context.headers, &body)?
+    let routing = crate::gateway::stable_session_routing(context.headers, &body)?;
+    let session = routing
+        .as_ref()
         .filter(|routing| !routing.derived)
-        .map(|routing| routing.context_hash_key);
+        .map(|routing| routing.context_hash_key.as_str());
     if context
         .official_state
         .as_ref()
-        .is_some_and(|state| state.endpoint != *endpoint || state.session != session)
+        .is_some_and(|state| state.endpoint != *endpoint || state.session.as_deref() != session)
     {
         *context.official_state = None;
         *context.official_socket = None;
@@ -263,7 +265,7 @@ async fn handle_official_ws_request(
     let request_error = proxy_official_ws_request(
         context,
         endpoint,
-        session,
+        routing,
         &mut body,
         models,
         &mut request_history,

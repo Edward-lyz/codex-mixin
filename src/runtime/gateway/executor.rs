@@ -1213,7 +1213,13 @@ impl GatewayExecutor {
                     headers,
                 );
                 let (stream, body) = executor
-                    .stream_official(endpoint, &target.upstream_model_id, headers, body)
+                    .stream_official_with_transport(
+                        endpoint,
+                        &target.upstream_model_id,
+                        headers,
+                        body,
+                        true,
+                    )
                     .await
                     .inspect_err(|error| {
                         crate::upstream::transport_log::log_provider_failure(
@@ -1252,7 +1258,19 @@ impl GatewayExecutor {
         endpoint: &crate::upstream::BoundResponsesEndpoint,
         upstream_model_id: &str,
         headers: &HeaderMap,
+        body: serde_json::Value,
+    ) -> Result<(ResponseStream, serde_json::Value), GatewayError> {
+        self.stream_official_with_transport(endpoint, upstream_model_id, headers, body, false)
+            .await
+    }
+
+    async fn stream_official_with_transport(
+        &self,
+        endpoint: &crate::upstream::BoundResponsesEndpoint,
+        upstream_model_id: &str,
+        headers: &HeaderMap,
         mut body: serde_json::Value,
+        prefer_websocket: bool,
     ) -> Result<(ResponseStream, serde_json::Value), GatewayError> {
         body["model"] = serde_json::Value::String(upstream_model_id.to_owned());
         let body = restore_official_body(body);
@@ -1292,11 +1310,18 @@ impl GatewayExecutor {
             .and_then(serde_json::Value::as_str)
             .unwrap_or("official")
             .to_owned();
+        let routing = stable_session_routing(headers, &body)?;
         let observation =
             self.official_prefix_observation(endpoint, upstream_model_id, headers, &body)?;
-        let (mut upstream, body, plaintext_collaboration) = self
+        let (affinity_headers, saved_cache_key) =
+            crate::upstream::prepare_official_session_affinity(
+                headers,
+                &mut body,
+                routing.as_ref().map(|route| route.hash_key.as_str()),
+            );
+        let (mut upstream, mut body, plaintext_collaboration) = self
             .upstream
-            .send_official_responses(endpoint, headers, body, false)
+            .send_official_responses(endpoint, &affinity_headers, body, prefer_websocket)
             .await?;
         if upstream.status() == reqwest::StatusCode::PAYLOAD_TOO_LARGE {
             let (fallback_body, stats) =
@@ -1311,11 +1336,12 @@ impl GatewayExecutor {
                     .record_retry(&endpoint.provider_id, upstream_model_id, 413);
                 upstream = self
                     .upstream
-                    .send_official_responses(endpoint, headers, fallback_body, false)
+                    .send_official_responses(endpoint, &affinity_headers, fallback_body, false)
                     .await?
                     .0;
             }
         }
+        saved_cache_key.restore(&mut body);
         let status = upstream.status();
         if !status.is_success() {
             self.plugins.record_request_failure(
@@ -1401,12 +1427,19 @@ impl GatewayExecutor {
         }
         body["model"] = serde_json::Value::String(upstream_model_id.to_owned());
         let body = restore_official_body(body);
-        let body = super::prepare_compaction_replay(body, true).await?;
+        let mut body = super::prepare_compaction_replay(body, true).await?;
+        let routing = stable_session_routing(headers, &body)?;
         let observation =
             self.official_prefix_observation(endpoint, upstream_model_id, headers, &body)?;
+        let (affinity_headers, _saved_cache_key) =
+            crate::upstream::prepare_official_session_affinity(
+                headers,
+                &mut body,
+                routing.as_ref().map(|route| route.hash_key.as_str()),
+            );
         let (mut response, body, plaintext_collaboration) = self
             .upstream
-            .send_official_responses(endpoint, headers, body, true)
+            .send_official_responses(endpoint, &affinity_headers, body, true)
             .await?;
         if response.status() == reqwest::StatusCode::PAYLOAD_TOO_LARGE {
             let (fallback_body, stats) = normalize_provider_images_for_fallback(body).await?;
@@ -1418,7 +1451,7 @@ impl GatewayExecutor {
                 );
                 response = self
                     .upstream
-                    .send_official_responses(endpoint, headers, fallback_body, false)
+                    .send_official_responses(endpoint, &affinity_headers, fallback_body, false)
                     .await?
                     .0;
             }

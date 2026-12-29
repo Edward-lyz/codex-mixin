@@ -47,20 +47,25 @@ enum OfficialWebSocketResponse {
 pub(super) async fn proxy_official_ws_request(
     context: &mut ResponsesWsContext<'_>,
     endpoint: &BoundResponsesEndpoint,
-    session: Option<String>,
+    routing: Option<crate::gateway::UpstreamRouting>,
     body: &mut Value,
     models: (&str, &str),
     request_history: &mut Option<OfficialWebSocketState>,
     usage_observer: &mut Option<crate::gateway::UpstreamCacheObserver>,
 ) -> anyhow::Result<Option<(anyhow::Error, Option<String>)>> {
     let (model, downstream_model) = models;
+    let (affinity_headers, _) = crate::upstream::prepare_official_session_affinity(
+        context.headers,
+        body,
+        routing.as_ref().map(|route| route.hash_key.as_str()),
+    );
     let mut retry_available = true;
     loop {
         if context.official_socket.is_none()
             && let Err(error) = connect_and_expand_official_request(
                 context.state,
                 endpoint,
-                context.headers,
+                &affinity_headers,
                 context.official_socket,
                 body,
                 request_history,
@@ -133,7 +138,9 @@ pub(super) async fn proxy_official_ws_request(
                     .or(previous_tool);
                 *context.official_state = Some(OfficialWebSocketState {
                     endpoint: endpoint.clone(),
-                    session,
+                    session: routing
+                        .filter(|route| !route.derived)
+                        .map(|route| route.context_hash_key),
                     response_id,
                     model: model.to_owned(),
                     history,
