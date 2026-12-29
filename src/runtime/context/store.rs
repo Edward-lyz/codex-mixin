@@ -62,6 +62,7 @@ CREATE TABLE IF NOT EXISTS messages (
     session_key TEXT NOT NULL,
     reference TEXT NOT NULL,
     fingerprint TEXT NOT NULL,
+    legacy_fingerprint INTEGER NOT NULL DEFAULT 0,
     item_json TEXT NOT NULL,
     created_at INTEGER NOT NULL,
     expired_at INTEGER,
@@ -378,7 +379,9 @@ impl Store {
             };
             last_rowid = *rowid;
             let mut update = transaction
-                .prepare_cached("UPDATE messages SET fingerprint = ?2 WHERE rowid = ?1")
+                .prepare_cached(
+                    "UPDATE messages SET fingerprint = ?2, legacy_fingerprint = ?3 WHERE rowid = ?1",
+                )
                 .context("prepare fingerprint digest update")?;
             let mut read = transaction.prepare_cached(
                 "SELECT fingerprint, item_json, body_codec, body_bytes, body_checksum, expired_at
@@ -401,10 +404,10 @@ impl Store {
                 } else if version < HASHED_FINGERPRINT_VERSION {
                     fingerprint_digest(&legacy)
                 } else {
-                    continue;
+                    legacy
                 };
                 update
-                    .execute(params![rowid, digest])
+                    .execute(params![rowid, digest, !retained])
                     .context("store fingerprint digest")?;
             }
         }
@@ -420,6 +423,11 @@ impl Store {
     fn upgrade_retention_columns(&self) -> Result<()> {
         let columns = [
             ("messages", "expired_at", "expired_at INTEGER"),
+            (
+                "messages",
+                "legacy_fingerprint",
+                "legacy_fingerprint INTEGER NOT NULL DEFAULT 0",
+            ),
             ("responses", "expired_at", "expired_at INTEGER"),
             ("responses", "history_len", "history_len INTEGER"),
             ("responses", "history_tip", "history_tip TEXT"),
@@ -1207,9 +1215,9 @@ impl Store {
             .context("copy checkpoint history")?;
         transaction
             .execute(
-                "INSERT INTO messages (session_key,reference,fingerprint,item_json,created_at,expired_at,
+                "INSERT INTO messages (session_key,reference,fingerprint,legacy_fingerprint,item_json,created_at,expired_at,
                                        body_codec,body_bytes,body_checksum,body_kind,body_tool,token_estimate)
-                 SELECT ?1,m.reference,m.fingerprint,m.item_json,m.created_at,m.expired_at,
+                 SELECT ?1,m.reference,m.fingerprint,m.legacy_fingerprint,m.item_json,m.created_at,m.expired_at,
                         m.body_codec,m.body_bytes,m.body_checksum,m.body_kind,m.body_tool,m.token_estimate
                  FROM history h JOIN messages m ON m.reference = h.reference AND m.session_key = ?2
                  WHERE h.session_key = ?1",
@@ -1592,7 +1600,7 @@ impl Store {
         let mut statement = self
             .connection
             .prepare(
-                "SELECT m.fingerprint, m.rowid
+                "SELECT m.fingerprint, m.legacy_fingerprint
                  FROM history h JOIN messages m
                    ON m.session_key = h.session_key AND m.reference = h.reference
                  WHERE h.session_key = ?1 AND h.position >= ?2 ORDER BY h.position",
@@ -1611,12 +1619,12 @@ impl Store {
                 .as_str()
                 .context("context history fingerprint is not text")?;
             if archived != fingerprint(next)? {
-                // Only tombstones skipped the upgrade. Check the body column
-                // on mismatch so normal prefix scans never load large originals.
-                let expired: bool = self.connection.prepare_cached(
-                    "SELECT expired_at IS NOT NULL OR item_json = '' FROM messages WHERE rowid = ?1"
-                )?.query_row([row.get::<_, i64>(1)?], |row| row.get(0))?;
-                if !expired {
+                // Expiry alone does not change comparison semantics. Only old
+                // digests that could not be rehashed during migration qualify.
+                if !row
+                    .get::<_, bool>(1)
+                    .context("read legacy fingerprint flag")?
+                {
                     break;
                 }
                 // Reconstruct only the optional stamps removed by v4. Verify
@@ -1838,7 +1846,7 @@ impl Store {
                 .execute(
                     "UPDATE messages SET item_json = ?3, expired_at = NULL, body_codec = ?4,
                         body_bytes = ?5, body_checksum = ?6, body_kind = ?7, body_tool = ?8,
-                        token_estimate = ?9, fingerprint = ?10
+                        token_estimate = ?9, fingerprint = ?10, legacy_fingerprint = 0
                  WHERE session_key = ?1 AND reference = ?2
                    AND (expired_at IS NOT NULL OR item_json = '')",
                     params![
