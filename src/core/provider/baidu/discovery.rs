@@ -54,13 +54,13 @@ pub(crate) async fn discover_baidu_models(
     };
     let response = request.json(&json!({})).send().await?;
     let status = response.status();
-    let body = response.text().await?;
     if !status.is_success() {
         anyhow::bail!(ErrorReason::from_status(status).error(format!(
-            "provider {} available-models endpoint returned {status}: {body}",
+            "provider {} available-models endpoint returned {status}",
             provider.id()
         )));
     }
+    let body = response.text().await?;
     let available: BaiduAvailableModelsResponse = serde_json::from_str(&body)
         .context("provider available-models endpoint returned invalid JSON")?;
     if !available.success {

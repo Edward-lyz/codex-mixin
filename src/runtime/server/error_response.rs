@@ -7,8 +7,8 @@ use axum::response::{IntoResponse, Response};
 use serde_json::json;
 
 use crate::error::{
-    ErrorReason, GatewayError, TLS_CERTIFICATE_EVENT_MESSAGE, TLS_TRUST_HINT,
-    record_diagnostic_event, tls_certificate_event, tls_trust_failure,
+    ErrorReason, GatewayError, ModelUnavailable, TLS_CERTIFICATE_EVENT_MESSAGE, TLS_TRUST_HINT,
+    UpstreamReported, record_diagnostic_event, tls_certificate_event, tls_trust_failure,
 };
 use crate::platform::{DesktopNotification, show_notification};
 use crate::upstream::transport_log::{is_local_worker_busy, safe_error_kind};
@@ -40,21 +40,29 @@ impl IntoResponse for GatewayError {
         };
         let reason = ErrorReason::of(&error);
         let (status, message) = match error {
-            GatewayError::BadRequest(message) | GatewayError::ModelUnavailable(message) => {
-                (StatusCode::BAD_REQUEST, message)
-            }
+            GatewayError::BadRequest(message) => (StatusCode::BAD_REQUEST, message),
             GatewayError::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized".to_owned()),
             GatewayError::Forbidden(message) => (StatusCode::FORBIDDEN, message),
             GatewayError::PayloadTooLarge => (
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "request body is too large".to_owned(),
             ),
-            GatewayError::Upstream(message) | GatewayError::UpstreamReported(message) => {
-                (StatusCode::BAD_GATEWAY, message)
-            }
+            GatewayError::Upstream(message) => (StatusCode::BAD_GATEWAY, message),
             GatewayError::UpstreamStatus { .. } => unreachable!("handled above"),
             GatewayError::Http(error) => (StatusCode::BAD_GATEWAY, error.to_string()),
-            GatewayError::Io(_) | GatewayError::Other(_) => (
+            GatewayError::Other(inner) => {
+                if let Some(ModelUnavailable(message)) = inner.downcast_ref() {
+                    (StatusCode::BAD_REQUEST, message.clone())
+                } else if let Some(UpstreamReported(message)) = inner.downcast_ref() {
+                    (StatusCode::BAD_GATEWAY, message.clone())
+                } else {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "internal server error".to_owned(),
+                    )
+                }
+            }
+            GatewayError::Io(_) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal server error".to_owned(),
             ),
@@ -75,16 +83,18 @@ fn log_gateway_error(error: &GatewayError) {
     match error {
         GatewayError::Unauthorized => {}
         GatewayError::BadRequest(_)
-        | GatewayError::ModelUnavailable(_)
         | GatewayError::Forbidden(_)
         | GatewayError::PayloadTooLarge
         | GatewayError::Json(_) => {
             tracing::warn!(error_kind, "gateway request rejected");
         }
-        GatewayError::Upstream(_)
-        | GatewayError::UpstreamReported(_)
-        | GatewayError::UpstreamStatus { .. }
-        | GatewayError::Http(_) => {
+        GatewayError::Upstream(_) | GatewayError::UpstreamStatus { .. } | GatewayError::Http(_) => {
+            log_upstream_error(error, error_kind);
+        }
+        GatewayError::Other(inner) if inner.is::<ModelUnavailable>() => {
+            tracing::warn!(error_kind, "gateway request rejected");
+        }
+        GatewayError::Other(inner) if inner.is::<UpstreamReported>() => {
             log_upstream_error(error, error_kind);
         }
         GatewayError::Io(_) | GatewayError::Other(_) => {

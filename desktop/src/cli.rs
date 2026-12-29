@@ -34,7 +34,7 @@ const CLI_NAME: &str = "codex-mixin";
 pub struct CliError {
     /// Readable text followed by the technical detail, for page errors.
     pub message: String,
-    /// The readable text alone and the CLI's original message, when the CLI
+    /// The readable text alone and the CLI's shareable diagnostic, when the CLI
     /// reported an error envelope.
     pub report: Option<ErrorReport>,
     pub committed: Option<bool>,
@@ -363,6 +363,9 @@ impl Cli {
 }
 
 pub(crate) fn startup_task_access_denied(message: &str) -> bool {
+    if message == rust_i18n::t!("panel.startup_access_denied").as_ref() {
+        return true;
+    }
     message.contains("0x80070005")
         && ["register", "start", "stop"].iter().any(|operation| {
             message.contains(&format!("{operation} gateway scheduled task failed"))
@@ -550,10 +553,12 @@ fn decode_error(errors: &str, output: &str, code: Option<i32>) -> CliError {
         let Some(error) = envelope.get("error") else {
             continue;
         };
+        // Never fall back to free-form CLI text for a copyable diagnostic.
         let detail = error
-            .get("message")
+            .get("diagnostic")
             .and_then(Value::as_str)
-            .unwrap_or_default()
+            .or_else(|| error.get("code").and_then(Value::as_str))
+            .unwrap_or("command_failed")
             .to_owned();
         let reason = error
             .get("reason")
@@ -567,8 +572,19 @@ fn decode_error(errors: &str, output: &str, code: Option<i32>) -> CliError {
             hint = rust_i18n::t!(format!("error.reason.{reason}.hint"))
         )
         .into_owned();
+        let message = if cfg!(windows)
+            && error
+                .get("message")
+                .and_then(Value::as_str)
+                .is_some_and(startup_task_access_denied)
+        {
+            // Preserve elevation and tray guidance without copying command output.
+            rust_i18n::t!("panel.startup_access_denied").into_owned()
+        } else {
+            format!("{summary}\n{}: {detail}", rust_i18n::t!("error.details"))
+        };
         return CliError {
-            message: format!("{summary}\n{}: {detail}", rust_i18n::t!("error.details")),
+            message,
             report: Some(ErrorReport { summary, detail }),
             committed: error.get("committed").and_then(Value::as_bool),
         };

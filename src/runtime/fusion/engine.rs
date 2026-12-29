@@ -1103,21 +1103,26 @@ impl FusionEngine {
                     collected
                 }
                 other => {
-                    let (recoverable, err_msg) = match other {
-                        Ok(Ok(_)) => (true, "root draft returned empty output".to_owned()),
+                    let (recoverable, err_msg, client_text) = match other {
+                        Ok(Ok(_)) => {
+                            let message = "root draft returned empty output";
+                            (true, message.to_owned(), ErrorReason::ProviderUnavailable.describe(message))
+                        }
                         Ok(Err(err)) => {
                             if is_transient_gateway_error(&err) {
                                 self.runtime
                                     .record_transient_failure(&plan.root_model, err.to_string());
                             }
-                            (is_recoverable_upstream_error(&err), err.to_string())
+                            (is_recoverable_upstream_error(&err), err.to_string(), client_message(&err))
                         }
                         Err(_) => {
                             self.runtime.record_transient_failure(
                                 &plan.root_model,
                                 "critique root draft timeout".to_owned(),
                             );
-                            (true, format!("root {} timed out", plan.root_model))
+                            let message = format!("root {} timed out", plan.root_model);
+                            let text = ErrorReason::Timeout.describe(&message);
+                            (true, message, text)
                         }
                     };
                     self.finish_gate(deferred_gate.as_ref(), routing.as_ref());
@@ -1149,7 +1154,7 @@ impl FusionEngine {
                             error = %err_msg,
                             "fusion critique root draft failed with no healthy fallback"
                         );
-                        yield Ok(failed_event(&fusion_model, &ErrorReason::ProviderUnavailable.describe(&err_msg)));
+                        yield Ok(failed_event(&fusion_model, &client_text));
                         return;
                     };
                     self.runtime.metrics().record_runtime_fallback();
@@ -1852,13 +1857,7 @@ fn is_transient_gateway_error(error: &GatewayError) -> bool {
 }
 
 fn is_recoverable_upstream_error(error: &GatewayError) -> bool {
-    matches!(
-        error,
-        GatewayError::UpstreamStatus { .. }
-            | GatewayError::Upstream(_)
-            | GatewayError::UpstreamReported(_)
-            | GatewayError::Http(_)
-    )
+    crate::gateway::upstream_failure_reason(error).is_some()
 }
 
 #[allow(clippy::too_many_arguments)]

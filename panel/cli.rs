@@ -59,6 +59,16 @@ async fn forward_output(
             text = text.replace(&secret.value, "[redacted]");
         }
         output.push_str(&text);
+        // Consume the CLI envelope in from_stderr instead of displaying its
+        // free-form message as progress before the safe diagnostic.
+        if channel == "stderr"
+            && text.trim_start().starts_with('{')
+            && let Ok(value) = serde_json::from_str::<Value>(&text)
+            && value.get("protocol_version").is_some()
+            && value["error"].is_object()
+        {
+            continue;
+        }
         events
             .send(json!({"type": "output", "channel": channel, "text": text}))
             .await
@@ -170,8 +180,9 @@ pub(super) struct CliFailure {
     pub(super) code: String,
     /// The CLI's `error.reason`; the page looks up its localized text.
     pub(super) reason: Option<ErrorReason>,
-    pub(super) message: String,
-    pub(super) stage: Option<String>,
+    pub(super) message: Box<str>,
+    pub(super) diagnostic: Option<Box<str>>,
+    pub(super) stage: Option<Box<str>>,
     pub(super) committed: Value,
 }
 
@@ -186,7 +197,8 @@ impl CliFailure {
         Self {
             code: code.to_owned(),
             reason,
-            message,
+            message: message.into_boxed_str(),
+            diagnostic: None,
             stage: None,
             committed,
         }
@@ -198,6 +210,7 @@ impl CliFailure {
                 "code": self.code,
                 "reason": self.reason,
                 "message": self.message,
+                "diagnostic": self.diagnostic,
                 "stage": self.stage,
                 "committed": self.committed,
             }
@@ -224,14 +237,15 @@ impl CliFailure {
                     .get("message")
                     .and_then(Value::as_str)
                     .unwrap_or("command failed")
-                    .to_owned(),
+                    .into(),
+                diagnostic: error
+                    .get("diagnostic")
+                    .and_then(Value::as_str)
+                    .map(Into::into),
                 reason: error
                     .get("reason")
                     .and_then(|reason| ErrorReason::deserialize(reason).ok()),
-                stage: error
-                    .get("stage")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
+                stage: error.get("stage").and_then(Value::as_str).map(Into::into),
                 committed: error.get("committed").cloned().unwrap_or(Value::Null),
             };
         }

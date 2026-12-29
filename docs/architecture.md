@@ -48,7 +48,7 @@ Windows 为 `%LOCALAPPDATA%\CodexMixin`）。
 |---|---|
 | `interface --json` | 协议版本、CLI 版本、状态/配置/日志路径与能力开关 |
 | `remote invite\|join\|status\|usage\|devices\|revoke --json` | [个人云网关](remote-mixin.md)的配对、模型与价格、额度与用量查询、设备管理 |
-| `--json-errors` | 失败时 stderr 最后一行为 `{protocol_version, error:{code, reason, message, committed, stage}}`。`reason` 是稳定的失败原因名，未归类时为 `null`；`message` 保留英文原文 |
+| `--json-errors` | 失败时 stderr 最后一行为 `{protocol_version, error:{code, reason, message, committed, stage}}`。`reason` 是稳定的失败原因名，未归类时为 `null`。界面展示和复制使用可选的 `diagnostic`，缺失时只展示错误码。程序读取原有的 `message`，其中不再拼接模型发现接口的 HTTP 错误正文 |
 | `CODEX_MIXIN_LANG` | 环境变量，指定 CLI 与网关报错的语言：`zh` 开头为简体中文，其他值为英文；未设置时跟随系统。文案在 `shared/locales/errors.json` |
 | `service status\|ensure --json` | 网关状态；`ensure` 按版本、自启设置与服务定义收敛到唯一的当前网关 |
 | `service start\|stop\|restart --managed --json` | 启停；自启已开启时经系统服务管理器，否则为后台 daemon |

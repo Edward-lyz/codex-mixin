@@ -231,7 +231,7 @@ async fn proxy_custom_responses_ws(
                 Some(model.clone()),
             )?;
             let target = plan.target.clone();
-            let failed = |_: &crate::error::GatewayError| {
+            let failed = |_: &GatewayError| {
                 state
                     .gateway
                     .plugins
@@ -281,12 +281,7 @@ async fn proxy_custom_responses_ws(
                     .await
                 {
                     Ok(result) => result,
-                    Err(
-                        error @ (GatewayError::UpstreamStatus { .. }
-                        | GatewayError::Http(_)
-                        | GatewayError::Upstream(_)
-                        | GatewayError::UpstreamReported(_)),
-                    ) => {
+                    Err(error) if crate::gateway::upstream_failure_reason(&error).is_some() => {
                         // A valid tool continuation can fail before a stream
                         // exists. Keep provider details out of the client frame.
                         super::send_responses_ws_failure(
