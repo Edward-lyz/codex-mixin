@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::time::Duration;
 
 use url::Url;
 
@@ -82,6 +83,59 @@ pub(crate) trait ProviderAdapter: Send + Sync + std::fmt::Debug {
     ) -> Option<&'a std::path::Path> {
         None
     }
+
+    /// Short local recovery retry budget for proven pre-execution rejections.
+    ///
+    /// Default performs zero extra attempts, so providers that do not opt in
+    /// run every request once through the original transport path.
+    fn transient_retry_policy(&self, _def: &ProviderDefinition) -> RetryPolicySpec {
+        RetryPolicySpec::default()
+    }
+
+    /// Classify a non-success HTTP rejection for short local recovery retry.
+    ///
+    /// `RetryAdvice::RetryAfter` may only be returned when status and body prove
+    /// the downstream did not execute generation (for example a structured
+    /// pre-execution rate-limit rejection). Deterministic quota/budget/context
+    /// rejections and ambiguous failures must return `DoNotRetry`.
+    fn classify_transient_rejection(&self, _rejection: &RejectionView<'_>) -> RetryAdvice {
+        RetryAdvice::DoNotRetry
+    }
+}
+
+/// Generic short-recovery budget supplied by a `ProviderAdapter`.
+///
+/// `max_extra_posts` caps additional real POSTs sent after the first proven
+/// recoverable rejection (including auth-refresh and encoding-fallback POSTs).
+/// `window` bounds when new recovery requests may be initiated; in-flight
+/// requests and accepted streams are never cancelled by it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RetryPolicySpec {
+    pub max_extra_posts: u32,
+    pub window: Duration,
+}
+
+/// Generic recovery decision returned by `ProviderAdapter`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetryAdvice {
+    DoNotRetry,
+    RetryAfter(Duration),
+}
+
+/// Parsed `Retry-After` hint prepared by the generic transport layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetryAfterHint {
+    Missing,
+    Delay(Duration),
+    Invalid,
+}
+
+/// Read-only view of a rejected HTTP response. The transport parses the body
+/// JSON and `Retry-After` at most once so adapters only inspect structure.
+pub struct RejectionView<'a> {
+    pub status: axum::http::StatusCode,
+    pub body_json: Option<&'a serde_json::Value>,
+    pub retry_after: RetryAfterHint,
 }
 
 #[derive(Debug)]

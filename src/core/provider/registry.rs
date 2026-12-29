@@ -154,6 +154,10 @@ impl ProviderRuntime {
         &self.definition
     }
 
+    pub(crate) fn adapter(&self) -> &'static dyn ProviderAdapter {
+        self.adapter
+    }
+
     pub fn id(&self) -> &str {
         &self.definition.id
     }

@@ -489,7 +489,55 @@ pub(crate) fn reserve(
     requested_output: u64,
     preview: bool,
 ) -> anyhow::Result<Option<Reservation>> {
+    reserve_inner(id, provider, input, requested_output, preview, None, None)
+}
+
+/// Refusal of a non-preview reserve by caller cancellation or send deadline
+/// (as opposed to `Ok(None)`, which always means insufficient device budget).
+#[derive(Debug)]
+pub(crate) struct ChargeGuardRefused;
+
+impl std::fmt::Display for ChargeGuardRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("charge admission refused by cancellation or deadline guard")
+    }
+}
+
+impl std::error::Error for ChargeGuardRefused {}
+pub(crate) fn reserve_cancellable(
+    id: &str,
+    provider: &str,
+    input: u64,
+    requested_output: u64,
+    cancelled: &std::sync::atomic::AtomicBool,
+    deadline: Option<std::time::Instant>,
+) -> anyhow::Result<Option<Reservation>> {
+    reserve_inner(
+        id,
+        provider,
+        input,
+        requested_output,
+        false,
+        Some(cancelled),
+        deadline,
+    )
+}
+
+fn reserve_inner(
+    id: &str,
+    provider: &str,
+    input: u64,
+    requested_output: u64,
+    preview: bool,
+    cancelled: Option<&std::sync::atomic::AtomicBool>,
+    deadline: Option<std::time::Instant>,
+) -> anyhow::Result<Option<Reservation>> {
     update(|grants, now| {
+        if cancelled.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
+            || deadline.is_some_and(|d| std::time::Instant::now() >= d)
+        {
+            return Err(ChargeGuardRefused.into());
+        }
         let grant = grants
             .iter_mut()
             .find(|g| g.id == id && g.paired_at.is_some())

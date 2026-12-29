@@ -3,7 +3,10 @@ use std::path::Path;
 
 use url::Url;
 
-use super::super::adapter::{ProviderAdapter, base_wire_policy, substitute_model_in_url};
+use super::super::adapter::{
+    ProviderAdapter, RejectionView, RetryAdvice, RetryPolicySpec, base_wire_policy,
+    substitute_model_in_url,
+};
 use super::super::endpoint::WirePolicy;
 use super::super::types::{
     BaiduAuthBridge, ProviderDefinition, ProviderModel, ProviderModelSource, ProviderProtocol,
@@ -62,6 +65,14 @@ impl ProviderAdapter for BaiduOneApiAdapter {
         policy.unsigned_thinking_replay = true;
         policy.retry_without_opaque_history = true;
         policy
+    }
+
+    fn transient_retry_policy(&self, def: &ProviderDefinition) -> RetryPolicySpec {
+        super::retry::policy(def)
+    }
+
+    fn classify_transient_rejection(&self, rejection: &RejectionView<'_>) -> RetryAdvice {
+        super::retry::classify(rejection)
     }
 
     fn format_model_display_name(
