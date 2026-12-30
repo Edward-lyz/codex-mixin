@@ -26,13 +26,15 @@ use crate::cli::commands::connect::codex::{
     refresh_managed_codex_catalog_with_capabilities, refresh_managed_official_codex_catalog,
     resolve_codex_config_path, sync_managed_codex_gateway_base_url,
 };
-use crate::cli::commands::status::{GatewaySnapshot, gateway_snapshot};
+use crate::cli::commands::status::gateway_snapshot;
 use crate::cli::runtime::{
     GatewayRecords, RuntimeMetadata, RuntimeMetadataGuard, config_fingerprint,
     default_log_file_path, pid_is_running, read_records, remember_log_file,
 };
 
 mod daemon;
+mod handoff;
+pub(in crate::cli) use handoff::pending as update_pending;
 pub(crate) mod listener;
 mod logging;
 
@@ -100,26 +102,6 @@ impl ServiceCommandLine {
         blocking(move || install_startup_service(&command.spec())).await
     }
 
-    // A denied refresh uses the existing session-daemon fallback, without
-    // treating other service-manager failures as a successful installation.
-    async fn install_for_restart(&self) -> anyhow::Result<bool> {
-        match self.install().await {
-            Ok(()) => Ok(true),
-            Err(error)
-                if error
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied) =>
-            {
-                tracing::warn!(error = %error, "startup service update denied; using the session daemon");
-                crate::cli::progress_step(
-                    "Gateway startup service update denied. Using a background gateway for this session.",
-                );
-                Ok(false)
-            }
-            Err(error) => Err(error),
-        }
-    }
-
     fn spec(&self) -> StartupServiceSpec<'_> {
         StartupServiceSpec {
             executable: &self.executable,
@@ -146,19 +128,15 @@ pub(in crate::cli) async fn ensure_ready_if_idle() -> anyhow::Result<()> {
 }
 
 async fn ensure_gateway_ready(if_idle: bool) -> anyhow::Result<()> {
-    if !if_idle {
-        adopt_local_logins_or_log();
+    if if_idle {
+        return handoff::run().await;
     }
+    adopt_local_logins_or_log();
     let config = GatewayConfig::from_stored_config().context("load gateway configuration")?;
-    if !if_idle {
-        initialize_provider_models(&config).await;
-    }
+    initialize_provider_models(&config).await;
     let command = ServiceCommandLine::current()?;
     let service = command.status().await?;
     let snapshot = gateway_snapshot(&config).await?;
-    if if_idle {
-        return handoff_after_update(&command, service, snapshot, &config).await;
-    }
     let action = gateway_lifecycle_action(GatewayObservation {
         gateway_healthy: snapshot.healthy(),
         process_alive: snapshot.process_alive(),
@@ -198,64 +176,6 @@ async fn ensure_gateway_ready(if_idle: bool) -> anyhow::Result<()> {
         }
     }
     wait_for_gateway_ready(&config).await
-}
-
-/// The desktop is already updated. Keep its pre-install quiet period out of
-/// this handoff: one completed request per half hour must not pin the old CLI.
-async fn handoff_after_update(
-    command: &ServiceCommandLine,
-    service: StartupServiceStatus,
-    snapshot: GatewaySnapshot,
-    config: &GatewayConfig,
-) -> anyhow::Result<()> {
-    if !snapshot.healthy()
-        || snapshot.activity["active_requests"].as_u64() != Some(0)
-        || snapshot.activity["idle_seconds"].as_u64().is_none()
-    {
-        return Ok(());
-    }
-    let current = semver::Version::parse(env!("CARGO_PKG_VERSION"))?;
-    let Some(old) = snapshot
-        .running_version
-        .as_deref()
-        .and_then(|v| semver::Version::parse(v).ok())
-    else {
-        return Ok(());
-    };
-    if !old.cmp_precedence(&current).is_lt() {
-        return Ok(());
-    }
-
-    if snapshot.records.daemon.is_some() {
-        let address = snapshot.bind;
-        // Keep automatic allocation when it originally selected the saved
-        // address; explicit out-of-range addresses must not silently move.
-        let bind = (config.bind != address || !listener::automatic_port(address.port()))
-            .then_some(address);
-        let restarted =
-            blocking(move || daemon::handoff_after_update(&snapshot.records, bind)).await?;
-        if !restarted {
-            return Ok(());
-        }
-    } else if service.installed && service.loaded {
-        // Only the manager may stop its job. A foreground CLI can share the
-        // same configuration without belonging to that job: never signal it.
-        blocking(move || {
-            snapshot.records.ensure_current()?;
-            stop_startup_service()
-        })
-        .await?;
-        wait_for_gateway_stopped().await?;
-        if !service.current && !command.install_for_restart().await? {
-            start_gateway_daemon().await?;
-        } else {
-            blocking(start_startup_service).await?;
-        }
-    } else {
-        return Ok(());
-    }
-
-    wait_for_gateway_ready(config).await
 }
 
 /// A headless installation can serve the panel before the first provider is
@@ -301,6 +221,8 @@ pub(crate) async fn start_managed() -> anyhow::Result<()> {
 /// Stop every local gateway instance, keeping the startup definition.
 pub(crate) async fn stop_managed(allow_codex_disconnect: bool) -> anyhow::Result<()> {
     crate::cli::commands::connect::codex::ensure_codex_allows_gateway_stop(allow_codex_disconnect)?;
+    let _control = blocking(handoff::controller).await?;
+    handoff::cancel()?;
     let service = ServiceCommandLine::current()?.status().await?;
     stop_all_gateways(service, None).await
 }
@@ -404,11 +326,25 @@ async fn restart_under_service(
     if !keep_daemon_if_denied {
         stop_all_gateways(service, observed.take()).await?;
     }
-    if !service.current && !command.install_for_restart().await? {
-        if keep_daemon_if_denied {
-            return Ok(());
+    if !service.current {
+        match command.install().await {
+            Ok(()) => {}
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied) =>
+            {
+                tracing::warn!(error = %error, "startup service update denied; using the session daemon");
+                crate::cli::progress_step(
+                    "Gateway startup service update denied. Using a background gateway for this session.",
+                );
+                if keep_daemon_if_denied {
+                    return Ok(());
+                }
+                return start_gateway_daemon().await;
+            }
+            Err(error) => return Err(error),
         }
-        return start_gateway_daemon().await;
     }
     if keep_daemon_if_denied {
         stop_all_gateways(service, observed).await?;
@@ -1329,7 +1265,12 @@ pub(in crate::cli) async fn start(
         }
     });
     let pid = std::process::id();
+    let admission = handoff::PublishedLease::create(pid)
+        .inspect_err(|error| tracing::warn!(%error, "automatic update handoff unavailable"))
+        .ok();
     let runtime = RuntimeMetadata {
+        update_nonce: admission.as_ref().map(|lease| lease.nonce.clone()),
+        supervised: std::env::var_os("CODEX_MIXIN_SUPERVISED_GATEWAY").is_some_and(|v| v == "1"),
         pid,
         bind: actual_bind,
         started_at: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),

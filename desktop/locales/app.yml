@@ -1964,6 +1964,12 @@ settings.spin_logo:
 settings.restart:
   en: "Restart"
   zh-CN: "重启"
+panel.legacy_update:
+  en: "Gateway update needs one restart"
+  zh-CN: "网关需重启一次"
+panel.legacy_update_detail:
+  en: "After your requests finish, restart this older gateway once from the app or service that started it."
+  zh-CN: "等请求完成后，在启动旧网关的应用或服务中手动重启一次。"
 settings.restart_label:
   en: "Restart gateway"
   zh-CN: "重启网关"

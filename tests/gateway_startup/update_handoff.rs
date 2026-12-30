@@ -177,3 +177,27 @@ async fn desktop_upgrade_leaves_an_independent_foreground_gateway_in_place() {
     assert_eq!(status["bind"], old["bind"]);
     assert!(foreground.0.try_wait().unwrap().is_none());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn manager_upgrade_gates_late_http_and_ws_turns_preserves_other_profiles_and_retries_unless_stopped()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let cli = common::cli(directory.path());
+    let mut harness = std::process::Command::new("python3");
+    common::isolate(&mut harness, directory.path());
+    let run = harness
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/gateway_startup/update_manager.py"
+        ))
+        .arg(cli.get_program())
+        .arg(directory.path())
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+}

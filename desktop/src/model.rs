@@ -78,6 +78,8 @@ pub struct Autostart {
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct GatewayActivity {
+    #[serde(default)]
+    pub handoff_ready: bool,
     pub active_requests: u64,
     pub idle_seconds: Option<u64>,
 }
@@ -90,6 +92,8 @@ pub struct ServiceStatus {
     pub gateway_version: Option<String>,
     pub config_revision: Option<u64>,
     pub activity: Option<GatewayActivity>,
+    #[serde(default)]
+    pub gateway_update_pending: bool,
     pub provider_readiness: Option<String>,
     pub error: Option<String>,
     pub official_ech: Option<EchStatus>,
@@ -115,6 +119,15 @@ impl ServiceStatus {
                         .idle_seconds
                         .is_some_and(|idle| idle >= IDLE_SECONDS)
             })
+    }
+
+    pub(crate) fn legacy_update(&self) -> bool {
+        self.is_running()
+            && self
+                .gateway_version
+                .as_deref()
+                .is_some_and(|v| crate::updater::is_newer(crate::updater::APP_VERSION, v))
+            && !self.activity.as_ref().is_some_and(|a| a.handoff_ready)
     }
 
     pub fn degraded_providers(&self) -> usize {

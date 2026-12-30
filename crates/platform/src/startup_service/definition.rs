@@ -94,6 +94,8 @@ fn gateway_environment<'a>(
         "CODEX_GATEWAY_CONFIG",
         utf8_path("gateway config", spec.config_path)?,
     )];
+    // Marks only a child launched by this definition, never a foreground CLI.
+    env.push(("CODEX_MIXIN_SUPERVISED_GATEWAY", "1"));
     if let Some(location) = spec.saved_location {
         env.push((
             "CODEX_MIXIN_SERVICE_LOCATION",
