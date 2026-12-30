@@ -43,13 +43,18 @@ This keeps a long tool call from hitting the CLI's default three-minute limit.
 
 The bridge tracks each HTTP call from arrival, even before its planner row
 appears. If the CLI closes the request or [cancels its JSON-RPC id](https://modelcontextprotocol.io/specification/2025-06-18/basic/utilities/cancellation),
-the gateway discards that process and starts a new conversation with the
-completed tool result from the client's history. Results that arrive before
-the corresponding HTTP call stay queued. A replacement process must be ready
-before the gateway charges a device request. The client does not need to run
-the tool again. A changed
-toolset, instructions, model or history also starts a new conversation. A
-thread's conversation database is removed when its process is stopped.
+the CLI can start generating again before the client finishes. The gateway
+therefore retires the entire resident process, including sibling MCP calls
+in the same batch. A new process resumes from the client's completed results,
+matched by call id even when they arrive in reverse order. The client does
+not need to repeat the tools. Results that arrive before their HTTP calls
+stay queued.
+
+A cold start charges the device only after the CLI is ready. If cancellation
+races a budget reservation, the gateway checks whether the debit committed
+and reuses it for the replacement. A changed toolset, instructions, model or
+history also starts a new conversation. A thread's conversation database is
+removed when its process is stopped.
 
 ## Request parameters
 
