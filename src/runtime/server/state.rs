@@ -50,8 +50,10 @@ impl axum::extract::FromRequestParts<AppState> for AppState {
         let mut current = state.clone();
         // Preserve accounting identity even for unrestricted paired devices.
         // A server-created extension cannot be forged by a local HTTP caller.
-        if let Some(owner) = parts.extensions.get::<super::remote::GrantOwner>() {
-            Arc::make_mut(&mut current.cache_shapes).grant_id = Some(owner.0.clone());
+        if let Some(owner) = parts.extensions.remove::<super::remote::GrantOwner>() {
+            let tracker = Arc::make_mut(&mut current.cache_shapes);
+            tracker.grant_id = Some(owner.id);
+            tracker.grant_agent = owner.usage_agent;
             Arc::make_mut(&mut current.gateway).cache_shapes = Arc::clone(&current.cache_shapes);
         }
         if let Some(access) = parts
