@@ -35,9 +35,17 @@ answers it so the same process continues. Idle processes are reused per thread
 and reaped after 20 minutes or when more than four are idle.
 
 The gateway runs up to four AGY CLI turns at a time and allows three minutes
-per turn. A changed toolset, instructions, model or history starts a new
-conversation. A thread's conversation database is removed when its process is
-stopped.
+for model generation. While the client runs a tool or waits for approval, the
+gateway parks the process. The loopback server's
+[`timeoutSeconds`](https://antigravity.google/docs/mcp#mcp-server-timeouts)
+covers the 20-minute idle window plus one minute for the cleanup sweep.
+This keeps a long tool call from hitting the CLI's default three-minute limit.
+
+If the CLI has closed the pending MCP request, the gateway discards that
+process and starts a new conversation with the completed tool result from the
+client's history. The client does not need to run the tool again. A changed
+toolset, instructions, model or history also starts a new conversation. A
+thread's conversation database is removed when its process is stopped.
 
 ## Request parameters
 

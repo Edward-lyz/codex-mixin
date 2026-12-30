@@ -81,7 +81,8 @@ impl AgySessions {
     }
 
     pub(super) async fn take(&self, key: &(String, String)) -> Option<Session> {
-        self.idle.lock().await.remove(key)
+        let session = self.idle.lock().await.remove(key)?;
+        (session.last_used.elapsed() < IDLE_TTL).then_some(session)
     }
 
     pub(super) async fn put(self: &Arc<Self>, key: (String, String), mut session: Session) {
@@ -185,10 +186,6 @@ impl Session {
         self.accepted = pieces.to_vec();
     }
 
-    pub(super) fn deliver(&self, results: Vec<(String, Value)>) {
-        self.desk.deliver(results);
-    }
-
     pub(super) fn has_pending_calls(&self) -> bool {
         !self.desk.pending().is_empty()
     }
@@ -210,21 +207,27 @@ impl Session {
 }
 
 /// Apply the next plan to a live session after patching its generation
-/// metadata so the CLI's checkpointer sees the chat model family.
+/// metadata so the CLI's checkpointer sees the chat model family. Discard
+/// the process if its MCP request ended before the caller returned.
 pub(super) async fn continue_session(
-    session: &mut Session,
-    plan: Option<Plan>,
-) -> Result<(), GatewayError> {
-    if let Some(plan) = plan {
-        if let Err(error) = session.ensure_model_family().await {
-            tracing::warn!(error = %error, "AGY generation metadata patch failed");
-        }
-        match plan {
-            Plan::Resume(results) => session.deliver(results),
-            Plan::Submit(text) => session.submit(&text).await?,
-        }
+    session: Session,
+    plan: Plan,
+) -> Result<Option<Session>, GatewayError> {
+    if let Err(error) = session.ensure_model_family().await {
+        tracing::warn!(error = %error, "AGY generation metadata patch failed");
     }
-    Ok(())
+    match plan {
+        Plan::Resume(results) => {
+            if !session.desk.deliver(results) {
+                tracing::warn!(
+                    "AGY MCP request closed before delivery; rebuilding from client history"
+                );
+                return Ok(None);
+            }
+        }
+        Plan::Submit(text) => session.submit(&text).await?,
+    }
+    Ok(Some(session))
 }
 
 /// Decide how a live session continues, or None when its history no longer
@@ -376,7 +379,7 @@ pub(super) async fn spawn(
     effort: Option<&str>,
     fingerprint: u64,
     sessions: &AgySessions,
-    transport: &super::UpstreamAccess,
+    charge_on_start: Option<&super::UpstreamAccess>,
 ) -> Result<Session, GatewayError> {
     let _spawn = sessions.spawn.lock().await;
     let tools = normalized.tools.mcp_tools();
@@ -401,7 +404,10 @@ pub(super) async fn spawn(
     let prepared = tokio::task::spawn_blocking(move || -> anyhow::Result<Prepared> {
         let profile = Profile::open(&provider_id, &login)?;
         let workspace = profile.workspace(&rules)?;
-        profile.set_mcp_server(&url)?;
+        // The CLI's default three-minute MCP deadline would let it generate
+        // new calls while the client is still working. Let the idle reaper
+        // retire this process first, including the time until its next sweep.
+        profile.set_mcp_server(&url, IDLE_TTL + SWEEP_INTERVAL)?;
         let ids = Ids::default();
         let database = profile.database(&ids.cascade);
         let (mut history_pieces, mut input) = opening(&pieces);
@@ -460,7 +466,9 @@ pub(super) async fn spawn(
                 GatewayError::Upstream("Personal Antigravity CLI could not start".to_owned())
             })?;
     wait_ready(&mut events, provider.id()).await?;
-    transport.charge_send().await?;
+    if let Some(transport) = charge_on_start {
+        transport.charge_send().await?;
+    }
     input.send(prepared.input).await.map_err(|_| {
         GatewayError::Upstream("Personal Antigravity CLI stopped before accepting input".to_owned())
     })?;
