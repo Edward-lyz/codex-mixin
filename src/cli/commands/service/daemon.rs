@@ -1,4 +1,3 @@
-use anyhow::Context as _;
 use std::fs;
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -116,20 +115,6 @@ pub(super) fn start_from_records(
         stop_recorded(&records, daemon.pid, "daemon", false, quiet)?;
     }
     spawn_daemon(bind, requested_log_file, quiet)
-}
-
-/// An update may replace only the paired, live daemon we observed. Unlike
-/// explicit start/ensure, missing ownership is never a reason to launch.
-pub(super) fn stop_update_owner(records: &GatewayRecords) -> anyhow::Result<()> {
-    let daemon = records
-        .daemon
-        .as_ref()
-        .context("daemon changed during upgrade")?;
-    anyhow::ensure!(
-        records.has_managed_listener(daemon.pid)?,
-        "daemon owner changed during upgrade"
-    );
-    stop_recorded(records, daemon.pid, "daemon", false, true)
 }
 
 pub(super) fn spawn_daemon(

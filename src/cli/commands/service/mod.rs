@@ -1351,7 +1351,12 @@ pub(in crate::cli) async fn start(
             codex_mixin::application::provider::quota::published,
         ),
         async move |live| {
-            watch_runtime_config(live, config, Some((runtime, owner)), reload_receiver).await
+            // A slow provider refresh cannot delay a committed, idle retirement.
+            let generation = runtime.clone();
+            tokio::select! {
+                _ = handoff::wait_for_retirement(&generation) => ServeExit::Shutdown,
+                exit = watch_runtime_config(live, config, Some((runtime, owner)), reload_receiver) => exit,
+            }
         },
     )
     .await
