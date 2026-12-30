@@ -293,9 +293,13 @@ async function report(event, body) {
 }
 
 // Write the session transcript beside the report and forward it; the report
-// hook reads the file, so nothing is buffered in this process.
+// hook reads the file, so nothing is buffered in this process. Each stop gets
+// its own file so overlapping stops on one session never overwrite or unlink
+// each other's transcript.
+let stopSeq = 0;
 async function reportStop(sessionID, model, directory, messages) {
-  const transcriptPath = join(tmpdir(), `codex-mixin-opencode-${sessionID}.json`);
+  stopSeq += 1;
+  const transcriptPath = join(tmpdir(), `codex-mixin-opencode-${sessionID}-${process.pid}-${stopSeq}.json`);
   try {
     await Bun.write(transcriptPath, JSON.stringify(messages));
     await report("stop", {
@@ -303,7 +307,6 @@ async function reportStop(sessionID, model, directory, messages) {
       transcript_path: transcriptPath, client: "opencode",
     });
   } finally {
-    routes.delete(sessionID);
     await unlink(transcriptPath).catch(() => {});
   }
 }
@@ -337,55 +340,189 @@ export const CodexMixinReport = async ({ client, directory }) => ({
     const sessionID = event.properties.sessionID;
     const model = routes.get(sessionID);
     if (!model) return;
-    const response = await client.session.messages({
-      path: { id: sessionID }, query: { directory },
-    });
-    await reportStop(sessionID, model, directory, response.data ?? response);
+    try {
+      const response = await client.session.messages({
+        path: { id: sessionID }, query: { directory },
+      });
+      await reportStop(sessionID, model, directory, response.data ?? response);
+    } finally {
+      routes.delete(sessionID);
+    }
   },
 });
 
 // OpenCode 2: the module must default-export a definition with an id and a
-// setup function. Its prompt hook carries no model, so the model of a turn is
-// read from the session's own messages, which name the provider and model each
-// turn was sent to. The event bus and the hooks race, so nothing here depends
-// on a turn having been seen first.
+// setup function. Prompt hooks fire before admission and may run while an older
+// turn is still executing, so prompts are recorded per messageID with their own
+// turn_id. Tools are attributed only to their owning assistant message's model;
+// stops consume only prompt records claimed for their turn.
 export default {
   id: "codex-mixin.report",
   setup: async (ctx) => {
     const directory = ctx?.location?.directory ?? ctx?.app?.directory ?? process.cwd();
-    // The messages of a session after its last compaction, oldest first.
+    const sessions = new Map();
+    const remember = (map, key, value, limit = 1024) => {
+      if (key === undefined || key === null) return;
+      map.delete(key);
+      map.set(key, value);
+      while (map.size > limit) map.delete(map.keys().next().value);
+    };
+    const stateOf = (sessionID) => {
+      let state = sessions.get(sessionID);
+      if (!state) {
+        state = {
+          nextGen: 0,
+          prompts: [],
+          byId: new Map(),
+          chain: Promise.resolve(),
+        };
+        sessions.set(sessionID, state);
+        while (sessions.size > 256) sessions.delete(sessions.keys().next().value);
+      }
+      return state;
+    };
+    const unwrap = (value) => value?.data ?? value;
+    const isUserMessage = (m) => m?.type === "user" || (m?.type === undefined && m?.role === "user");
+    const modelIdOf = (ref) => {
+      if (!ref || ref.providerID !== PROVIDER_ID) return undefined;
+      return ref.id ?? ref.modelID;
+    };
     const messagesOf = async (sessionID) => {
       const response = await ctx.session.context({ sessionID });
       const messages = response?.data ?? response;
       return Array.isArray(messages) ? messages : [];
     };
-    // The model the last managed turn of a session was sent to, if any.
-    const managedModelOf = (messages) => {
-      for (let index = messages.length - 1; index >= 0; index -= 1) {
-        const model = messages[index]?.model;
-        if (model?.providerID === PROVIDER_ID) return model.modelID ?? model.id;
+    // The model selected for the next prompt: session.model first, then the
+    // session's agent (or the default agent) default model, matching OpenCode.
+    const selectedModelOf = async (sessionID) => {
+      try {
+        const session = unwrap(await ctx.session.get({ sessionID }));
+        let ref = session?.model;
+        if (!ref) {
+          const agents = unwrap(await ctx.agent.list());
+          const list = Array.isArray(agents) ? agents : [];
+          const agent = session?.agent === undefined
+            ? list[0]
+            : list.find((item) => item?.id === session.agent);
+          ref = agent?.model;
+        }
+        return modelIdOf(ref);
+      } catch {
+        return undefined;
       }
-      return undefined;
     };
     await ctx.session.hook("prompt", async (input) => {
-      const model = managedModelOf(await messagesOf(input.sessionID));
+      if (!input.sessionID) return;
+      const state = stateOf(input.sessionID);
+      const turnId = globalThis.crypto?.randomUUID
+        ? globalThis.crypto.randomUUID()
+        : `turn-${input.sessionID}-${state.nextGen + 1}-${Date.now()}`;
+      const record = {
+        gen: ++state.nextGen,
+        messageID: input.messageID,
+        delivery: input.delivery ?? "steer",
+        turnId,
+        model: undefined,
+      };
+      state.prompts.push(record);
+      if (state.prompts.length > 512) state.prompts.splice(0, state.prompts.length - 256);
+      remember(state.byId, input.messageID, record);
+      const model = await selectedModelOf(input.sessionID);
       if (!model) return;
+      record.model = model;
       await report("user-prompt-submit", {
         session_id: input.sessionID, model, cwd: directory,
         prompt: input.prompt?.text ?? "", client: "opencode",
+        ...(record.turnId ? { turn_id: record.turnId } : {}),
       });
     });
     await ctx.tool.hook("execute.after", async (input) => {
-      const model = managedModelOf(await messagesOf(input.sessionID));
+      if (!input.sessionID || !input.messageID) return;
+      const state = stateOf(input.sessionID);
+      let messages;
+      try {
+        messages = await messagesOf(input.sessionID);
+      } catch {
+        return;
+      }
+      // Only match the owning assistant's own model; if that assistant row is
+      // not visible yet, skip rather than guessing from prompt history.
+      const index = messages.findIndex(
+        (m) => m?.id === input.messageID || m?.messageID === input.messageID,
+      );
+      if (index === -1) return;
+      const model = modelIdOf(messages[index]?.model);
       if (!model) return;
+      let turnId;
+      for (let i = index - 1; i >= 0; i -= 1) {
+        if (isUserMessage(messages[i])) {
+          const rec = messages[i]?.id !== undefined
+            ? state.byId.get(messages[i].id)
+            : undefined;
+          turnId = rec?.turnId;
+          break;
+        }
+      }
       await report("post-tool-use", {
         session_id: input.sessionID, model, cwd: directory, client: "opencode",
         tool_name: input.tool, tool_input: input.input,
+        ...(turnId ? { turn_id: turnId } : {}),
       });
     });
-    // A subscription is a stream; idle arrives on the event bus and the
-    // subscription is dropped when the plugin is torn down. A failed stop
-    // report must stay visible, so it is logged instead of swallowed.
+    const handleStop = async (sessionID, state, consumed) => {
+      let lastModelIdx = -1;
+      for (let i = consumed.length - 1; i >= 0; i -= 1) {
+        if (consumed[i].model) {
+          lastModelIdx = i;
+          break;
+        }
+      }
+      // Only report a turn whose claimed prompt records include a Mixin prompt.
+      // Never infer a model from historical transcript messages.
+      if (lastModelIdx === -1) return;
+      const model = consumed[lastModelIdx].model;
+      const effective = consumed.slice(0, lastModelIdx + 1);
+      const maxGen = effective[effective.length - 1].gen;
+      const consumedIds = new Set(
+        effective.map((entry) => entry.messageID).filter(Boolean),
+      );
+      let all;
+      try {
+        all = await messagesOf(sessionID);
+      } catch (error) {
+        console.error("codex-mixin DUCX stop context read failed:", error);
+        return;
+      }
+      let end = all.length;
+      for (let i = 0; i < all.length; i += 1) {
+        if (!isUserMessage(all[i]) || all[i]?.id === undefined) continue;
+        const gen = state.byId.get(all[i].id)?.gen;
+        if (gen !== undefined && gen > maxGen) {
+          end = i;
+          break;
+        }
+      }
+      // Also cut at the host-recorded idle marker closing this turn when present.
+      let lastPromptIdx = -1;
+      let start = 0;
+      for (let i = 0; i < all.length; i += 1) {
+        if (isUserMessage(all[i]) && consumedIds.has(all[i]?.id)) {
+          if (lastPromptIdx === -1) start = i;
+          lastPromptIdx = i;
+        }
+      }
+      if (lastPromptIdx !== -1) {
+        for (let k = lastPromptIdx + 1; k < end; k += 1) {
+          if (all[k]?.type === "idle") {
+            end = k;
+            break;
+          }
+        }
+      }
+      while (end > start && all[end - 1]?.type === "idle") end -= 1;
+      if (end <= start) return;
+      await reportStop(sessionID, model, directory, all.slice(start, end));
+    };
     const abort = new AbortController();
     const subscription = ctx.event.subscribe({
       types: ["session.idle"],
@@ -397,13 +534,21 @@ export default {
         if (event?.type !== "session.idle") continue;
         const sessionID = event.data?.sessionID ?? event.properties?.sessionID;
         if (!sessionID) continue;
-        // OpenCode 2 has no session.messages on the plugin host; the session
-        // context is the messages after the last compaction, which is the
-        // transcript the stop report reads.
-        const messages = await messagesOf(sessionID);
-        const model = managedModelOf(messages);
-        if (!model) continue;
-        await reportStop(sessionID, model, directory, messages);
+        const state = stateOf(sessionID);
+        // Claim prompt records synchronously when the event is dequeued, and run
+        // stops on a per-session chain without blocking other sessions' events.
+        const consumed = [];
+        for (let i = 0; i < state.prompts.length; i += 1) {
+          if (i > 0 && state.prompts[i].delivery === "queue") break;
+          consumed.push(state.prompts[i]);
+        }
+        if (consumed.length === 0) continue;
+        state.prompts.splice(0, consumed.length);
+        state.chain = state.chain
+          .then(() => handleStop(sessionID, state, consumed))
+          .catch((error) => {
+            console.error("codex-mixin DUCX stop report failed:", error);
+          });
       }
     })();
     pump.catch((error) => {
