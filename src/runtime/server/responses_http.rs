@@ -5,7 +5,7 @@ pub(super) async fn responses(
     state: AppState,
     request: axum::extract::Request,
 ) -> Result<Response, GatewayError> {
-    let (parts, body) = request.into_parts();
+    let (mut parts, body) = request.into_parts();
     let headers = &parts.headers;
     check_gateway_auth(&state, headers).await?;
     let mut body = super::request_body::parse_json(body).await?;
@@ -15,22 +15,48 @@ pub(super) async fn responses(
         .ok_or_else(|| GatewayError::BadRequest("missing model".to_owned()))?
         .to_owned();
     super::remote::check_model(&state, headers, &requested_model)?;
+    let continuation = match parts
+        .extensions
+        .remove::<Option<super::continuation::Anchor>>()
+    {
+        Some(Some(anchor)) => Some(anchor.prepare(&mut body, &requested_model).await?),
+        Some(None) if !body["previous_response_id"].is_null() => {
+            return Err(GatewayError::BadRequest(
+                "oversized continuation requires the full input".into(),
+            ));
+        }
+        _ => None,
+    };
     let route = state
         .gateway
         .resolve_responses_route(&requested_model, headers, &body)
         .await?;
     log_responses_route(&requested_model, &route);
     if crate::gateway::web_rounds::requested(&body) {
-        return stream_system_web(&state, &parts, body, route, requested_model).await;
+        return stream_system_web(&state, &parts, body, route, requested_model, continuation).await;
     }
     if super::compact::is_v2_compaction_request(&body) {
-        if let Some(response) =
-            super::compact::context_checkpoint_response(&state, headers, &mut body).await?
+        let streaming = body["stream"] == true;
+        let mut checkpoint = super::compact::context_checkpoint(
+            &state,
+            headers,
+            crate::gateway::ContextBody::Consume(&mut body),
+        )
+        .await?;
+        if checkpoint.is_none()
+            && super::compact::prepare_v2_custom_compaction(&state, headers, &mut body, &route)
+                .await?
         {
-            return Ok(response);
+            checkpoint = Some(super::compact::local_compaction_response(
+                &body,
+                &requested_model,
+            )?);
         }
-        if super::compact::prepare_v2_custom_compaction(&state, headers, &mut body, &route).await? {
-            return super::compact::compact_custom_provider_for_model(body, &requested_model);
+        if let Some(response) = checkpoint {
+            if let Some(turn) = continuation {
+                turn.checkpoint(&response).await;
+            }
+            return super::compact::compaction_http_response(response, streaming);
         }
     }
     // Receipt-aware peers take the same accepted-attempt path for native
@@ -39,7 +65,8 @@ pub(super) async fn responses(
         && headers
             .get(crate::provider::remote::ROUTE_HEADER)
             .is_some_and(|v| v == "1");
-    if !wants_receipt
+    if continuation.is_none()
+        && !wants_receipt
         && let Some((endpoint, upstream_model_id)) = route.native_responses()
         && !state.gateway.plan_required(&body, &route)
     {
@@ -62,15 +89,23 @@ pub(super) async fn responses(
         && (route.native_responses().is_none()
             || state.gateway.plugins.has_gateway_hooks()
             || state.gateway.access.is_some()
+            || continuation.is_some()
             || wants_receipt)
     {
         body["stream"] = Value::Bool(true);
         let state = state.with_downstream(ClientProtocol::Responses, false);
         let stream = stream_custom_responses(&state, headers, body, route).await?;
-        return Ok(Json(crate::gateway::collect_responses_json(stream).await?).into_response());
+        let response = crate::gateway::collect_responses_json(stream).await?;
+        if let Some(turn) = continuation {
+            turn.record(&response).await;
+        }
+        return Ok(Json(response).into_response());
     }
     let stream = stream_custom_responses(&state, headers, body, route).await?;
-    sse_response(stream)
+    sse_response(match continuation {
+        Some(turn) => turn.observe(stream),
+        None => stream,
+    })
 }
 
 async fn stream_system_web(
@@ -79,6 +114,7 @@ async fn stream_system_web(
     mut body: Value,
     route: ResolvedModelRoute,
     model: String,
+    continuation: Option<super::continuation::Turn>,
 ) -> Result<Response, GatewayError> {
     let tools = super::plugin_mcp::model_web_tools(state, parts).await?;
     let Ok(permit) = state.plugin_mcp_permits.clone().try_acquire_owned() else {
@@ -95,9 +131,16 @@ async fn stream_system_web(
         crate::gateway::web_rounds::stream(&state.gateway, plan, &parts.headers, tools, permit)
             .await?;
     if streaming {
-        return sse_response(stream);
+        return sse_response(match continuation {
+            Some(turn) => turn.observe(stream),
+            None => stream,
+        });
     }
-    Ok(Json(crate::gateway::collect_responses_json(stream).await?).into_response())
+    let response = crate::gateway::collect_responses_json(stream).await?;
+    if let Some(turn) = continuation {
+        turn.record(&response).await;
+    }
+    Ok(Json(response).into_response())
 }
 
 fn log_responses_route(requested_model: &str, route: &ResolvedModelRoute) {

@@ -14,7 +14,6 @@ use tokio::sync::watch::Receiver;
 async fn forward(
     mut routes: Receiver<Router>,
     route: ShareRoute,
-    history: codec::History,
     request: hyper::Request<hyper::body::Incoming>,
 ) -> Result<Response, std::convert::Infallible> {
     // A conditional GET that opts into notifications is authenticated like
@@ -35,7 +34,7 @@ async fn forward(
         .get(codec::RESPONSE)
         .is_some_and(|v| v == "zstd");
     let mut request = request.map(Body::new);
-    request.extensions_mut().insert(history);
+    request.extensions_mut().insert(codec::Tunnel);
     let response = dispatch(routes.clone(), route, request).await?;
     if watching && matches!(response.status(), StatusCode::NOT_MODIFIED | StatusCode::OK) {
         // Only a one-byte invalidation goes over the encrypted session.

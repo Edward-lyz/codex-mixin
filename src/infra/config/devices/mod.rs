@@ -17,6 +17,7 @@ use crate::gateway_access::{
     AccessLimits, BudgetPeriod, BudgetSource, BudgetUnit, ProviderBudget, SCOPED_KEY_PREFIX,
 };
 
+pub(crate) mod history;
 pub(crate) mod sampled;
 
 // Long enough to move a link between personal computers, even over SSH.
@@ -783,15 +784,16 @@ pub(crate) fn revoke_share(share: &str) -> anyhow::Result<()> {
     let removed = update(|grants, _| {
         Ok(grants
             .extract_if(.., |g| g.share.as_deref() == Some(share))
-            .flat_map(|g| g.pending)
             .collect::<Vec<_>>())
     })?;
-    for pending in removed {
-        if let Err(error) = std::fs::remove_file(receipt_path(&pending.receipt)?) {
-            tracing::warn!(%error,"remove retired share receipt");
+    for grant in &removed {
+        for pending in &grant.pending {
+            if let Err(error) = std::fs::remove_file(receipt_path(&pending.receipt)?) {
+                tracing::warn!(%error,"remove retired share receipt");
+            }
         }
     }
-    Ok(())
+    history::remove_revoked(removed.iter().map(|grant| grant.id.as_str()))
 }
 
 pub fn revoke_key(id: &str) -> anyhow::Result<()> {
@@ -813,5 +815,5 @@ fn remove(id: &str, direct: bool) -> anyhow::Result<()> {
             tracing::warn!(%error, "remove revoked token receipt");
         }
     }
-    Ok(())
+    history::remove_revoked([id])
 }

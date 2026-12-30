@@ -445,7 +445,7 @@ impl UpstreamAccess {
             let request = self
                 .official_responses_request(endpoint, headers, authorization, account_id)
                 .await?;
-            self.send_json_retaining(request, body, None).await?
+            self.send_json_retaining(request, body, None, None).await?
         };
         if response.status() != reqwest::StatusCode::UNAUTHORIZED {
             return Ok((response, body));
@@ -479,7 +479,7 @@ impl UpstreamAccess {
         let request = self
             .official_responses_request(endpoint, headers, authorization, account_id)
             .await?;
-        self.send_json_retaining(request, body, None).await
+        self.send_json_retaining(request, body, None, None).await
     }
 
     async fn official_responses_request(

@@ -382,6 +382,25 @@ pub async fn serve_with_remote(
     };
     // The sharing task follows the live route snapshot, including provider reloads.
     let mut sharing = tokio::task::JoinSet::new();
+    // Clean dormant grants on startup and at each UTC midnight, even if
+    // the device never makes another request. Dropping the server stops it.
+    sharing.spawn(async {
+        loop {
+            match tokio::task::spawn_blocking(crate::config::devices::history::sweep).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => tracing::warn!(%error, "sharing history maintenance failed"),
+                Err(error) => tracing::error!(%error, "sharing history maintenance stopped"),
+            }
+            let now = chrono::Utc::now();
+            let until_midnight = now
+                .date_naive()
+                .succ_opt()
+                .and_then(|date| date.and_hms_opt(0, 0, 0))
+                .and_then(|next| (next - now.naive_utc()).to_std().ok())
+                .unwrap_or(std::time::Duration::from_secs(60));
+            tokio::time::sleep(until_midnight).await;
+        }
+    });
     if !matches!(remote, RemoteApi::Disabled) {
         sharing.spawn(super::relay::watch(active.clone()));
     }

@@ -23,10 +23,13 @@ const ENCODING: &str = "x-mixin-body-enc";
 const BASE: &str = "x-mixin-body-base";
 const ID: &str = "x-mixin-body-id";
 const ACK: &str = "x-mixin-base-ack";
+// Sent by a peer only after it has retained a verified base. Earlier v2
+// implementations still understand ordinary zstd and zstd-prefix.
+const SPLICE: &str = "x-mixin-splice";
 const MISS: &str = "x-mixin-delta-miss";
 pub(crate) const RESPONSE: &str = "x-mixin-resp-enc";
 // Avoid zstd setup on tiny requests. Stream oversized requests unchanged.
-const MIN: usize = 1024;
+const MIN: usize = 128;
 const MAX: usize = 16 * FRAME;
 // Bound both decoded bytes and zstd's history window at 32 MiB.
 const WINDOW_LOG: u32 = 25;
@@ -41,16 +44,20 @@ const INFLATED: usize = 1 << WINDOW_LOG;
 const ENTRIES: usize = 16;
 const MAX_BASE: usize = 4 * FRAME;
 const RETAIN: usize = 2 * MAX_BASE;
-// Level one favors small CPUs. Move large work off the async runtime at
-// the same threshold used by upstream JSON serialization.
-const LEVEL: i32 = 1;
-const BLOCKING: usize = 64 * 1024;
+// A response encoder has no pledged length. Bound its window to one H2
+// bulk frame, and never delay the first visible fragment to fill it.
+const STREAM_LEVEL: i32 = 7;
+const STREAM_WINDOW_LOG: u32 = 18;
+const BLOCKING: usize = 4 * 1024;
+// Two big-endian u32 copy lengths, followed by one independent zstd frame.
+const SPLICE_HEADER: usize = 2 * size_of::<u32>();
 
 #[derive(Clone)]
 struct Entry {
     scope: String,
     id: HeaderValue,
     bytes: Bytes,
+    splice: bool,
 }
 
 #[derive(Clone, Default)]
@@ -71,57 +78,35 @@ fn dictionary_scope(owner: &str, path: &str, headers: &HeaderMap) -> String {
 }
 
 impl History {
-    fn find(&self, scope: &str, id: Option<&HeaderValue>) -> Option<Entry> {
+    fn find(&self, scope: &str) -> Option<Entry> {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
-            .find(|v| v.scope == scope && id.is_none_or(|key| *key == v.id))
+            .find(|v| v.scope == scope)
             .cloned()
     }
-    fn store(&self, entry: Entry) -> Option<HeaderValue> {
+
+    fn store(&self, entry: Entry) {
         if entry.bytes.len() > MAX_BASE {
-            return None;
+            return;
         }
         let mut cache = self
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Keep the prior acknowledged revision for in-flight sends. Discard
-        // older revisions before evicting a different thread's latest base.
-        let mut kept_previous = false;
-        cache.retain(|v| {
-            if v.scope != entry.scope {
-                return true;
-            }
-            if kept_previous || v.id == entry.id {
-                return false;
-            }
-            kept_previous = true;
-            true
-        });
+        // In-flight sends hold their own Bytes reference. The host can
+        // restore older revisions from its grant database, so the sender
+        // only needs the latest acknowledged base for each thread.
+        cache.retain(|v| v.scope != entry.scope);
         while cache.len() >= ENTRIES
             || cache.iter().map(|v| v.bytes.len()).sum::<usize>() + entry.bytes.len() > RETAIN
         {
-            let stale = (0..cache.len()).rev().find(|&i| {
-                cache[i].scope == entry.scope
-                    || cache
-                        .iter()
-                        .take(i)
-                        .any(|newer| newer.scope == cache[i].scope)
-            });
-            if let Some(index) = stale {
-                cache.remove(index);
-            } else {
-                cache.pop_back();
-            }
+            cache.pop_back();
         }
-        let id = entry.id.clone();
         cache.push_front(entry);
-        Some(id)
     }
 }
-
 fn content_id(raw: &[u8]) -> io::Result<HeaderValue> {
     // A 64-bit lookup hint encoded as sixteen hex digits. TLS protects
     // integrity and the receiver recomputes it before publishing a base.
@@ -144,48 +129,191 @@ async fn work<T: Send + 'static>(
     }
 }
 
+fn compress_body(data: &[u8]) -> io::Result<Vec<u8>> {
+    // Use zstd's strongest search for short edits. For cold history, level
+    // 19 was within 0.03% of level 22 at substantially lower CPU cost.
+    // Larger inputs get smaller tables to bound concurrent encoder memory.
+    let level = if data.len() <= 64 * 1024 {
+        22
+    } else if data.len() <= FRAME {
+        19
+    } else {
+        9
+    };
+    zstd::bulk::compress(data, level)
+}
+
+// Responses input usually grows in the middle of the serialized request:
+// previous items precede the edit, tools and settings follow it. Compare
+// bytes, never JSON values, so whitespace, escaping and item order survive.
+fn splice_body(base: &[u8], raw: &[u8]) -> io::Result<Option<Vec<u8>>> {
+    const BLOCK: usize = 64;
+    let prefix = base
+        .as_chunks::<BLOCK>()
+        .0
+        .iter()
+        .zip(raw.as_chunks::<BLOCK>().0)
+        .take_while(|(left, right)| left == right)
+        .count()
+        * BLOCK;
+    let prefix = prefix
+        + base[prefix..]
+            .iter()
+            .zip(&raw[prefix..])
+            .take_while(|(left, right)| left == right)
+            .count();
+    let suffix = base[prefix..]
+        .rchunks_exact(BLOCK)
+        .zip(raw[prefix..].rchunks_exact(BLOCK))
+        .take_while(|(left, right)| left == right)
+        .count()
+        * BLOCK;
+    let suffix = suffix
+        + base[prefix..base.len() - suffix]
+            .iter()
+            .rev()
+            .zip(raw[prefix..raw.len() - suffix].iter().rev())
+            .take_while(|(left, right)| left == right)
+            .count();
+    // A small edge match can hide a large matching interior. In that case
+    // zstd's long-distance matcher is a better delta engine.
+    if prefix + suffix < raw.len() / 2 {
+        return Ok(None);
+    }
+    let diff = compress_body(&raw[prefix..raw.len() - suffix])?;
+    let mut encoded = Vec::with_capacity(SPLICE_HEADER + diff.len());
+    encoded.extend_from_slice(&(prefix as u32).to_be_bytes());
+    encoded.extend_from_slice(&(suffix as u32).to_be_bytes());
+    encoded.extend_from_slice(&diff);
+    Ok(Some(encoded))
+}
+
 async fn encode(
     raw: Bytes,
     base: Option<Entry>,
     headers: &mut HeaderMap,
-) -> anyhow::Result<(reqwest::Body, Option<HeaderValue>)> {
+) -> anyhow::Result<(Bytes, Option<HeaderValue>)> {
     let size = raw.len().max(base.as_ref().map_or(0, |v| v.bytes.len()));
-    let (encoded, id, previous) = work(size, move || {
-        let compressed = if let Some(v) = &base {
+    let (encoded, id, previous, encoding) = work(size, move || {
+        let (compressed, encoding) = if let Some(v) = &base
+            && v.splice
+            && let Some(delta) = splice_body(&v.bytes, &raw)?
+        {
+            (delta, "zstd-splice")
+        } else if let Some(v) = &base {
             // Last turn's JSON is raw prefix material, never a trained dictionary.
             let mut compressor =
-                zstd::stream::write::Encoder::with_ref_prefix(Vec::new(), LEVEL, &v.bytes)?;
-            // Level one's fast table indexes only a suffix of large prefixes.
+                zstd::stream::write::Encoder::with_ref_prefix(Vec::new(), STREAM_LEVEL, &v.bytes)?;
             // LDM indexes the full turn; keep its window bounded explicitly.
             compressor.long_distance_matching(true)?;
             compressor.window_log(PREFIX_WINDOW_LOG)?;
             compressor.write_all(&raw)?;
-            compressor.finish()?
+            (compressor.finish()?, "zstd-prefix")
         } else {
-            zstd::bulk::compress(&raw, LEVEL)?
+            (compress_body(&raw)?, "zstd")
         };
         if compressed.len() >= raw.len() {
-            return Ok((raw, None, None));
+            return Ok((raw, None, None, encoding));
         }
         Ok((
             Bytes::from(compressed),
             Some(content_id(&raw)?),
             base.map(|v| v.id),
+            encoding,
         ))
     })
     .await?;
     if let Some(id) = &id {
-        let encoding = if let Some(previous) = previous {
+        if let Some(previous) = previous {
             headers.insert(BASE, previous);
-            "zstd-prefix"
-        } else {
-            "zstd"
-        };
+        }
         headers.insert(ENCODING, HeaderValue::from_static(encoding));
         headers.insert(ID, id.clone());
         headers.remove(header::CONTENT_LENGTH);
     }
-    Ok((encoded.into(), id))
+    Ok((encoded, id))
+}
+
+// Direct HTTP starts with normal JSON. Only a matching digest from a Mixin
+// host enables the extension for this exact origin, credential and thread.
+pub(crate) fn direct_scope(request: &reqwest::Request, thread: Option<&str>) -> Option<String> {
+    let url = request.url();
+    if request.method() != Method::POST
+        || super::is_tunnel(url.as_str())
+        || !url.path().ends_with("/v1/responses")
+    {
+        return None;
+    }
+    let grant = crate::gateway_access::bearer_token(request.headers())?;
+    let key = format!(
+        "{}:{}",
+        super::fingerprint(grant.as_bytes()),
+        super::fingerprint(url.as_str().as_bytes())
+    );
+    Some(dictionary_scope(
+        &key,
+        thread.unwrap_or_default(),
+        request.headers(),
+    ))
+}
+
+impl History {
+    pub(crate) fn supports_splice(&self, scope: &str) -> bool {
+        self.find(scope).is_some_and(|e| e.splice)
+    }
+
+    pub(crate) async fn direct_body(
+        &self,
+        scope: &str,
+        raw: Bytes,
+        headers: &mut HeaderMap,
+    ) -> anyhow::Result<Option<Bytes>> {
+        let Some(base) = self.find(scope).filter(|e| e.splice) else {
+            return Ok(None);
+        };
+        let (bytes, id) = encode(raw, Some(base), headers).await?;
+        if id.is_none() {
+            return Ok(None);
+        }
+        headers.insert(RESPONSE, HeaderValue::from_static("zstd"));
+        headers.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("identity"),
+        );
+        Ok(Some(bytes))
+    }
+
+    pub(crate) async fn remember_direct(
+        &self,
+        scope: String,
+        raw: Bytes,
+        headers: &mut HeaderMap,
+    ) -> anyhow::Result<()> {
+        let Some(id) = headers.remove(ACK) else {
+            return Ok(());
+        };
+        if !headers.remove(SPLICE).is_some_and(|v| v == "1") || raw.len() > MAX_BASE {
+            return Ok(());
+        }
+        let bytes = raw.clone();
+        if work(raw.len(), move || content_id(&raw)).await? == id {
+            self.store(Entry {
+                scope,
+                id,
+                bytes,
+                splice: true,
+            });
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn is_miss(response: &reqwest::Response) -> bool {
+    response.status() == StatusCode::PRECONDITION_REQUIRED
+        && response
+            .headers()
+            .get(MISS)
+            .is_some_and(|value| value == "1")
 }
 
 async fn transmit(
@@ -213,7 +341,7 @@ pub(super) async fn send(
     let mut headers = std::mem::take(request.headers_mut());
     headers.remove(header::HOST);
     headers.remove(header::ACCEPT_ENCODING);
-    for name in [ENCODING, BASE, ID, ACK, MISS, super::REV] {
+    for name in [ENCODING, BASE, ID, ACK, SPLICE, MISS, super::REV] {
         headers.remove(name);
     }
     headers.insert(RESPONSE, HeaderValue::from_static("zstd"));
@@ -239,13 +367,17 @@ pub(super) async fn send(
         .get(header::AUTHORIZATION)
         .map_or(&[][..], HeaderValue::as_bytes);
     let scope = dictionary_scope(&super::fingerprint(grant), uri.path(), &headers);
-    let mut base = live.history.find(&scope, None);
+    let mut base = live.history.find(&scope);
     loop {
         let mut fields = headers.clone();
         let (body, id) = encode(raw.clone(), base.take(), &mut fields).await?;
         let prefix = fields.contains_key(BASE);
-        let mut response = transmit(&mut live, &uri, request.method(), fields, body).await?;
+        let mut response = transmit(&mut live, &uri, request.method(), fields, body.into()).await?;
         let miss = response.headers_mut().remove(MISS);
+        let splice = response
+            .headers_mut()
+            .remove(SPLICE)
+            .is_some_and(|v| v == "1");
         if prefix
             && response.status() == StatusCode::PRECONDITION_REQUIRED
             && miss.is_some_and(|v| v == "1")
@@ -262,82 +394,155 @@ pub(super) async fn send(
                 scope,
                 id,
                 bytes: raw,
+                splice,
             });
         }
         return Ok(response);
     }
 }
 
-fn decode_request(data: &[u8], base: Option<&Entry>) -> io::Result<Bytes> {
-    let mut decoder = match base {
+fn decode_request(data: &[u8], base: Option<&Entry>, splice: bool) -> io::Result<Bytes> {
+    let (prefix, suffix, data) = if splice {
+        let Some((copies, data)) = data.split_at_checked(SPLICE_HEADER) else {
+            return Err(io::Error::other("short relay splice"));
+        };
+        let mut copies = copies;
+        use bytes::Buf;
+        let (start, end) = (copies.get_u32() as usize, copies.get_u32() as usize);
+        let bytes = &base
+            .ok_or_else(|| io::Error::other("missing relay base"))?
+            .bytes;
+        if start > bytes.len() || end > bytes.len() - start {
+            return Err(io::Error::other("invalid relay splice"));
+        }
+        (&bytes[..start], &bytes[bytes.len() - end..], data)
+    } else {
+        (&[][..], &[][..], data)
+    };
+    let mut decoder = match base.filter(|_| !splice) {
         Some(v) => zstd::stream::read::Decoder::with_ref_prefix(data, &v.bytes)?,
         None => zstd::stream::read::Decoder::with_buffer(data)?,
     };
     decoder.window_log_max(WINDOW_LOG)?;
     // Estimate a modest 4:1 expansion and reserve at most one H2 frame.
-    let mut bytes = Vec::with_capacity((data.len() * 4).min(super::BULK));
+    let mut bytes =
+        Vec::with_capacity(prefix.len() + suffix.len() + (data.len() * 4).min(super::BULK));
+    bytes.extend_from_slice(prefix);
     let mut chunk = [0; DECODE_CHUNK];
     loop {
         let n = decoder.read(&mut chunk)?;
         if n == 0 {
+            bytes.extend_from_slice(suffix);
             return Ok(Bytes::from(bytes.into_boxed_slice()));
         }
-        if n > INFLATED - bytes.len() {
+        if n > INFLATED - bytes.len() - suffix.len() {
             return Err(io::Error::other("oversized relay request"));
         }
         bytes.extend_from_slice(&chunk[..n]);
     }
 }
 
-// Installed only by the encrypted ingress. Decode after device admission,
-// before the authorization middleware strips the private H2 metadata.
-impl History {
-    pub(crate) async fn decode(
-        &self,
-        request: &mut Request,
-        device: &str,
-    ) -> Result<Option<HeaderValue>, StatusCode> {
-        let Some(encoding) = request.headers().get(ENCODING) else {
-            return Ok(None);
-        };
-        if request.method() != Method::POST {
-            return Err(StatusCode::BAD_REQUEST);
-        }
-        let scope = dictionary_scope(device, request.uri().path(), request.headers());
-        let id = request
-            .headers()
-            .get(ID)
-            .cloned()
-            .ok_or(StatusCode::BAD_REQUEST)?;
-        let base = match encoding.as_bytes() {
-            b"zstd-prefix" => {
-                let key = request.headers().get(BASE).ok_or(StatusCode::BAD_REQUEST)?;
-                Some(
-                    self.find(&scope, Some(key))
-                        .ok_or(StatusCode::PRECONDITION_REQUIRED)?,
-                )
-            }
-            b"zstd" => None,
-            _ => return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE),
-        };
-        let data = to_bytes(std::mem::replace(request.body_mut(), Body::empty()), MAX)
-            .await
-            .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
-        // Decoded size is untrusted even for a tiny compressed request.
-        let (bytes, computed) = work(INFLATED, move || {
-            let bytes = decode_request(&data, base.as_ref())?;
-            Ok((bytes.clone(), content_id(&bytes)?))
-        })
-        .await
-        .map_err(|_| StatusCode::BAD_REQUEST)?;
-        if computed != id {
-            return Err(StatusCode::BAD_REQUEST);
-        }
-        *request.body_mut() = Body::from(bytes.clone());
-        Ok(self.store(Entry { scope, id, bytes }))
-    }
+/// An authenticated request after reconstruction. Only this plaintext and
+/// opaque lookup keys reach the host store, never the authorization headers.
+pub(crate) struct Snapshot {
+    pub scope: String,
+    pub id: HeaderValue,
+    pub bytes: Bytes,
 }
 
+pub(crate) async fn decode(
+    request: &mut Request,
+    owner: &str,
+    plain_limit: usize,
+    lookup: impl FnOnce(&str, &str) -> anyhow::Result<Option<Vec<u8>>> + Send + 'static,
+) -> Result<Option<Snapshot>, StatusCode> {
+    let encoding = request.headers().get(ENCODING).cloned();
+    if request.method() != Method::POST {
+        return if encoding.is_none() {
+            Ok(None)
+        } else {
+            Err(StatusCode::BAD_REQUEST)
+        };
+    }
+    let scope = dictionary_scope(owner, request.uri().path(), request.headers());
+    let expected = request.headers().get(ID).cloned();
+    let mut base_id = None;
+    let mut splice = false;
+    match encoding.as_ref().map(HeaderValue::as_bytes) {
+        None => {
+            // Leave large native uploads on their existing streaming path.
+            if request.body().size_hint().lower() > MAX as u64 {
+                return Ok(None);
+            }
+        }
+        Some(b"zstd-prefix" | b"zstd-splice") => {
+            splice = encoding.as_ref().is_some_and(|v| v == "zstd-splice");
+            base_id = Some(
+                request
+                    .headers()
+                    .get(BASE)
+                    .cloned()
+                    .ok_or(StatusCode::BAD_REQUEST)?,
+            );
+        }
+        Some(b"zstd") => {}
+        Some(_) => return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE),
+    }
+    if encoding.is_some() && expected.is_none() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let limit = if encoding.is_some() { MAX } else { plain_limit };
+    let data = to_bytes(std::mem::replace(request.body_mut(), Body::empty()), limit)
+        .await
+        .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
+    if encoding.is_none() && (data.is_empty() || data.len() > MAX) {
+        *request.body_mut() = Body::from(data);
+        return Ok(None);
+    }
+    let snapshot = tokio::task::spawn_blocking(move || {
+        let base = if let Some(id) = base_id {
+            let key = id.to_str().map_err(|_| StatusCode::BAD_REQUEST)?;
+            if key.len() != 16 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            let raw = lookup(&scope, key)
+                .map_err(|error| {
+                    tracing::warn!(%error, "cannot restore encrypted sharing history");
+                    StatusCode::PRECONDITION_REQUIRED
+                })?
+                .ok_or(StatusCode::PRECONDITION_REQUIRED)?;
+            Some(Entry {
+                scope: scope.clone(),
+                id,
+                bytes: Bytes::from(raw),
+                splice,
+            })
+        } else {
+            None
+        };
+        let bytes = if encoding.is_some() {
+            decode_request(&data, base.as_ref(), splice).map_err(|_| StatusCode::BAD_REQUEST)?
+        } else {
+            data
+        };
+        let id = content_id(&bytes).map_err(|_| StatusCode::BAD_REQUEST)?;
+        if encoding.is_some() && expected.as_ref() != Some(&id) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        Ok(Snapshot { scope, id, bytes })
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
+    *request.body_mut() = Body::from(snapshot.bytes.clone());
+    request.headers_mut().remove(header::CONTENT_LENGTH);
+    for name in [ENCODING, BASE, ID, ACK, SPLICE, MISS] {
+        request.headers_mut().remove(name);
+    }
+    Ok(Some(snapshot))
+}
+
+#[derive(Clone)]
+pub(crate) struct Tunnel;
 #[derive(Clone, Default)]
 pub(crate) struct Stamp {
     pub(crate) ack: Option<HeaderValue>,
@@ -345,9 +550,9 @@ pub(crate) struct Stamp {
     pub(crate) missed: bool,
 }
 
-pub(crate) fn wrap(mut response: Response, compress: bool) -> Response {
+pub(crate) fn stamp(mut response: Response) -> Response {
     let headers = response.headers_mut();
-    for key in [ACK, MISS, RESPONSE, super::REV] {
+    for key in [ACK, SPLICE, MISS, RESPONSE, super::REV] {
         headers.remove(key);
     }
     if let Some(stamp) = response.extensions_mut().remove::<Stamp>() {
@@ -356,11 +561,19 @@ pub(crate) fn wrap(mut response: Response, compress: bool) -> Response {
         }
         if let Some(ack) = stamp.ack {
             response.headers_mut().insert(ACK, ack);
+            response
+                .headers_mut()
+                .insert(SPLICE, HeaderValue::from_static("1"));
         }
         if let Some(rev) = stamp.revision {
             response.headers_mut().insert(super::REV, rev);
         }
     }
+    response
+}
+
+pub(crate) fn wrap(response: Response, compress: bool) -> Response {
+    let mut response = stamp(response);
     let sse = is_sse(response.headers());
     let body = response.body().size_hint();
     let compress = compress
@@ -398,7 +611,8 @@ fn is_sse(headers: &HeaderMap) -> bool {
 fn compress_stream(body: Body) -> Body {
     let mut input = body.into_data_stream().map_err(io::Error::other);
     let stream = async_stream::try_stream! {
-        let mut encoder=zstd::stream::write::Encoder::new(Vec::new(),LEVEL)?;
+        let mut encoder=zstd::stream::write::Encoder::new(Vec::new(),STREAM_LEVEL)?;
+        encoder.window_log(STREAM_WINDOW_LOG)?;
         while let Some(bytes)=input.try_next().await? {
             for start in (0..bytes.len()).step_by(super::BULK) {
                 let data=bytes.slice(start..(start+super::BULK).min(bytes.len()));
@@ -451,7 +665,7 @@ fn inflate(
     }
 }
 
-pub(super) fn receive(
+pub(crate) fn receive(
     mut parts: axum::http::response::Parts,
     body: Body,
     timeout: Duration,

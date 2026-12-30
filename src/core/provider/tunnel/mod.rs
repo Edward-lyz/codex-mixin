@@ -279,6 +279,8 @@ use tokio_util::{io::StreamReader, task::AbortOnDropHandle};
 // V2 wire ceiling. One H2 frame is the bulk send threshold; this amortizes
 // Worker invocations without waiting for a full MiB of application data.
 pub(crate) const FRAME: usize = 1 << 20;
+// Both relay implementations admit at most sixteen clients per room.
+pub(crate) const CLIENT_SLOTS: usize = 16;
 pub(crate) const BULK: usize = 256 * 1024;
 // Several in-flight turns fit in one round trip on high-latency relay paths.
 pub(crate) const STREAM_WINDOW: u32 = 4 * FRAME as u32;
@@ -385,6 +387,7 @@ struct Live {
 #[derive(Default)]
 struct Channel {
     live: Arc<OnceCell<Live>>,
+    history: codec::History,
     // A 429 on one service must not suppress the other for the whole day.
     retry: [Option<Instant>; 2],
     probe: Option<Instant>,
@@ -405,6 +408,7 @@ async fn channel(pin: &str) -> anyhow::Result<Live> {
                         .flatten()
                         .any(|end| *end > Instant::now())
                         || cached.live.initialized()
+                        || cached.last.is_some_and(|at| at.elapsed() < IDLE)
                 })
         });
         sessions.entry(pin.to_owned()).or_default().clone()
@@ -417,6 +421,9 @@ async fn channel(pin: &str) -> anyhow::Result<Live> {
             .is_some_and(|live| live.sender.is_closed())
         {
             cached.live = Arc::default();
+        }
+        if cached.last.is_some_and(|at| at.elapsed() >= IDLE) {
+            cached.history = codec::History::default();
         }
         cached.last = Some(Instant::now());
         // While the backup is healthy, probe the preferred route on activity
@@ -567,7 +574,7 @@ async fn connect(
     });
     Ok(Live {
         sender,
-        history: codec::History::default(),
+        history: slot.lock().await.history.clone(),
         relay,
     })
 }

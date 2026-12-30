@@ -33,6 +33,7 @@ pub(crate) mod auth;
 mod chat_http;
 mod claude_desktop;
 mod compact;
+mod continuation;
 mod cors;
 mod error_response;
 mod gemini;

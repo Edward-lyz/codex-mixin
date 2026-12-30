@@ -36,7 +36,6 @@ const RECORD: usize = size_of::<u16>() + size_of::<u32>();
 const MAX_RECORDS: usize = 64;
 // Match the relay's active client allowance. Two inbound frames tolerate
 // adjacent bursts without blocking unrelated slots on a paused reader.
-const SLOTS: usize = 16;
 const INBOUND: usize = 2 * tunnel::FRAME;
 // Cloudflare answers protocol pings without waking a hibernating object.
 const HEARTBEAT: Duration = Duration::from_secs(60);
@@ -68,14 +67,8 @@ impl Publisher {
         let pipe = tokio::io::join(input, Writer::new(output));
         let tls = tokio::time::timeout(tunnel::HANDSHAKE, self.acceptor.accept(pipe)).await??;
         tunnel::verify_session(tls.get_ref().1)?;
-        let history = tunnel::codec::History::default();
         let service = hyper::service::service_fn(move |request| {
-            forward(
-                self.routes.clone(),
-                self.route.clone(),
-                history.clone(),
-                request,
-            )
+            forward(self.routes.clone(), self.route.clone(), request)
         });
         hyper::server::conn::http2::Builder::new(TokioExecutor::new())
             .max_concurrent_streams(MAX_STREAMS)
@@ -110,7 +103,7 @@ impl Mux {
         match op {
             OPEN if bytes.is_empty() => {
                 ensure!(!self.slots.contains_key(&id), "duplicate relay slot");
-                if self.slots.len() >= SLOTS {
+                if self.slots.len() >= tunnel::CLIENT_SLOTS {
                     self.closing.insert(id);
                     return Ok(());
                 }

@@ -35,6 +35,8 @@ mod ducx;
 #[cfg(debug_assertions)]
 #[path = "gateway_startup/encrypted_share.rs"]
 mod encrypted_share;
+#[path = "gateway_startup/grant_history.rs"]
+mod grant_history;
 #[cfg(target_os = "linux")]
 #[path = "gateway_startup/managed_retirement.rs"]
 mod managed_retirement;
