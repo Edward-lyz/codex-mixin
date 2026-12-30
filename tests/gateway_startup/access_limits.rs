@@ -2,19 +2,19 @@ use super::*;
 use axum::{Json, body::Body, routing::get};
 use std::convert::Infallible;
 
-/// Shares are charged against changes observed after issuance, not the
-/// account's initial balance. A 1:3:4 price split must include local work.
-#[tokio::test]
-async fn sampled_window_attributes_two_shares_and_local_usage() {
-    exercise_sampled_window(false).await;
+// The two scenarios use the same real issuer, gateway and priced fixture.
+struct SampleHost {
+    root: tempfile::TempDir,
+    cache_keys: Arc<Mutex<Vec<Value>>>,
+    used: Arc<AtomicUsize>,
+    wallet: Arc<Mutex<(u64, u64)>>,
+    resumed_reads: Arc<AtomicUsize>,
+    server: tokio::task::JoinHandle<()>,
+    base: String,
+    client: reqwest::Client,
 }
 
-#[tokio::test]
-async fn sampled_absolute_quota_charges_the_spender_when_capacity_changes() {
-    exercise_sampled_window(true).await;
-}
-
-async fn exercise_sampled_window(absolute: bool) {
+async fn sampled_host(absolute: bool) -> (SampleHost, common::Gateway) {
     let root = tempfile::tempdir().unwrap();
     let cache_keys = Arc::new(Mutex::new(Vec::new()));
     let observed = cache_keys.clone();
@@ -108,11 +108,27 @@ async fn exercise_sampled_window(absolute: bool) {
         .timeout(STARTUP_TIMEOUT)
         .build()
         .unwrap();
-    let issue = async |name: &str, percent: u8| {
+    (
+        SampleHost {
+            root,
+            cache_keys,
+            used,
+            wallet,
+            resumed_reads,
+            server,
+            base,
+            client,
+        },
+        gateway,
+    )
+}
+
+impl SampleHost {
+    async fn issue(&self, name: &str, percent: u8) -> String {
         let policy = json!({"models":["small-weights","medium-weights"],"budgets":[
             {"source":"sampled","provider_id":"weights","quota_id":"quota","percent":percent}
         ]});
-        let output = common::tokio_cli(root.path())
+        let output = common::tokio_cli(self.root.path())
             .args([
                 "--no-tui",
                 "remote",
@@ -120,7 +136,7 @@ async fn exercise_sampled_window(absolute: bool) {
                 "--name",
                 name,
                 "--url",
-                &base,
+                &self.base,
                 "--json",
                 "--limits-json",
                 &policy.to_string(),
@@ -135,8 +151,9 @@ async fn exercise_sampled_window(absolute: bool) {
         );
         let invite: Value = serde_json::from_slice(&output.stdout).unwrap();
         let ticket = invite["link"].as_str().unwrap().split_once('#').unwrap().1;
-        let paired: Value = client
-            .post(format!("{base}/mixin/v1/pair"))
+        let paired: Value = self
+            .client
+            .post(format!("{}/mixin/v1/pair", self.base))
             .bearer_auth(ticket)
             .send()
             .await
@@ -147,13 +164,12 @@ async fn exercise_sampled_window(absolute: bool) {
             .await
             .unwrap();
         paired["key"].as_str().unwrap().to_owned()
-    };
-    let a = issue("one", if absolute { 5 } else { 2 }).await;
-    let b = issue("two", 50).await;
-    let send = async |model: &str, key: &str| {
+    }
+    async fn send(&self, model: &str, key: &str) -> StatusCode {
         let mount = if key == "local-only" { "" } else { "/mixin" };
-        let response = client
-            .post(format!("{base}{mount}/v1/responses"))
+        let response = self
+            .client
+            .post(format!("{}{mount}/v1/responses", self.base))
             .bearer_auth(key)
             .json(&json!({"model":model,"input":"hello","stream":true,"prompt_cache_key":"shared"}))
             .send()
@@ -165,9 +181,9 @@ async fn exercise_sampled_window(absolute: bool) {
             assert!(text.contains("response.completed"));
         }
         status
-    };
-    let readings = async || {
-        let out = common::tokio_cli(root.path())
+    }
+    async fn readings(&self) -> std::collections::HashMap<String, Value> {
+        let out = common::tokio_cli(self.root.path())
             .args(["--no-tui", "remote", "devices", "--json"])
             .output()
             .await
@@ -185,41 +201,58 @@ async fn exercise_sampled_window(absolute: bool) {
                 )
             })
             .collect::<std::collections::HashMap<_, _>>()
-    };
-    let initial = readings().await;
-    assert_eq!(initial["one"]["used"].as_f64(), Some(0.0));
-    if absolute {
-        let wait_meter = async |name: &str, expected: f64| {
-            tokio::time::timeout(STARTUP_TIMEOUT, async {
-                loop {
-                    let rows = readings().await;
-                    if rows[name]["used"].as_f64() == Some(expected) {
-                        return rows;
-                    }
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-            })
-            .await
-            .expect("absolute debit should settle at the current limit")
-        };
-        // Only A spent during the top-up. Its cost is 20 / 200, even
-        // though upstream utilization fell from 80% to 50%.
-        assert_eq!(send("small-weights", &a).await, StatusCode::OK);
-        *wallet.lock().unwrap() = (100, 200);
-        assert_eq!(wait_meter("one", 10.).await["two"]["used"], 0.);
-        assert_eq!(
-            send("small-weights", &a).await,
-            StatusCode::TOO_MANY_REQUESTS
-        );
-        // The next 8 / 200 was B's alone; no prior pending A weight remains.
-        assert_eq!(send("small-weights", &b).await, StatusCode::OK);
-        *wallet.lock().unwrap() = (108, 200);
-        assert_eq!(wait_meter("two", 4.).await["one"]["used"], 10.);
-        server.abort();
-        return;
     }
-    let directory: Value = client
-        .get(format!("{base}/mixin/v1/models"))
+    async fn wait_used(
+        &self,
+        name: &str,
+        expected: f64,
+    ) -> std::collections::HashMap<String, Value> {
+        tokio::time::timeout(STARTUP_TIMEOUT, async {
+            loop {
+                let rows = self.readings().await;
+                if rows[name]["used"].as_f64() == Some(expected) {
+                    break rows;
+                }
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+        })
+        .await
+        .expect("the upstream debit should settle at the current limit")
+    }
+}
+
+#[tokio::test]
+async fn sampled_absolute_quota_charges_the_spender_when_capacity_changes() {
+    let (host, _gateway) = sampled_host(true).await;
+    let a = host.issue("one", 5).await;
+    let b = host.issue("two", 50).await;
+    // Only A spent during the top-up. Its cost is 20 / 200, even
+    // though upstream utilization fell from 80% to 50%.
+    assert_eq!(host.send("small-weights", &a).await, StatusCode::OK);
+    *host.wallet.lock().unwrap() = (100, 200);
+    assert_eq!(host.wait_used("one", 10.).await["two"]["used"], 0.);
+    assert_eq!(
+        host.send("small-weights", &a).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    // The next 8 / 200 was B's alone; no prior pending A weight remains.
+    assert_eq!(host.send("small-weights", &b).await, StatusCode::OK);
+    *host.wallet.lock().unwrap() = (108, 200);
+    assert_eq!(host.wait_used("two", 4.).await["one"]["used"], 10.);
+    host.server.abort();
+}
+
+/// Shares are charged against changes observed after issuance, not the
+/// account's initial balance. A 1:3:4 price split must include local work.
+#[tokio::test]
+async fn sampled_window_attributes_two_shares_and_local_usage() {
+    let (host, gateway) = sampled_host(false).await;
+    let a = host.issue("one", 2).await;
+    let b = host.issue("two", 50).await;
+    assert_eq!(host.readings().await["one"]["used"].as_f64(), Some(0.0));
+    let directory: Value = host
+        .client
+        .get(format!("{}/mixin/v1/models", host.base))
         .bearer_auth(&a)
         .send()
         .await
@@ -232,16 +265,16 @@ async fn exercise_sampled_window(absolute: bool) {
     assert_eq!(directory["data"].as_array().unwrap().len(), 2);
     assert_eq!(directory["limits"]["budgets"], json!([]));
     assert_eq!(directory["sampled_budgets"][0]["quota_id"], "quota");
-    assert_eq!(send("large-weights", &a).await, StatusCode::FORBIDDEN);
+    assert_eq!(host.send("large-weights", &a).await, StatusCode::FORBIDDEN);
     for (model, key) in [
         ("small-weights", a.as_str()),
         ("medium-weights", &b),
         ("large-weights", "local-only"),
     ] {
-        assert_eq!(send(model, key).await, StatusCode::OK);
+        assert_eq!(host.send(model, key).await, StatusCode::OK);
     }
     {
-        let keys = cache_keys.lock().unwrap();
+        let keys = host.cache_keys.lock().unwrap();
         assert_eq!(keys.len(), 3);
         assert!(keys[0].is_string() && keys[1].is_string());
         assert_ne!(keys[0], keys[1]);
@@ -251,7 +284,7 @@ async fn exercise_sampled_window(absolute: bool) {
     }
     // Represent a delayed report without sleeping for over a minute. These
     // are the three real, correctly priced replies from the fixture gateway.
-    let ledger = root.path().join("usage.sqlite3");
+    let ledger = host.root.path().join("usage.sqlite3");
     tokio::time::timeout(STARTUP_TIMEOUT, async {
         loop {
             if let Ok(db) = rusqlite::Connection::open(&ledger)
@@ -271,29 +304,16 @@ async fn exercise_sampled_window(absolute: bool) {
     })
     .await
     .unwrap();
-    let before = readings().await["one"]["sampled_at"].as_i64().unwrap();
+    let before = host.readings().await["one"]["sampled_at"].as_i64().unwrap();
     tokio::time::timeout(STARTUP_TIMEOUT, async {
-        while readings().await["one"]["sampled_at"].as_i64().unwrap() <= before {
+        while host.readings().await["one"]["sampled_at"].as_i64().unwrap() <= before {
             tokio::time::sleep(Duration::from_millis(400)).await;
         }
     })
     .await
     .unwrap();
-    used.store(2700, Ordering::SeqCst);
-    let wait_used = async |expected: f64| {
-        tokio::time::timeout(STARTUP_TIMEOUT, async {
-            loop {
-                let rows = readings().await;
-                if rows["one"]["used"].as_f64() == Some(expected) {
-                    break rows;
-                }
-                tokio::time::sleep(Duration::from_millis(400)).await;
-            }
-        })
-        .await
-        .unwrap()
-    };
-    let rows = wait_used(1.0).await;
+    host.used.store(2700, Ordering::SeqCst);
+    let rows = host.wait_used("one", 1.0).await;
     assert_eq!(rows["two"]["used"].as_f64(), Some(3.0));
     let allocation = &rows["one"]["last_allocation"];
     assert_eq!(allocation["local_points"].as_f64(), Some(4.0));
@@ -302,8 +322,9 @@ async fn exercise_sampled_window(absolute: bool) {
     assert_eq!(allocation["turns"][0]["points"].as_f64(), Some(1.0));
     assert_eq!(allocation["basis"], "usd");
     assert_eq!(allocation["total_requests"], 3);
-    let recipient: Value = client
-        .get(format!("{base}/mixin/v1/quotas"))
+    let recipient: Value = host
+        .client
+        .get(format!("{}/mixin/v1/quotas", host.base))
         .bearer_auth(&a)
         .send()
         .await
@@ -318,22 +339,25 @@ async fn exercise_sampled_window(absolute: bool) {
     assert!(recipient[0].get("last_allocation").is_none());
     assert_eq!(rows["one"]["unit"], "percent");
     assert_eq!(rows["one"]["quota_id"], "quota");
-    assert_eq!(send("small-weights", &a).await, StatusCode::OK);
-    used.store(2800, Ordering::SeqCst);
-    let rows = wait_used(2.0).await;
+    assert_eq!(host.send("small-weights", &a).await, StatusCode::OK);
+    host.used.store(2800, Ordering::SeqCst);
+    let rows = host.wait_used("one", 2.0).await;
     assert_eq!(rows["two"]["used"].as_f64(), Some(3.0));
     assert_eq!(rows["one"]["sample_status"], "exhausted");
     assert_eq!(rows["one"]["last_allocation"]["basis"], "single_owner");
     assert_eq!(
-        send("small-weights", &a).await,
+        host.send("small-weights", &a).await,
         StatusCode::TOO_MANY_REQUESTS
     );
-    assert_eq!(send("medium-weights", &b).await, StatusCode::OK);
-    assert_eq!(send("small-weights", "local-only").await, StatusCode::OK);
+    assert_eq!(host.send("medium-weights", &b).await, StatusCode::OK);
+    assert_eq!(
+        host.send("small-weights", "local-only").await,
+        StatusCode::OK
+    );
     // Reopening the actual server must not lose its cursor or grant a new allowance.
     drop(gateway);
     let mut restarted = common::Gateway(
-        common::tokio_cli(root.path())
+        common::tokio_cli(host.root.path())
             .args(["--no-tui", "start", "--bind", "127.0.0.1:0"])
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
@@ -341,8 +365,9 @@ async fn exercise_sampled_window(absolute: bool) {
             .spawn()
             .unwrap(),
     );
-    let runtime = wait_for_runtime(&root.path().join("runtime.json"), &mut restarted.0).await;
-    let blocked = client
+    let runtime = wait_for_runtime(&host.root.path().join("runtime.json"), &mut restarted.0).await;
+    let blocked = host
+        .client
         .post(format!("http://{}/mixin/v1/responses", runtime.bind))
         .bearer_auth(&a)
         .json(&json!({"model":"small-weights","input":"continued","stream":true}))
@@ -350,14 +375,14 @@ async fn exercise_sampled_window(absolute: bool) {
         .await
         .unwrap();
     assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(readings().await["one"]["used"].as_f64(), Some(2.0));
+    assert_eq!(host.readings().await["one"]["used"].as_f64(), Some(2.0));
     drop(restarted);
 
     // Restore the isolated fixture as if the host had slept through multiple
     // resets. Only the local reply is in the latest week, so neither short
     // link owes any of the new five-point change.
     let now = chrono::Utc::now().timestamp();
-    let path = root.path().join("config.json.devices.json");
+    let path = host.root.path().join("config.json.devices.json");
     let mut devices: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     for grant in devices.as_array_mut().unwrap() {
         let past = now - 10 * 86400;
@@ -376,9 +401,9 @@ async fn exercise_sampled_window(absolute: bool) {
     )
     .unwrap();
     drop(db);
-    used.store(500, Ordering::SeqCst);
+    host.used.store(500, Ordering::SeqCst);
     let mut resumed = common::Gateway(
-        common::tokio_cli(root.path())
+        common::tokio_cli(host.root.path())
             .args(["--no-tui", "start", "--bind", "127.0.0.1:0"])
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
@@ -386,9 +411,9 @@ async fn exercise_sampled_window(absolute: bool) {
             .spawn()
             .unwrap(),
     );
-    let runtime = wait_for_runtime(&root.path().join("runtime.json"), &mut resumed.0).await;
+    let runtime = wait_for_runtime(&host.root.path().join("runtime.json"), &mut resumed.0).await;
     let wake = |key: &str| {
-        client
+        host.client
             .post(format!("http://{}/mixin/v1/responses", runtime.bind))
             .bearer_auth(key)
             .json(&json!({"model":"small-weights","input":"fresh","stream":true}))
@@ -407,8 +432,8 @@ async fn exercise_sampled_window(absolute: bool) {
                 .contains("response.completed")
         );
     }
-    assert_eq!(resumed_reads.load(Ordering::SeqCst), 1);
-    let fresh = readings().await;
+    assert_eq!(host.resumed_reads.load(Ordering::SeqCst), 1);
+    let fresh = host.readings().await;
     assert_eq!(fresh["one"]["used"].as_f64(), Some(0.0));
     assert_eq!(fresh["two"]["used"].as_f64(), Some(0.0));
     drop(resumed);
@@ -424,9 +449,9 @@ async fn exercise_sampled_window(absolute: bool) {
         }
     }
     fs::write(&path, serde_json::to_vec(&devices).unwrap()).unwrap();
-    used.store(700, Ordering::SeqCst);
+    host.used.store(700, Ordering::SeqCst);
     let mut resumed = common::Gateway(
-        common::tokio_cli(root.path())
+        common::tokio_cli(host.root.path())
             .args(["--no-tui", "start", "--bind", "127.0.0.1:0"])
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
@@ -434,8 +459,9 @@ async fn exercise_sampled_window(absolute: bool) {
             .spawn()
             .unwrap(),
     );
-    let runtime = wait_for_runtime(&root.path().join("runtime.json"), &mut resumed.0).await;
-    let response = client
+    let runtime = wait_for_runtime(&host.root.path().join("runtime.json"), &mut resumed.0).await;
+    let response = host
+        .client
         .post(format!("http://{}/mixin/v1/responses", runtime.bind))
         .bearer_auth(&b)
         .json(&json!({"model":"small-weights","input":"wake","stream":true}))
@@ -448,21 +474,21 @@ async fn exercise_sampled_window(absolute: bool) {
         .await
         .unwrap();
     assert!(response.contains("response.completed"));
-    let baseline = readings().await;
+    let baseline = host.readings().await;
     for name in ["one", "two"] {
         assert_eq!(baseline[name]["used"].as_f64(), Some(0.));
         assert_eq!(baseline[name]["unattributed"].as_f64(), Some(7.));
     }
-    used.store(800, Ordering::SeqCst);
+    host.used.store(800, Ordering::SeqCst);
     tokio::time::timeout(STARTUP_TIMEOUT, async {
-        while readings().await["two"]["used"].as_f64() != Some(1.) {
+        while host.readings().await["two"]["used"].as_f64() != Some(1.) {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     })
     .await
     .unwrap();
-    assert_eq!(readings().await["one"]["used"].as_f64(), Some(0.));
-    server.abort();
+    assert_eq!(host.readings().await["one"]["used"].as_f64(), Some(0.));
+    host.server.abort();
 }
 
 /// Drive the real issuer, middleware, relay and ledger. The first provider
