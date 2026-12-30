@@ -33,8 +33,12 @@ async fn keys(root: &Path, args: &[&str]) -> Value {
 }
 
 async fn start_gateway(root: &Path) -> (common::Gateway, String) {
+    launch(root, common::tokio_cli(root)).await
+}
+
+async fn launch(root: &Path, mut command: tokio::process::Command) -> (common::Gateway, String) {
     let mut gateway = common::Gateway(
-        common::tokio_cli(root)
+        command
             .args(["--no-tui", "start", "--bind", "127.0.0.1:0"])
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
@@ -186,6 +190,194 @@ async fn stream_turn(
     completed["response"].clone()
 }
 
+#[tokio::test]
+async fn installed_cli_upgrades_legacy_context_once_for_the_original_key() {
+    exercise_context_upgrade(false).await;
+}
+
+#[tokio::test]
+async fn pre_upgrade_revocation_does_not_transfer_context_to_the_remaining_key() {
+    exercise_context_upgrade(true).await;
+}
+
+async fn exercise_context_upgrade(revoke_before_upgrade: bool) {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let config = root.join("config.json");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    configure_provider(&config, listener.local_addr().unwrap());
+    let mut stored = load_stored_config_from_path(&config).unwrap().unwrap();
+    stored.context.enabled = true;
+    save_stored_config_to_path(&config, &stored).unwrap();
+    let key = keys(root, &["create", "--name", "existing"]).await;
+    let owner = key["key"].as_str().unwrap();
+    let remaining = if revoke_before_upgrade {
+        Some(keys(root, &["create", "--name", "remaining"]).await)
+    } else {
+        None
+    };
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let observed = requests.clone();
+    let vendor = Router::new().route("/v1/responses", post(move |Json(body): Json<Value>| {
+        let n = {
+            let mut seen = observed.lock().unwrap();
+            seen.push(body);
+            seen.len()
+        };
+        async move {
+            let response = json!({"id":format!("resp_upgrade_{n}"),"object":"response",
+                "status":"completed","model":"sample","output":[{
+                    "type":"message","id":format!("msg_upgrade_{n}"),"role":"assistant",
+                    "status":"completed","content":[{"type":"output_text","text":format!("reply-{n}")}]
+                }]});
+            let event = json!({"type":"response.completed","response":response});
+            ([(header::CONTENT_TYPE, "text/event-stream")],format!("data: {event}\n\n"))
+        }
+    }));
+    let upstream_task = tokio::spawn(async move { axum::serve(listener, vendor).await.unwrap() });
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(STARTUP_TIMEOUT)
+        .build()
+        .unwrap();
+    seed_pre_grant_archive(root, owner, &client).await;
+    if let Some(remaining) = remaining {
+        let id = key["id"].as_str().unwrap();
+        assert_eq!(keys(root, &["revoke", id]).await["revoked"], id);
+        let (_gateway, base) = start_gateway(root).await;
+        let denied = http_turn(
+            &client,
+            &base,
+            remaining["key"].as_str().unwrap(),
+            THREAD,
+            &upgrade_request(3),
+        )
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(denied.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(requests.lock().unwrap().len(), 2);
+        return upstream_task.abort();
+    }
+    check_upgraded_gateway(root, owner, client).await;
+    let seen = requests.lock().unwrap();
+    assert_eq!(seen.len(), 4);
+    for (offset, body) in seen.iter().enumerate().skip(2) {
+        assert!(body.get("previous_response_id").is_none());
+        let actual = body["input"].to_string();
+        for n in 1..=offset {
+            assert_eq!(
+                actual.matches(&format!("question-{n}")).count(),
+                1,
+                "{actual}"
+            );
+            assert_eq!(actual.matches(&format!("reply-{n}")).count(), 1, "{actual}");
+        }
+    }
+    upstream_task.abort();
+}
+
+fn upgrade_request(n: usize) -> Value {
+    let mut body = json!({"model":MODEL,"stream":true,"input":[{
+        "type":"message","role":"user","content":[{"type":"input_text","text":format!("question-{n}")}]
+    }]});
+    if n > 1 {
+        body["previous_response_id"] = json!(format!("resp_upgrade_{}", n - 1));
+    }
+    body
+}
+
+async fn seed_pre_grant_archive(root: &Path, owner: &str, client: &reqwest::Client) {
+    // For a cross-version run point this at the CLI built from pre-grant main.
+    // With only one binary, retain the same real archive in its earlier schema.
+    let old = std::env::var_os("MIXIN_TEST_PRE_GRANT_CLI");
+    let command = old.as_ref().map_or_else(
+        || common::tokio_cli(root),
+        |binary| common::tokio_cli_from(root, binary),
+    );
+    let (mut previous, base) = launch(root, command).await;
+    // Older filesystems lack birth timestamps. Keep the first Context
+    // message strictly after the whole second when the bind was saved.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    for n in 1..=2 {
+        let result = http_turn(client, &base, owner, THREAD, &upgrade_request(n))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            result.status(),
+            StatusCode::OK,
+            "old turn {n}: {}",
+            result.text().await.unwrap()
+        );
+        assert!(
+            result
+                .text()
+                .await
+                .unwrap()
+                .contains(&format!("resp_upgrade_{n}"))
+        );
+    }
+    previous.0.kill().await.unwrap();
+    if old.is_none() {
+        let db = Connection::open(root.join("context.db")).unwrap();
+        db.execute_batch(
+            "ALTER TABLE responses DROP COLUMN legacy_grant;
+            DELETE FROM maintenance WHERE name='gateway-grant-cutover';",
+        )
+        .unwrap();
+        fs::remove_dir_all(root.join("config.json").with_added_extension("history")).unwrap();
+    }
+}
+
+async fn check_upgraded_gateway(root: &Path, owner: &str, client: reqwest::Client) {
+    let (mut upgraded, base) = start_gateway(root).await;
+    for (thread, id) in [
+        ("another-thread", "resp_upgrade_2"),
+        (THREAD, "resp_unknown"),
+    ] {
+        let mut body = upgrade_request(3);
+        body["previous_response_id"] = json!(id);
+        let denied = http_turn(&client, &base, owner, thread, &body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::BAD_REQUEST);
+    }
+    let result = http_turn(&client, &base, owner, THREAD, &upgrade_request(3))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        result.status(),
+        StatusCode::OK,
+        "upgrade: {}",
+        result.text().await.unwrap()
+    );
+    assert!(result.text().await.unwrap().contains("resp_upgrade_3"));
+    upgraded.0.kill().await.unwrap();
+    let other = keys(root, &["create", "--name", "new"]).await;
+    let (_reopened, base) = start_gateway(root).await;
+    for n in [3, 4] {
+        let denied = http_turn(
+            &client,
+            &base,
+            other["key"].as_str().unwrap(),
+            THREAD,
+            &upgrade_request(n),
+        )
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(denied.status(), StatusCode::BAD_REQUEST);
+    }
+    let result = http_turn(&client, &base, owner, THREAD, &upgrade_request(4))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(result.status(), StatusCode::OK);
+    assert!(result.text().await.unwrap().contains("resp_upgrade_4"));
+}
 #[tokio::test]
 async fn gateway_response_history_resumes_across_http_and_websocket() {
     const EMPTY_OUTPUT: &str = "finish without output";

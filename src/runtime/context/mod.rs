@@ -21,6 +21,21 @@ pub use types::{
 
 pub const DATABASE_ENV: &str = "CODEX_MIXIN_CONTEXT_DB";
 
+/// Capture the installed key set before listener startup rewrites the bind
+/// address or syncs client credentials. New databases have no legacy rows.
+pub fn upgrade_gateway_archive() -> Result<()> {
+    let archive = database_path()?;
+    if archive.try_exists()? {
+        let grant = crate::config::devices::history::legacy_key(&archive)?;
+        store::Store::open(&archive)?.bind_legacy_gateway(
+            grant
+                .as_ref()
+                .map(|(owner, since)| (owner.as_str(), *since)),
+        )?;
+    }
+    Ok(())
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("ambiguous response id. Resend the full conversation without previous_response_id")]
 pub(crate) struct AmbiguousResponseId;

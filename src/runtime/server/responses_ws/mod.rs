@@ -196,7 +196,11 @@ async fn handle_responses_ws_request(
                     .as_ref()
                     .is_some_and(|s| s.response_id == id)
         });
-        if !live && let Err(error) = anchor.restore(&mut body, model).await {
+        if !live
+            && let Err(error) = anchor
+                .restore(context.state, context.headers, &mut body, model)
+                .await
+        {
             send_responses_ws_failure(
                 context.client_sender,
                 None,

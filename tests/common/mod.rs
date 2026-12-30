@@ -66,7 +66,12 @@ pub fn cli(root: &Path) -> Command {
 
 /// Isolated tokio command for the binary.
 pub fn tokio_cli(root: &Path) -> tokio::process::Command {
-    let mut command = tokio::process::Command::new(BINARY);
+    tokio_cli_from(root, BINARY)
+}
+
+/// Upgrade tests must isolate both versions of the executable identically.
+pub fn tokio_cli_from(root: &Path, binary: impl AsRef<std::ffi::OsStr>) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(binary);
     isolate(command.as_std_mut(), root);
     command
 }
