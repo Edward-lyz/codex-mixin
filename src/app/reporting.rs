@@ -289,10 +289,12 @@ pub fn validate_session_id(session_id: &str) -> anyhow::Result<()> {
         !session_id.is_empty(),
         "DUCX report hook is missing session_id"
     );
+    // OpenCode session ids use `ses_<base62>` (e.g. `ses_d8773000dffeB0LdXQI3aDV5A0`),
+    // so `_` is allowed alongside `-`; separators and control characters stay rejected.
     anyhow::ensure!(
         session_id
             .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'),
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'),
         "DUCX report hook session_id contains unsupported characters"
     );
     Ok(())

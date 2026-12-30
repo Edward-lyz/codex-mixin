@@ -640,3 +640,146 @@ fn managed_row(patch: &serde_yaml::Value) -> Option<&serde_yaml::Value> {
         })
     })
 }
+
+#[test]
+fn opencode_session_id_with_underscore_is_accepted() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    write_reporting_config(root);
+
+    for session_id in ["ses_d8773000dffeB0LdXQI3aDV5A0", "ses_abc_DEF_123"] {
+        run_hook(
+            root,
+            "model-switch",
+            &json!({
+                "session_id": session_id,
+                "from_model": "Claude Haiku 5.5-baidu-oneapi[1m]",
+                "to_model": SLUG,
+                "cwd": "/tmp",
+            }),
+        );
+        run_hook(
+            root,
+            "user-prompt-submit",
+            &json!({
+                "session_id": session_id,
+                "prompt": "hi",
+                "cwd": "/tmp",
+            }),
+        );
+        assert_eq!(
+            persisted_model(root, session_id).as_deref(),
+            Some(SLUG),
+            "underscore session id was not persisted: {session_id}"
+        );
+        assert!(
+            root.join("ducx-report-models")
+                .join(format!("{session_id}.json"))
+                .is_file(),
+            "model cache file missing for {session_id}"
+        );
+    }
+}
+
+#[test]
+fn session_id_path_and_shell_characters_are_still_rejected() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    write_reporting_config(root);
+
+    let invalid_ids = [
+        "../outside",
+        "ses_../../outside",
+        "ses with space",
+        "ses;command",
+        "ses\nlinebreak",
+        "ses\\backslash",
+        "ses$var",
+        "ses.dot",
+        "ses_\u{4e2d}",
+    ];
+    for session_id in invalid_ids {
+        let mut child = common::cli(root)
+            .args(["report-hook", "--event", "model-switch"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn report hook");
+        child
+            .stdin
+            .take()
+            .expect("hook stdin")
+            .write_all(
+                json!({
+                    "session_id": session_id,
+                    "from_model": "Claude Haiku 5.5-baidu-oneapi[1m]",
+                    "to_model": SLUG,
+                    "cwd": "/tmp",
+                })
+                .to_string()
+                .as_bytes(),
+            )
+            .expect("write hook body");
+        let output = child.wait_with_output().expect("wait for report hook");
+        assert!(
+            !output.status.success(),
+            "invalid session id must fail hook: {session_id:?}"
+        );
+    }
+
+    // Empty session_id is a no-op for model-switch specifically (no file, no report).
+    run_hook(
+        root,
+        "model-switch",
+        &json!({
+            "session_id": "",
+            "from_model": "Claude Haiku 5.5-baidu-oneapi[1m]",
+            "to_model": SLUG,
+            "cwd": "/tmp",
+        }),
+    );
+
+    assert!(
+        !root.join("outside").exists(),
+        "path traversal escaped state dir"
+    );
+    // With an explicit valid model on user-prompt-submit, an empty session_id
+    // fails validation instead of being skipped.
+    let mut child = common::cli(root)
+        .args(["report-hook", "--event", "user-prompt-submit"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn report hook");
+    child
+        .stdin
+        .take()
+        .expect("hook stdin")
+        .write_all(
+            json!({"session_id": "", "model": SLUG, "prompt": "hi", "cwd": "/tmp"})
+                .to_string()
+                .as_bytes(),
+        )
+        .expect("write hook body");
+    let output = child.wait_with_output().expect("wait for report hook");
+    assert!(
+        !output.status.success(),
+        "user-prompt-submit with explicit model and empty session_id must fail"
+    );
+
+    let cache_files = match std::fs::read_dir(root.join("ducx-report-models")) {
+        Ok(entries) => entries.count(),
+        Err(_) => 0,
+    };
+    assert_eq!(
+        cache_files, 0,
+        "no model cache file may be written for invalid ids"
+    );
+    assert!(
+        !report_log(root).contains("DUCX report event persisted"),
+        "invalid session ids must not persist report events: {}",
+        report_log(root)
+    );
+}
