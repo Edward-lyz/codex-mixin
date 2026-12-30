@@ -4,7 +4,8 @@ use std::process::{Command, Output};
 use anyhow::{Context, bail};
 
 use super::definition::{
-    render_systemd_unit, systemd_active_state, systemd_enabled_state, systemd_unit_name,
+    render_systemd_unit, systemd_active_state, systemd_enabled_state, systemd_matches_profile,
+    systemd_unit_name,
 };
 use super::{StartupServiceSpec, StartupServiceStatus};
 
@@ -68,6 +69,35 @@ pub(super) fn status(spec: &StartupServiceSpec<'_>) -> anyhow::Result<StartupSer
         current: enabled && content == render_systemd_unit(spec)?,
         loaded,
     })
+}
+
+pub(super) fn matches_gateway(
+    spec: &StartupServiceSpec<'_>,
+    pid: Option<u32>,
+) -> anyhow::Result<bool> {
+    let content = match std::fs::read_to_string(unit_path()?) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    if !systemd_matches_profile(&content, spec)? || !state("is-enabled", systemd_enabled_state)? {
+        return Ok(false);
+    }
+    let Some(pid) = pid else {
+        return Ok(true);
+    };
+    let output = systemctl(&[
+        "show",
+        &systemd_unit_name()?,
+        "--property=MainPID",
+        "--value",
+    ])?;
+    Ok(output.status.success()
+        && String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse::<u32>()
+            .ok()
+            == Some(pid))
 }
 
 pub(super) fn install(spec: &StartupServiceSpec<'_>) -> anyhow::Result<()> {

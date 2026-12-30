@@ -55,6 +55,8 @@ pub(crate) fn start_daemon(
     config: &GatewayConfig,
     quiet: bool,
 ) -> anyhow::Result<()> {
+    let _control = super::handoff::controller()?;
+    super::handoff::cancel()?;
     start_from_records(read_records()?, bind, log_file, config, quiet)
 }
 
@@ -283,6 +285,8 @@ pub(crate) async fn restart(
     quiet: bool,
 ) -> anyhow::Result<()> {
     super::blocking(move || {
+        let _control = super::handoff::controller()?;
+        super::handoff::cancel()?;
         stop_with_output(read_records()?, false, quiet)?;
         // The stop may overlap another start. Let the new child compete for
         // ownership without treating the winner as another replacement target.

@@ -423,13 +423,6 @@ pub(crate) fn gateway_summary(
             running,
         );
     }
-    if status.legacy_update() {
-        return (
-            tr!("panel.legacy_update"),
-            tr!("panel.legacy_update_detail"),
-            running,
-        );
-    }
     let degraded = status.degraded_providers();
     let title: SharedString = if running && degraded > 0 {
         t!("panel.running_with_issues", count = degraded).into()

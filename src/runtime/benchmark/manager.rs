@@ -67,7 +67,7 @@ impl ModelBenchmarkManager {
         timeout: Duration,
         target_output_tokens: u64,
         gateway: Arc<crate::gateway::GatewayExecutor>,
-        admission: impl Send + 'static,
+        activity: impl Send + 'static,
     ) -> anyhow::Result<ModelBenchmarkSnapshot> {
         if timeout.is_zero() || timeout > Duration::from_secs(300) {
             anyhow::bail!("model benchmark timeout must be between 1 and 300 seconds");
@@ -125,9 +125,8 @@ impl ModelBenchmarkManager {
         let manager = self.clone();
         let task_snapshot = snapshot.clone();
         tokio::spawn(async move {
-            // The 202 has already returned. Keep this accepted job admitted through
-            // the final persisted result (including any error).
-            let _admission = admission;
+            // Include background benchmarks in the pre-install idle-window policy.
+            let _activity = activity;
             let _running_reset = RunningReset(Arc::clone(&manager.running));
             if let Err(error) = manager
                 .run(

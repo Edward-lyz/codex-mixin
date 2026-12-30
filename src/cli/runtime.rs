@@ -110,10 +110,6 @@ pub(super) struct RuntimeMetadata {
     pub(super) started_at: u64,
     #[serde(default)]
     pub(super) version: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) update_nonce: Option<String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(super) supervised: bool,
     #[serde(default)]
     pub(super) config_fingerprint: Option<u64>,
 }
@@ -324,19 +320,21 @@ impl Drop for RuntimeMetadataGuard {
     }
 }
 
-/// A forced exit can leave records. Under both lifetime locks, remove only
-/// the generation this update retired; PID reuse alone is not authorization.
-pub(super) fn vacated_update(pid: u32, born: u64, nonce: &str) -> anyhow::Result<bool> {
+/// A stop can leave records; clear only the exact generation recorded for the update
+/// after both listener ownership locks have been released.
+pub(super) fn vacated_update(pid: u32, born: u64, bind: SocketAddr) -> anyhow::Result<bool> {
     let Some(_locks) = try_lock_records()? else {
         return Ok(false);
     };
     let current = read_records()?;
-    if current.runtime.as_ref().is_some_and(|r| {
-        r.pid != pid || r.started_at != born || r.update_nonce.as_deref() != Some(nonce)
-    }) || current
-        .daemon
+    if current
+        .runtime
         .as_ref()
-        .is_some_and(|d| d.pid != pid || d.started_at != born)
+        .is_some_and(|r| r.pid != pid || r.started_at != born || r.bind != bind)
+        || current
+            .daemon
+            .as_ref()
+            .is_some_and(|d| d.pid != pid || d.started_at != born || d.bind != bind)
     {
         return Ok(false);
     }

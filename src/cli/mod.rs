@@ -650,9 +650,9 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             }
         },
         Command::Service { command } => match command {
-            ServiceCommand::Ensure { json, if_idle } => {
-                if if_idle {
-                    service::ensure_ready_if_idle().await?;
+            ServiceCommand::Ensure { json, after_update } => {
+                if after_update {
+                    service::restart_after_update().await?;
                 } else {
                     service::ensure_ready().await?;
                 }

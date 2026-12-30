@@ -1,6 +1,6 @@
 use super::*;
 
-const HANDOFF: &[&str] = &["service", "ensure", "--if-idle", "--json"];
+const HANDOFF: &[&str] = &["service", "ensure", "--after-update", "--json"];
 
 async fn handoff(root: &std::path::Path) -> Value {
     let report = daemon_control(root, HANDOFF).await;
@@ -48,7 +48,7 @@ fn report_version(root: &std::path::Path, version: &str) -> Value {
 }
 
 #[tokio::test]
-async fn finished_turn_allows_desktop_upgrade_without_restarting_an_active_gateway() {
+async fn desktop_update_restarts_even_with_active_request_and_keeps_the_endpoint() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
     write_local_gateway_config(root);
@@ -99,22 +99,15 @@ async fn finished_turn_allows_desktop_upgrade_without_restarting_an_active_gatew
     tokio::time::timeout(STARTUP_TIMEOUT, upstream.blocked.notified())
         .await
         .unwrap();
-    let busy = handoff(root).await;
-    assert_eq!(busy["pid"], old["pid"]);
-    assert_eq!(busy["activity"]["active_requests"], 1);
-
-    upstream.release.notify_one();
-    let body = reply
-        .await
-        .unwrap()
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
-    assert!(body.contains("response.completed"), "{body}");
     let upgraded = handoff(root).await;
+    // Updating explicitly authorizes interruption. The blocked upstream was
+    // never released; the old in-flight turn cannot have completed normally.
+    if let Ok(Ok(response)) = reply.await
+        && let Ok(body) = response.text().await
+    {
+        assert!(!body.contains("response.completed"), "{body}");
+    }
+    upstream.release.notify_one();
     assert_eq!(
         upgraded["gateway_version"],
         env!("CARGO_PKG_VERSION"),
@@ -180,8 +173,7 @@ async fn desktop_upgrade_leaves_an_independent_foreground_gateway_in_place() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn manager_upgrade_gates_late_http_and_ws_turns_preserves_other_profiles_and_retries_unless_stopped()
- {
+fn manager_upgrade_restarts_once_preserves_other_profiles_and_retries_unless_stopped() {
     let directory = tempfile::tempdir().unwrap();
     let cli = common::cli(directory.path());
     let mut harness = std::process::Command::new("python3");

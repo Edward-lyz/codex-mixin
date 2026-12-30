@@ -188,6 +188,16 @@ pub(super) fn launchd_program(
     plist: &serde_json::Value,
     spec: &StartupServiceSpec<'_>,
 ) -> anyhow::Result<Option<String>> {
+    launchd_matching_program(plist, spec, false)
+}
+
+// The old released definition had no supervised-child marker. Its arguments,
+// configuration and other settings still identify the same startup service.
+pub(super) fn launchd_matching_program(
+    plist: &serde_json::Value,
+    spec: &StartupServiceSpec<'_>,
+    allow_legacy: bool,
+) -> anyhow::Result<Option<String>> {
     let [_, start, log_flag, log_file] = gateway_arguments(spec)?;
     let Some([program, rest @ ..]) = plist["ProgramArguments"].as_array().map(Vec::as_slice) else {
         return Ok(None);
@@ -197,13 +207,15 @@ pub(super) fn launchd_program(
             .iter()
             .zip([start, log_flag, log_file])
             .all(|(actual, expected)| actual.as_str() == Some(expected));
-    let environment_matches = gateway_environment(spec)?
-        .iter()
-        .all(|(name, value)| plist["EnvironmentVariables"][name].as_str() == Some(*value))
-        && (spec.saved_location.is_some()
-            || plist["EnvironmentVariables"]
-                .get("CODEX_MIXIN_SERVICE_LOCATION")
-                .is_none())
+    let environment_matches = gateway_environment(spec)?.iter().all(|(name, value)| {
+        plist["EnvironmentVariables"][name].as_str() == Some(*value)
+            || (allow_legacy
+                && *name == "CODEX_MIXIN_SUPERVISED_GATEWAY"
+                && plist["EnvironmentVariables"].get(name).is_none())
+    }) && (spec.saved_location.is_some()
+        || plist["EnvironmentVariables"]
+            .get("CODEX_MIXIN_SERVICE_LOCATION")
+            .is_none())
         && (spec.codex_home.is_some() || plist["EnvironmentVariables"].get("CODEX_HOME").is_none());
     let matches = arguments_match
         && environment_matches
@@ -262,6 +274,48 @@ WorkingDirectory=%h\n\n[Install]\nWantedBy=default.target\n"
     ))
 }
 
+pub(super) fn systemd_matches_profile(
+    content: &str,
+    spec: &StartupServiceSpec<'_>,
+) -> anyhow::Result<bool> {
+    // The installed CLI copy can differ from the new bundled executable.
+    // Compare every other byte of the known unit and require a single quoted
+    // executable argument (the manager PID will separately prove ownership).
+    let placeholder = Path::new("__mixin_update_executable__");
+    let rendered = render_systemd_unit(&StartupServiceSpec {
+        executable: placeholder,
+        ..*spec
+    })?;
+    let marker = "Environment=\"CODEX_MIXIN_SUPERVISED_GATEWAY=1\"\n";
+    let legacy = rendered.replace(marker, "");
+    Ok([rendered, legacy].iter().any(|template| {
+        let needle = "\nExecStart=\"__mixin_update_executable__\"";
+        let Some((before, after)) = template.split_once(needle) else {
+            return false;
+        };
+        let prefix = format!("{before}\nExecStart=\"");
+        let suffix = format!("\"{after}");
+        let Some(program) = content
+            .strip_prefix(&prefix)
+            .and_then(|value| value.strip_suffix(&suffix))
+        else {
+            return false;
+        };
+        // A renderer-escaped path cannot contain an unescaped quote/newline.
+        let mut escaped = false;
+        for character in program.chars() {
+            if escaped {
+                escaped = false;
+            } else if character == '\\' {
+                escaped = true;
+            } else if matches!(character, '"' | '\n' | '\r') {
+                return false;
+            }
+        }
+        !program.is_empty() && !escaped
+    }))
+}
+
 /// Interpret `systemctl --user is-active` stdout, which is a fixed
 /// machine-readable state word rather than localized prose.
 pub(super) fn systemd_active_state(stdout: &str) -> Option<bool> {
@@ -288,8 +342,18 @@ pub(super) fn systemd_enabled_state(stdout: &str) -> Option<bool> {
 /// console-subsystem CLI does not open a window at every logon. PowerShell
 /// supplies the persisted environment; UTF-16 encoding avoids shell expansion.
 pub(super) fn windows_task_arguments(spec: &StartupServiceSpec<'_>) -> anyhow::Result<String> {
+    windows_task_arguments_with_marker(spec, true)
+}
+
+pub(super) fn windows_task_arguments_with_marker(
+    spec: &StartupServiceSpec<'_>,
+    marker: bool,
+) -> anyhow::Result<String> {
     let mut script = String::from("$ErrorActionPreference = 'Stop'; ");
     for (name, value) in gateway_environment(spec)? {
+        if name == "CODEX_MIXIN_SUPERVISED_GATEWAY" && !marker {
+            continue;
+        }
         script.push_str(&format!(
             "$env:{name} = {}; ",
             crate::shell::powershell_quote(value)
@@ -331,6 +395,14 @@ pub(super) fn windows_task_is_current(
     console_host: &Path,
     spec: &StartupServiceSpec<'_>,
 ) -> anyhow::Result<bool> {
+    windows_task_matches_arguments(task, console_host, &windows_task_arguments(spec)?)
+}
+
+pub(super) fn windows_task_matches_arguments(
+    task: &WindowsTaskInfo,
+    console_host: &Path,
+    arguments: &str,
+) -> anyhow::Result<bool> {
     let console_host = utf8_path("console host", console_host)?;
     let same_user = task.user_id.eq_ignore_ascii_case(&task.current_user)
         || task
@@ -340,7 +412,7 @@ pub(super) fn windows_task_is_current(
             .is_some_and(|name| task.user_id.eq_ignore_ascii_case(name));
     Ok(task.action_count == 1
         && task.execute.eq_ignore_ascii_case(console_host)
-        && task.arguments == windows_task_arguments(spec)?
+        && task.arguments == arguments
         && task.run_level == "Limited"
         && task.logon_type == "Interactive"
         && task.logon_trigger

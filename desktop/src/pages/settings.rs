@@ -255,7 +255,7 @@ impl SettingsPage {
             (true, _, _)
                 if status
                     .as_ref()
-                    .is_some_and(|v| v.legacy_update() || v.gateway_bind_pending.is_some()) =>
+                    .is_some_and(|v| v.gateway_bind_pending.is_some()) =>
             {
                 status_detail
             }

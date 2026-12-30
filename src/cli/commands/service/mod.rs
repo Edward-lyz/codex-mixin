@@ -118,19 +118,17 @@ impl ServiceCommandLine {
 /// enabled startup at login. Also performs first-run model discovery for
 /// providers that have never been refreshed.
 pub(crate) async fn ensure_ready() -> anyhow::Result<()> {
-    ensure_gateway_ready(false).await
+    let _control = blocking(handoff::controller).await?;
+    handoff::cancel()?;
+    ensure_gateway_ready().await
 }
 
-/// Upgrade a running gateway only while it is idle. A late request or a
-/// manually stopped gateway leaves the current process state untouched.
-pub(in crate::cli) async fn ensure_ready_if_idle() -> anyhow::Result<()> {
-    ensure_gateway_ready(true).await
+/// An applied desktop update authorizes one normal managed stop/start.
+pub(in crate::cli) async fn restart_after_update() -> anyhow::Result<()> {
+    handoff::run().await
 }
 
-async fn ensure_gateway_ready(if_idle: bool) -> anyhow::Result<()> {
-    if if_idle {
-        return handoff::run().await;
-    }
+async fn ensure_gateway_ready() -> anyhow::Result<()> {
     adopt_local_logins_or_log();
     let config = GatewayConfig::from_stored_config().context("load gateway configuration")?;
     initialize_provider_models(&config).await;
@@ -215,8 +213,6 @@ pub(in crate::cli) async fn wait_for_provider() -> anyhow::Result<()> {
 /// service manager when startup at login is enabled, otherwise as a daemon.
 /// Never changes the autostart choice.
 pub(crate) async fn start_managed() -> anyhow::Result<()> {
-    let _control = blocking(handoff::controller).await?;
-    handoff::cancel()?;
     ensure_ready().await
 }
 
@@ -280,11 +276,13 @@ pub(in crate::cli) async fn restore_location(
 /// under the service manager and starts it; disabling removes the definition
 /// and keeps a previously running gateway running as a daemon.
 pub(crate) async fn set_autostart(enabled: bool) -> anyhow::Result<()> {
+    let _control = blocking(handoff::controller).await?;
+    handoff::cancel()?;
     let command = ServiceCommandLine::current()?;
     let service = command.status().await?;
     if enabled {
         if service.installed && service.current {
-            return ensure_ready().await;
+            return ensure_gateway_ready().await;
         }
         let config = GatewayConfig::from_stored_config().context("load gateway configuration")?;
         // A denied update of an idle startup job must not stop a working daemon.
@@ -411,7 +409,7 @@ async fn wait_for_gateway_ready(config: &GatewayConfig) -> anyhow::Result<()> {
 
 async fn wait_for_gateway_replacement(
     bind: SocketAddr,
-    previous: Option<&str>,
+    previous: Option<(u32, u64)>,
 ) -> anyhow::Result<()> {
     let mut last_failure = "gateway has not reported a healthy status".to_owned();
     for attempt in 0..GATEWAY_READINESS_ATTEMPTS {
@@ -421,9 +419,11 @@ async fn wait_for_gateway_replacement(
         match gateway_snapshot_at(bind).await {
             Ok(snapshot)
                 if previous.is_some_and(|old| {
-                    !snapshot.records.runtime.as_ref().is_some_and(|r| {
-                        r.bind == bind && r.update_nonce.as_deref().is_some_and(|new| old != new)
-                    })
+                    !snapshot
+                        .records
+                        .runtime
+                        .as_ref()
+                        .is_some_and(|r| r.bind == bind && (r.pid, r.started_at) != old)
                 }) =>
             {
                 last_failure = format!("waiting for the replacement listener at {}", bind);
@@ -1295,12 +1295,7 @@ pub(in crate::cli) async fn start(
         }
     });
     let pid = std::process::id();
-    let admission = handoff::PublishedLease::create(pid)
-        .inspect_err(|error| tracing::warn!(%error, "automatic update handoff unavailable"))
-        .ok();
     let runtime = RuntimeMetadata {
-        update_nonce: admission.as_ref().map(|lease| lease.nonce.clone()),
-        supervised: std::env::var_os("CODEX_MIXIN_SUPERVISED_GATEWAY").is_some_and(|v| v == "1"),
         pid,
         bind: actual_bind,
         started_at: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
@@ -1381,12 +1376,7 @@ pub(in crate::cli) async fn start(
             codex_mixin::application::provider::quota::published,
         ),
         async move |live| {
-            // A slow provider refresh cannot delay a committed, idle retirement.
-            let generation = runtime.clone();
-            tokio::select! {
-                _ = handoff::wait_for_retirement(&generation) => ServeExit::Shutdown,
-                exit = watch_runtime_config(live, config, Some((runtime, owner)), reload_receiver) => exit,
-            }
+            watch_runtime_config(live, config, Some((runtime, owner)), reload_receiver).await
         },
     )
     .await

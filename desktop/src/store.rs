@@ -348,15 +348,12 @@ impl Store {
         // A fresh desktop launch can still find the previous gateway after
         // an update, even if the background desktop process already quit.
         if self.gateway_launch_pending && status.configured && !status.is_stopped() {
-            if !status.is_running() {
-                // A missed probe is not permission to replace a busy listener.
-                return;
-            }
             match status.gateway_version.as_deref() {
                 Some(version) if is_newer(APP_VERSION, version) => {
                     self.gateway_update_after.get_or_insert_with(Instant::now);
                 }
-                Some(APP_VERSION) => {}
+                Some(APP_VERSION) if status.is_running() => {}
+                Some(APP_VERSION) => return,
                 _ => {
                     // A newer or unidentifiable listener is not our upgrade target.
                     self.gateway_launch_pending = false;
@@ -373,36 +370,41 @@ impl Store {
         self.gateway_launch_pending = false;
         if !status.configured
             || (!status.gateway_update_pending
-                && (status.is_stopped()
-                    || status.legacy_update()
-                    || status.gateway_version.as_deref() == Some(APP_VERSION)))
+                && (status.is_stopped() || status.gateway_version.as_deref() == Some(APP_VERSION)))
         {
             self.gateway_update_after = None;
             return;
         }
-        // The long idle window decides when to install an unattended GUI
-        // update. Once installed, hand off as soon as the old gateway drains.
-        let ready = status.is_running()
+        // Installation of an unattended update still requires the existing idle
+        // window. Once applied, restart the old managed gateway immediately.
+        let ready = !status.is_stopped()
             && status
                 .gateway_version
                 .as_deref()
-                .is_some_and(|v| is_newer(APP_VERSION, v))
-            && status
-                .activity
-                .as_ref()
-                .is_some_and(|a| a.handoff_ready && a.active_requests == 0);
+                .is_some_and(|v| is_newer(APP_VERSION, v));
         if Instant::now() < retry_after || !(ready || status.gateway_update_pending) {
             return;
         }
-
-        // Keep serving during the app swap, then upgrade the gateway only
-        // after a fresh status check confirms it is still idle.
         self.gateway_update_after = Some(Instant::now() + GATEWAY_UPDATE_RETRY_INTERVAL);
         let change = Change::new(
-            rust_i18n::t!("panel.start_label"),
-            ["service", "ensure", "--if-idle", "--json"],
+            rust_i18n::t!("settings.restart_label"),
+            ["service", "ensure", "--after-update", "--json"],
         );
-        self.run(change, cx).detach();
+        let attempt = self.run(change, cx);
+        let next_change = self.next_change;
+        cx.spawn(async move |this, cx| {
+            if attempt.await.is_ok() {
+                this.update(cx, |store, _cx| {
+                    // A no-op (e.g. an independent foreground gateway) also
+                    // finishes this attempt. A new user action wins.
+                    if store.next_change == next_change {
+                        store.gateway_update_after = None;
+                    }
+                })
+                .ok();
+            }
+        })
+        .detach();
     }
 
     fn start_gateway_at_launch(&self, cx: &mut Context<Self>) {

@@ -407,7 +407,7 @@ pub(super) enum ServiceCommand {
         #[arg(long)]
         json: bool,
         #[arg(long, hide = true)]
-        if_idle: bool,
+        after_update: bool,
     },
     /// Start the gateway in the background by default.
     Start {

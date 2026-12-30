@@ -55,6 +55,16 @@ pub fn startup_service_status(
     implementation::status(spec)
 }
 
+/// Verify the registered startup job belongs to this configuration and, when
+/// supplied, is supervising this exact live gateway PID. Older generated
+/// definitions are recognized for desktop version replacement.
+pub fn startup_service_matches_gateway(
+    spec: &StartupServiceSpec<'_>,
+    pid: Option<u32>,
+) -> anyhow::Result<bool> {
+    implementation::matches_gateway(spec, pid)
+}
+
 /// Write or replace the definition and register it for startup at login.
 /// Does not start the gateway.
 pub fn install_startup_service(spec: &StartupServiceSpec<'_>) -> anyhow::Result<()> {
