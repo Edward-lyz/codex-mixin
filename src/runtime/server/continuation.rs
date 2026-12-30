@@ -47,92 +47,46 @@ fn items(input: Value) -> Result<Vec<Value>, GatewayError> {
 
 fn expired() -> GatewayError {
     GatewayError::BadRequest(
-        "unknown or expired previous_response_id; resend the full input".into(),
+        "unknown or expired previous_response_id. Resend the full input without previous_response_id".into(),
     )
 }
 
 impl Anchor {
-    async fn previous(&self, id: &str, model: &str) -> Result<Option<Vec<Value>>, GatewayError> {
-        let key = format!("response:{id}");
-        let anchor = self.clone();
-        let model = model.to_owned();
-        tokio::task::spawn_blocking(move || {
-            let load =
-                |id: &str| history::get(&anchor.owner, &anchor.scope, id).map_err(|_| expired());
-            let Some(bytes) = load(&key)? else {
-                return Ok(None);
-            };
-            let record: Record = serde_json::from_slice(&bytes).map_err(|_| expired())?;
-            if record.model != model {
-                return Err(expired());
-            }
-            let mut prior = match record.source {
-                Source::Snapshot(id) => {
-                    let bytes = load(&id)?.ok_or_else(expired)?;
-                    let mut request: Value =
-                        serde_json::from_slice(&bytes).map_err(|_| expired())?;
-                    items(request["input"].take())?
-                }
-                Source::Expanded(input) => input,
-            };
-            prior.extend(record.output);
-            Ok(Some(prior))
-        })
-        .await
-        .map_err(anyhow::Error::from)?
-    }
-
-    async fn legacy_input(
-        &self,
-        state: &AppState,
-        headers: &HeaderMap,
-        body: &Value,
-        id: &str,
-    ) -> Result<Vec<Value>, GatewayError> {
-        // Only a genuine miss may consult the old archive. Device grants,
-        // anonymous sessions and damaged records cannot use this path.
-        let engine = state
-            .gateway
-            .context_engine()
-            .filter(|engine| engine.is_enabled())
-            .ok_or_else(expired)?;
-        if headers.contains_key(super::remote::DEVICE_HEADER) {
-            return Err(expired());
-        }
-        let session =
-            crate::gateway::explicit_context_session(state.gateway.as_ref(), headers, body)
-                .map_err(|_| expired())?
-                .ok_or_else(expired)?;
-        let owner = self.owner.clone();
-        let id = id.to_owned();
-        tokio::task::spawn_blocking(move || {
-            if !history::active_key(&owner).map_err(|_| expired())? {
-                return Err(expired());
-            }
-            engine
-                .legacy_input(&owner, &session, &id)
-                .map_err(|_| expired())
-        })
-        .await
-        .map_err(anyhow::Error::from)?
-    }
-
-    pub(super) async fn restore(
-        &self,
-        state: &AppState,
-        headers: &HeaderMap,
-        body: &mut Value,
-        model: &str,
-    ) -> Result<(), GatewayError> {
+    pub(super) async fn restore(&self, body: &mut Value, model: &str) -> Result<(), GatewayError> {
         if !body["previous_response_id"].is_null() {
             let previous = body["previous_response_id"]
                 .as_str()
                 .filter(|id| !id.is_empty() && id.len() <= 512)
                 .ok_or_else(expired)?;
-            let mut prior = match self.previous(previous, model).await? {
-                Some(prior) => prior,
-                None => self.legacy_input(state, headers, body, previous).await?,
-            };
+            let key = format!("response:{previous}");
+            // A generic Context archive records no per-key owner. Neither a
+            // matching thread nor the currently installed keys authorize
+            // replay. Only this grant's authenticated record can do so.
+            let anchor = self.clone();
+            let model = model.to_owned();
+            let mut prior = tokio::task::spawn_blocking(move || {
+                let load = |id: &str| {
+                    history::get(&anchor.owner, &anchor.scope, id)
+                        .map_err(|_| expired())?
+                        .ok_or_else(expired)
+                };
+                let record: Record = serde_json::from_slice(&load(&key)?).map_err(|_| expired())?;
+                if record.model != model {
+                    return Err(expired());
+                }
+                let mut prior = match record.source {
+                    Source::Snapshot(id) => {
+                        let mut request: Value =
+                            serde_json::from_slice(&load(&id)?).map_err(|_| expired())?;
+                        items(request["input"].take())?
+                    }
+                    Source::Expanded(input) => input,
+                };
+                prior.extend(record.output);
+                Ok::<_, GatewayError>(prior)
+            })
+            .await
+            .map_err(anyhow::Error::from)??;
             prior.extend(items(body["input"].take())?);
             // Instructions, tool definitions and other request settings belong
             // to the new turn. Only the ordered input/output chain is inherited.
@@ -144,15 +98,9 @@ impl Anchor {
         Ok(())
     }
 
-    pub(super) async fn prepare(
-        self,
-        state: &AppState,
-        headers: &HeaderMap,
-        body: &mut Value,
-        model: &str,
-    ) -> Result<Turn, GatewayError> {
+    pub(super) async fn prepare(self, body: &mut Value, model: &str) -> Result<Turn, GatewayError> {
         let chained = !body["previous_response_id"].is_null();
-        self.restore(state, headers, body, model).await?;
+        self.restore(body, model).await?;
         let source = match &self.request_id {
             Some(id) if !chained => Source::Snapshot(id.clone()),
             _ => Source::Expanded(items(body["input"].clone())?),
@@ -163,6 +111,7 @@ impl Anchor {
             source,
         })
     }
+
     pub(super) fn socket_turn(&self, model: &str, input: &[Value]) -> Turn {
         Turn {
             anchor: self.clone(),
