@@ -197,8 +197,13 @@ def handle(text):
         if expire_mcp and idx > 1:
             # A new CLI can continue only from the tool result in the rebuilt store.
             with sqlite3.connect(db) as conn:
-                count = conn.execute("SELECT count(*) FROM steps WHERE step_type=132 AND instr(step_payload, ?)", (b"LATE-OUTPUT",)).fetchone()[0]
-            write_planner(idx, reply if count == 1 else "MISSING-RESULT", [], True)
+                rows = [row[0] for row in conn.execute("SELECT step_payload FROM steps WHERE step_type=132")]
+            expected = [(b"hello", b"LATE-OUTPUT")]
+            if expire_mcp == "parallel":
+                expected.append((b"second-input", b"SECOND-OUTPUT"))
+            matched = len(rows) == len(expected) and all(
+                sum(arg in row and output in row for row in rows) == 1 for arg, output in expected)
+            write_planner(idx, reply if matched else "MISSING-RESULT", [], True)
             return
         cid = "call_1630237294443984225"
         wire = "mcp_devtools_" + tool_alias
@@ -214,22 +219,29 @@ def handle(text):
                 log({"event":"mcp_expired"})
                 return
             raise AssertionError("unannounced MCP call did not expire")
-        if expire_mcp == "cancel":
-            # Keep the original HTTP connection open. Announce only after
-            # posting the request so the test can cancel it by JSON-RPC id.
+        if expire_mcp in ("cancel", "parallel"):
+            # The gateway must retire the entire process when the first
+            # request is cancelled, even with both HTTP connections open.
             import http.client, urllib.parse
             target = urllib.parse.urlsplit(url)
-            pending = http.client.HTTPConnection(target.hostname, target.port, timeout=10)
-            pending.request("POST", target.path, json.dumps({
-                "jsonrpc":"2.0","id":"pending","method":"tools/call",
-                "params":{"name":tool_alias,"arguments":{"text":"hello"}}
-            }), {"Content-Type":"application/json"})
-            write_planner(idx, "", [(cid, wire, model_args)], True)
-            response = pending.getresponse()
-            assert response.status == 202 and response.read() == b""
+            calls = [(cid, wire, model_args)]
+            if expire_mcp == "parallel":
+                calls.append(("call_1630237294443984226", wire, {"text":"second-input"}))
+            connections = []
+            for rpc_id, (_, _, args) in zip(["pending", "sibling"], calls):
+                pending = http.client.HTTPConnection(target.hostname, target.port, timeout=10)
+                pending.request("POST", target.path, json.dumps({
+                    "jsonrpc":"2.0","id":rpc_id,"method":"tools/call",
+                    "params":{"name":tool_alias,"arguments":{"text":args["text"]}}
+                }), {"Content-Type":"application/json"})
+                connections.append(pending)
+            write_planner(idx, "", calls, True)
+            for pending in connections:
+                response = pending.getresponse()
+                assert response.status == 202 and response.read() == b""
+                pending.close()
             write_planner(idx + 1, "STALE-RESPONSE", [], True)
             log({"event":"mcp_expired"})
-            pending.close()
             return
         write_planner(idx, "", [(cid, wire, model_args)], True)
         idx += 1
@@ -2173,7 +2185,7 @@ async fn agy_wait_result_with_agent_message_keeps_the_session() {
 
 #[tokio::test]
 async fn agy_expired_mcp_call_recovers_the_real_tool_result() {
-    for mode in ["after", "before", "cancel"] {
+    for mode in ["after", "before", "cancel", "parallel"] {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
         let bin = install_fake_cli(root);
@@ -2207,13 +2219,16 @@ async fn agy_expired_mcp_call_recovers_the_real_tool_result() {
             .nth(1)
             .and_then(|rest| rest.split('"').next())
             .expect("the function call id");
-        if mode == "cancel" {
+        if matches!(mode, "cancel" | "parallel") {
+            let expected = if mode == "parallel" { 2 } else { 1 };
             // Cancellation on another connection is only valid once the
             // bridge has registered this JSON-RPC request.
             tokio::time::timeout(Duration::from_secs(10), async {
-                while !std::fs::read_to_string(root.join("gateway.log"))
+                while std::fs::read_to_string(root.join("gateway.log"))
                     .unwrap()
-                    .contains("registered live MCP tool request")
+                    .matches("registered live MCP tool request")
+                    .count()
+                    < expected
                 {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
@@ -2242,11 +2257,22 @@ async fn agy_expired_mcp_call_recovers_the_real_tool_result() {
         })
         .await
         .expect("the CLI did not close its pending MCP request");
-        request["input"] = json!([
-            user("use echo"),
-            {"type":"function_call","call_id":call_id,"name":"echo","arguments":"{\"text\":\"hello\"}"},
-            {"type":"function_call_output","call_id":call_id,"output":"LATE-OUTPUT"},
-        ]);
+        let input = request["input"].as_array_mut().unwrap();
+        input.push(json!({"type":"function_call","call_id":call_id,"name":"echo","arguments":"{\"text\":\"hello\"}"}));
+        if mode == "parallel" {
+            let sibling = body
+                .split("\"call_id\":\"")
+                .skip(1)
+                .filter_map(|rest| rest.split('"').next())
+                .find(|id| *id != call_id)
+                .expect("the sibling call id");
+            // Results can arrive in reverse order. Each must stay paired with its input.
+            input.push(json!({"type":"function_call","call_id":sibling,"name":"echo","arguments":"{\"text\":\"second-input\"}"}));
+            input.push(
+                json!({"type":"function_call_output","call_id":sibling,"output":"SECOND-OUTPUT"}),
+            );
+        }
+        input.push(json!({"type":"function_call_output","call_id":call_id,"output":"LATE-OUTPUT"}));
         let (status, body) = post_turn(address, thread, request).await;
         assert!(status.is_success(), "{status}: {body}");
         assert!(body.contains("AGY_RESUME_OK"), "{mode}: {body}");
