@@ -300,6 +300,7 @@ impl Store {
                                     || old.gateway != status.gateway
                                     || old.endpoint != status.endpoint
                                     || old.gateway_update_pending != status.gateway_update_pending
+                                    || old.gateway_bind_pending != status.gateway_bind_pending
                                     || old.gateway_version != status.gateway_version
                                     || old.provider_readiness != status.provider_readiness
                                     || old.error != status.error
