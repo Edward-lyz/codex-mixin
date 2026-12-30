@@ -63,8 +63,9 @@ pub use shell::{
 pub use signing::prepare_modified_executable;
 pub use startup_service::{
     StartupServiceSpec, StartupServiceStatus, install_startup_service, lock_startup_service,
-    remove_startup_service, start_startup_service, startup_service_matches_gateway,
-    startup_service_status, startup_service_supported, stop_startup_service,
+    remove_startup_service, run_startup_service_operation_if_requested, start_startup_service,
+    startup_service_matches_gateway, startup_service_status, startup_service_supported,
+    stop_startup_service,
 };
 pub use terminal::{TerminalCommand, open_terminal_window};
 

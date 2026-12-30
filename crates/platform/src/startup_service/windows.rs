@@ -51,7 +51,7 @@ switch ($env:CODEX_MIXIN_TASK_OPERATION) {
 }
 "#;
 
-fn powershell(script: &str, environment: &[(&str, &str)]) -> anyhow::Result<Output> {
+fn powershell_command(script: &str, environment: &[(&str, &str)]) -> anyhow::Result<Command> {
     let mut command = Command::new(crate::system_powershell()?);
     command
         .args([
@@ -68,11 +68,43 @@ fn powershell(script: &str, environment: &[(&str, &str)]) -> anyhow::Result<Outp
         command.env(key, value);
     }
     crate::prepare_background_command(&mut command);
-    command.output().context("run PowerShell ScheduledTasks")
+    Ok(command)
+}
+
+fn powershell(script: &str, environment: &[(&str, &str)]) -> anyhow::Result<Output> {
+    powershell_command(script, environment)?
+        .output()
+        .context("run PowerShell ScheduledTasks")
+}
+
+pub(super) fn valid_mutation(
+    program: &std::ffi::OsStr,
+    args: &[std::ffi::OsString],
+) -> anyhow::Result<bool> {
+    Ok(program == crate::system_powershell()?.as_os_str()
+        && std::env::var("CODEX_MIXIN_TASK_NAME").ok().as_deref()
+            == Some(windows_task_name()?.as_str())
+        && match args {
+            [a, b, c, d, e, f, script] => {
+                a == "-NoLogo"
+                    && b == "-NoProfile"
+                    && c == "-NonInteractive"
+                    && d == "-ExecutionPolicy"
+                    && e == "Bypass"
+                    && f == "-Command"
+                    && (script == INSTALL_SCRIPT
+                        || (script == CONTROL_SCRIPT
+                            && matches!(
+                                std::env::var("CODEX_MIXIN_TASK_OPERATION").as_deref(),
+                                Ok("start" | "stop" | "remove")
+                            )))
+            }
+            _ => false,
+        })
 }
 
 fn checked(script: &str, environment: &[(&str, &str)], operation: &str) -> anyhow::Result<Output> {
-    let output = powershell(script, environment)?;
+    let output = super::operation::run_command(powershell_command(script, environment)?)?;
     if output.status.success() {
         return Ok(output);
     }
@@ -257,13 +289,13 @@ pub(super) fn install(spec: &StartupServiceSpec<'_>) -> anyhow::Result<()> {
         .to_str()
         .context("console host path is not valid UTF-8")?;
     let arguments = windows_task_arguments(spec)?;
-    let output = powershell(
+    let output = super::operation::run_command(powershell_command(
         INSTALL_SCRIPT,
         &[
             ("CODEX_MIXIN_TASK_EXECUTE", host),
             ("CODEX_MIXIN_TASK_ARGUMENTS", &arguments),
         ],
-    )?;
+    )?)?;
     if output.status.success() {
         return Ok(());
     }
