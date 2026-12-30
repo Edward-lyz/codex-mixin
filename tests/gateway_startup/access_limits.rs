@@ -7,7 +7,7 @@ struct SampleHost {
     root: tempfile::TempDir,
     cache_keys: Arc<Mutex<Vec<Value>>>,
     used: Arc<AtomicUsize>,
-    wallet: Arc<Mutex<(u64, u64)>>,
+    wallet: Arc<Mutex<Value>>,
     resumed_reads: Arc<AtomicUsize>,
     server: tokio::task::JoinHandle<()>,
     base: String,
@@ -20,7 +20,9 @@ async fn sampled_host(absolute: bool) -> (SampleHost, common::Gateway) {
     let observed = cache_keys.clone();
     let used = Arc::new(AtomicUsize::new(1900));
     let usage = used.clone();
-    let wallet = Arc::new(Mutex::new((80u64, 100u64)));
+    let wallet = Arc::new(Mutex::new(
+        json!({"unit":"requests","limit":100,"used":80,"reset_at":"2099-01-01T00:00:00Z"}),
+    ));
     let balance = wallet.clone();
     let resumed_reads = Arc::new(AtomicUsize::new(0));
     let reads = resumed_reads.clone();
@@ -40,12 +42,11 @@ async fn sampled_host(absolute: bool) -> (SampleHost, common::Gateway) {
             "/quota",
             get(move || {
                 let used = usage.load(Ordering::SeqCst) as f64 / 100.0;
-                let (spend, cap) = *balance.lock().unwrap();
+                let counter = balance.lock().unwrap().clone();
                 let reads=reads.clone();
                 async move {
                     if absolute {
-                        return Json(json!({"unit":"requests","limit":cap,"used":spend,
-                            "reset_at":"2099-01-01T00:00:00Z"}));
+                        return Json(counter);
                     }
                     if used==5.0 {
                         // Two callers racing to wake the idle meter must wait
@@ -92,17 +93,7 @@ async fn sampled_host(absolute: bool) -> (SampleHost, common::Gateway) {
         },
     )
     .unwrap();
-    let mut gateway = common::Gateway(
-        common::tokio_cli(root.path())
-            .args(["--no-tui", "start", "--bind", "127.0.0.1:0"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap(),
-    );
-    let runtime = wait_for_runtime(&root.path().join("runtime.json"), &mut gateway.0).await;
-    let base = format!("http://{}", runtime.bind);
+    let (gateway, base) = launch_sampled(root.path()).await;
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(STARTUP_TIMEOUT)
@@ -123,7 +114,26 @@ async fn sampled_host(absolute: bool) -> (SampleHost, common::Gateway) {
     )
 }
 
+async fn launch_sampled(root: &std::path::Path) -> (common::Gateway, String) {
+    let mut gateway = common::Gateway(
+        common::tokio_cli(root)
+            .args(["--no-tui", "start", "--bind", "127.0.0.1:0"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap(),
+    );
+    let runtime = wait_for_runtime(&root.join("runtime.json"), &mut gateway.0).await;
+    (gateway, format!("http://{}", runtime.bind))
+}
+
 impl SampleHost {
+    fn counter(&self, used: u64, cap: u64) {
+        let mut row = self.wallet.lock().unwrap();
+        row["used"] = json!(used);
+        row["limit"] = json!(cap);
+    }
     async fn issue(&self, name: &str, percent: u8) -> String {
         let policy = json!({"models":["small-weights","medium-weights"],"budgets":[
             {"source":"sampled","provider_id":"weights","quota_id":"quota","percent":percent}
@@ -229,7 +239,7 @@ async fn sampled_absolute_quota_charges_the_spender_when_capacity_changes() {
     // Only A spent during the top-up. Its cost is 20 / 200, even
     // though upstream utilization fell from 80% to 50%.
     assert_eq!(host.send("small-weights", &a).await, StatusCode::OK);
-    *host.wallet.lock().unwrap() = (100, 200);
+    host.counter(100, 200);
     assert_eq!(host.wait_used("one", 10.).await["two"]["used"], 0.);
     assert_eq!(
         host.send("small-weights", &a).await,
@@ -237,8 +247,91 @@ async fn sampled_absolute_quota_charges_the_spender_when_capacity_changes() {
     );
     // The next 8 / 200 was B's alone; no prior pending A weight remains.
     assert_eq!(host.send("small-weights", &b).await, StatusCode::OK);
-    *host.wallet.lock().unwrap() = (108, 200);
+    host.counter(108, 200);
     assert_eq!(host.wait_used("two", 4.).await["one"]["used"], 10.);
+    host.server.abort();
+}
+
+/// Restore a host that slept across a dated reset. Both turns are real; the
+/// synthetic receipt times place only B's completed turn in the current window.
+#[tokio::test]
+async fn sampled_zero_at_rollover_keeps_new_turn_and_migrates_untyped_cursors() {
+    let (mut host, gateway) = sampled_host(true).await;
+    let a = host.issue("one", 5).await;
+    let b = host.issue("two", 30).await;
+    assert_eq!(host.send("small-weights", &a).await, StatusCode::OK);
+    assert_eq!(host.send("small-weights", &b).await, StatusCode::OK);
+    let ledger = host.root.path().join("usage.sqlite3");
+    tokio::time::timeout(STARTUP_TIMEOUT, async {
+        loop {
+            if rusqlite::Connection::open(&ledger)
+                .unwrap()
+                .query_row(
+                    "SELECT COUNT(*) FROM token_usage_turns WHERE status='completed'",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .ok()
+                == Some(2)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(gateway);
+    let now = chrono::Utc::now().timestamp();
+    let start = now - 60;
+    let end = start + 3600;
+    rusqlite::Connection::open(&ledger).unwrap().execute(
+        "UPDATE token_usage_turns SET at_ms=?1 WHERE id=(SELECT MIN(id) FROM token_usage_turns)",
+        [(start-2)*1000]).unwrap();
+    let path = host.root.path().join("config.json.devices.json");
+    let mut devices: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    for g in devices.as_array_mut().unwrap() {
+        let m = &mut g["meters"][0];
+        m["reset_at"] = json!(start);
+        m["sample"]["attempted_at"] = json!(start - 1);
+        m["sample"]["checked_at"] = json!(start - 1);
+    }
+    fs::write(&path, serde_json::to_vec(&devices).unwrap()).unwrap();
+    *host.wallet.lock().unwrap() = json!({"unit":"requests","limit":100,"used":0,"window_seconds":3600,
+        "reset_at":chrono::DateTime::from_timestamp(end,0).unwrap().to_rfc3339()});
+    let (gateway, new_base) = launch_sampled(host.root.path()).await;
+    host.base = new_base;
+    tokio::time::timeout(STARTUP_TIMEOUT, async {
+        while host.readings().await["one"]["reset_at"].as_i64() != Some(end) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    host.counter(8, 100);
+    assert_eq!(host.wait_used("two", 8.).await["one"]["used"], 0.);
+    // A new pending request precedes an upgrade from #397. It must not
+    // inherit an 8-requests -> 80-tokens change; B's earned debit is retained.
+    assert_eq!(host.send("small-weights", &a).await, StatusCode::OK);
+    drop(gateway);
+    let mut devices: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    for g in devices.as_array_mut().unwrap() {
+        let s = &mut g["meters"][0]["sample"];
+        s.as_object_mut().unwrap().remove("dimension");
+        s["attempted_at"] = json!(start - 1);
+    }
+    fs::write(&path, serde_json::to_vec(&devices).unwrap()).unwrap();
+    host.wallet.lock().unwrap()["unit"] = json!("tokens");
+    host.counter(80, 200);
+    let (_gateway, new_base) = launch_sampled(host.root.path()).await;
+    host.base = new_base;
+    // First use forces validation even when the previous poll was recent.
+    assert_eq!(host.send("small-weights", &b).await, StatusCode::OK);
+    let meters = host.readings().await;
+    assert_eq!(meters["one"]["used"], 0.);
+    assert_eq!(meters["two"]["used"], 8.);
+    host.counter(84, 200);
+    assert_eq!(host.wait_used("two", 10.).await["one"]["used"], 0.);
     host.server.abort();
 }
 

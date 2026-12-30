@@ -151,21 +151,84 @@ impl Reading<'_> {
 }
 
 impl Sample {
+    fn untyped_raw(&self) -> bool {
+        self.dimension.is_none() && self.observed_limit.is_some()
+    }
+
+    fn baseline(&mut self, r: &Reading<'_>, used: f64) {
+        self.observed_raw = Some(used);
+        self.observed_limit = Some(r.limit);
+        self.observed = r.normalized(used);
+        self.dimension = Some(Dimension::of(r.row));
+    }
+
+    fn eligible(&self, t: &PricedTurn, provider: &str, reset: i64) -> bool {
+        t.id > self.through
+            && t.at_ms >= self.window_start_ms
+            && t.at_ms < reset.saturating_mul(1000)
+            && t.provider == provider
+            && self.includes(&t.model)
+    }
+
+    /// Rebase to the newly observed generation; return whether its grant resets.
+    fn renew(
+        &mut self,
+        r: &Reading<'_>,
+        previous_reset: i64,
+        now: i64,
+        turns: &[PricedTurn],
+        end: i64,
+        provider: &str,
+    ) -> bool {
+        let known_start = r.row["window_seconds"]
+            .as_i64()
+            .filter(|n| *n > 0)
+            .and_then(|span| r.reset.checked_sub(span))
+            .filter(|at| *at <= now);
+        let expired = previous_reset <= now;
+        let renewed = expired || known_start.is_some_and(|at| at >= self.checked_at);
+        if renewed {
+            self.unassigned = 0;
+            self.last = None;
+            self.issue = None;
+        }
+        // A reset timestamp alone identifies the end, not the start. If
+        // one or more resets were missed, never assign the opening balance
+        // to turns from an unknown generation. Resume from this observation.
+        let start = if !expired && known_start.is_none_or(|at| at < self.checked_at) {
+            None
+        } else {
+            known_start
+        };
+        self.window_start_ms = start
+            .unwrap_or(now)
+            .max(if expired { previous_reset } else { 0 })
+            .saturating_mul(1000);
+        let baseline = if start.is_none() { r.used } else { 0. };
+        self.baseline(r, baseline);
+        if start.is_none() {
+            self.through = end;
+            self.unassigned = self.unassigned.saturating_add(r.normalized(baseline));
+        } else if r.used == 0. {
+            // A completed turn in the known new generation can already be
+            // in the ledger while the provider's first poll still reads zero.
+            self.through = turns
+                .iter()
+                .find(|t| self.eligible(t, provider, r.reset))
+                .map_or(end, |t| t.id - 1);
+        }
+        renewed
+    }
+
     fn high_water(&self) -> f64 {
         if self.dimension.is_some()
             && let Some(raw) = self.observed_raw
         {
             return raw;
         }
-        // Before raw cursors, only 0..100 percent was supported. In #397
-        // observed_raw could move backwards on a refund but observed did not.
-        let limit = self.observed_limit.unwrap_or(100.0);
-        let raw = self.observed_raw.unwrap_or_default();
-        if ((raw / limit) * FULL as f64).round() as u64 == self.observed {
-            raw
-        } else {
-            self.observed as f64 / FULL as f64 * limit
-        }
+        // Pre-#397 always sampled a 0..100 percent gauge. #397's raw
+        // records do not identify their unit and must establish a new baseline.
+        points(self.observed)
     }
 }
 
@@ -299,9 +362,7 @@ pub(super) fn align(meters: &mut [Meter], grants: &[super::Grant]) {
             .find(|s| {
                 s.quota_id == new.quota_id
                     && s.prefixes == new.prefixes
-                    && s.dimension
-                        .as_ref()
-                        .is_none_or(|d| Some(d) == new.dimension.as_ref())
+                    && s.dimension == new.dimension
                     && !s.idle(new.checked_at)
             })
         {
@@ -419,7 +480,8 @@ impl Plan {
                     .zip(meter.provider_id.as_deref())
                     .is_some_and(|(s, id)| {
                         reading(rows, id, &s.quota_id, now).is_ok_and(|r| {
-                            r.needs_new_baseline(meter.reset_at, s, now) || r.delta(s) > 0
+                            r.needs_new_baseline(meter.reset_at, s, now)
+                                || (!s.untyped_raw() && r.delta(s) > 0)
                         })
                     })
         });
@@ -476,39 +538,14 @@ impl Meter {
             return;
         }
         if r.needs_new_baseline(self.reset_at, s, now) {
-            let known_start = r.row["window_seconds"]
-                .as_i64()
-                .filter(|n| *n > 0)
-                .and_then(|span| r.reset.checked_sub(span))
-                .filter(|at| *at <= now);
-            let expired = self.reset_at <= now;
-            if expired || known_start.is_some_and(|at| at >= s.checked_at) {
+            if s.renew(&r, self.reset_at, now, turns, end, provider) {
                 self.used = 0;
-                s.unassigned = 0;
-                s.last = None;
-                s.issue = None;
             }
-            // A reset timestamp alone identifies the end, not the start. If
-            // one or more resets were missed, never assign the opening balance
-            // to turns from an unknown generation. Resume from this observation.
-            let start = if !expired && known_start.is_none_or(|at| at < s.checked_at) {
-                None
-            } else {
-                known_start
-            };
-            s.window_start_ms = start
-                .unwrap_or(now)
-                .max(if expired { self.reset_at } else { 0 })
-                .saturating_mul(1000);
-            let baseline = if start.is_none() { r.used } else { 0. };
-            s.observed_raw = Some(baseline);
-            s.observed_limit = Some(r.limit);
-            s.observed = r.normalized(baseline);
-            s.dimension.get_or_insert_with(|| Dimension::of(r.row));
-            if r.used == 0. || start.is_none() {
-                s.through = end;
-                s.unassigned = s.unassigned.saturating_add(r.normalized(baseline));
-            }
+        } else if s.untyped_raw() {
+            // #397 didn't persist unit/currency. Preserve the device's settled
+            // allowance; never bill old pending turns from a different scale.
+            s.baseline(&r, r.used);
+            s.through = end;
         }
         // A dormant (no reset yet) reading must not extend a known future reset.
         if r.reset != UNSTARTED || self.reset_at <= now {
@@ -535,13 +572,7 @@ impl Meter {
         }
         let eligible = turns
             .iter()
-            .filter(|t| {
-                t.id > s.through
-                    && t.at_ms >= s.window_start_ms
-                    && t.at_ms < r.reset.saturating_mul(1000)
-                    && t.provider == *provider
-                    && s.includes(&t.model)
-            })
+            .filter(|t| s.eligible(t, provider, r.reset))
             .collect::<Vec<_>>();
         if let Some(charge) = s.allocate(&eligible, id, delta) {
             self.used = self.used.saturating_add(charge);
