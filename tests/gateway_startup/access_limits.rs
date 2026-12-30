@@ -316,12 +316,21 @@ async fn sampled_zero_at_rollover_keeps_new_turn_and_migrates_untyped_cursors() 
     drop(gateway);
     let mut devices: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     for g in devices.as_array_mut().unwrap() {
+        // B's older plugin did not report an end date. A newly declared
+        // cutoff for this same account is not 80 invented points of usage.
+        if g["name"] == "two" {
+            g["meters"][0]["reset_at"] = json!(i64::MAX);
+        }
         let s = &mut g["meters"][0]["sample"];
         s.as_object_mut().unwrap().remove("dimension");
         s["attempted_at"] = json!(start - 1);
     }
     fs::write(&path, serde_json::to_vec(&devices).unwrap()).unwrap();
-    host.wallet.lock().unwrap()["unit"] = json!("tokens");
+    {
+        let mut wallet = host.wallet.lock().unwrap();
+        wallet["unit"] = json!("tokens");
+        wallet.as_object_mut().unwrap().remove("window_seconds");
+    }
     host.counter(80, 200);
     let (_gateway, new_base) = launch_sampled(host.root.path()).await;
     host.base = new_base;
@@ -330,6 +339,7 @@ async fn sampled_zero_at_rollover_keeps_new_turn_and_migrates_untyped_cursors() 
     let meters = host.readings().await;
     assert_eq!(meters["one"]["used"], 0.);
     assert_eq!(meters["two"]["used"], 8.);
+    assert_eq!(meters["two"]["unattributed"], 0.);
     host.counter(84, 200);
     assert_eq!(host.wait_used("two", 10.).await["one"]["used"], 0.);
     host.server.abort();
