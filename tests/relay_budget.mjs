@@ -3,7 +3,7 @@
 // with a temporary SQLite namespace and NO Cloudflare account credentials.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
@@ -16,85 +16,76 @@ import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("../cloudflare/relay/", import.meta.url));
 const workerd = createRequire(join(root, "package.json"))("workerd").default;
-// Stable v1 pins and an independent 32-bit FNV-1a reference, so tests can
-// exercise actual shard collisions without changing production routing.
+// Deterministic SHA-256 pins exercise all 16 production shards. Independently
+// compute the expected placement using the standard FNV-1a 32-bit constants.
+const pins = Array.from({ length: 1_000 }, (_, n) =>
+  createHash("sha256").update(String(n)).digest("base64url"));
 const shards = Array.from({ length: 16 }, () => []);
-for (let i = 0; i < 1_000; i++) {
-  const pin = createHash("sha256").update(String(i)).digest("base64url");
-  let hash = 2166136261n;
-  for (const byte of Buffer.from(pin))
-    hash = BigInt.asUintN(32, (hash ^ BigInt(byte)) * 16777619n);
-  shards[Number(hash % 16n)].push(pin);
+for (const pin of pins) {
+  let hash = 0x811c9dc5;
+  for (const c of pin) hash = Math.imul(hash ^ c.charCodeAt(0), 0x01000193);
+  shards[(hash >>> 0) % shards.length].push(pin);
 }
-const [first, second, third] = shards[0];
-// Bound failed handshakes and missing frame assertions on CI.
-const options = { timeout: 15_000 };
+const [a, b, c, d] = shards[0];
+const timeout = 30_000; // Allow cold workerd startup on shared CI runners.
+const mib = 1_048_576; // v2 inbound frame boundary.
+const fixtureTime = Date.now(); // A retained-ledger restart must use the same UTC day.
 
-async function start(t, limits = {}) {
-  const dir = await mkdtemp(join(tmpdir(), "mixin-budget-"));
+async function start(t, limits = {}, retainedDir) {
+  const dir = retainedDir ?? await mkdtemp(join(tmpdir(), "mixin-budget-"));
   await copyFile(join(root, "src/index.js"), join(dir, "index.js"));
-  await mkdir(join(dir, "state"));
+  await mkdir(join(dir, "state"), { recursive: true });
   // Only this isolated workerd entrypoint owns the test clock. The deployed
   // module has no test URL, clock override, or path to the internal ledger.
   await writeFile(
     join(dir, "clock.js"),
     `
-    import relay, { Relay as WorkerRelay } from "./index.js";
-    // Start one second before midnight. The test-only subclass observes the
-    // real SQLite and live ledger, excluding probes from the request count.
-    // The same date on every boot makes a disk-backed restart deterministic.
-    let now = Date.UTC(2027, 0, 1) - 1000;
+    import relay, { Relay as Production } from "./index.js";
+    // Ten seconds to UTC midnight gives room for two five-second TTLs.
+    const day = 86_400_000;
+    let now = (Math.floor(${fixtureTime}/day) + 2) * day - 10_000;
     Date.now = () => now;
-    export class Relay extends WorkerRelay {
-      calls = 0;
-      async fetch(req) {
-        const path = new URL(req.url).pathname;
-        if (path.startsWith("/alarm/")) {
-          const fixture = path.split("/")[2];
-          const day = Math.floor(now / 86400000);
-          if (fixture === "old" || fixture === "current") {
-            this.ctx.storage.kv.put("daily", {
-              day: fixture === "old" ? day - 1 : day, opens: 1, blocks: 0,
-            });
-          }
-          await this.alarm();
-          return Response.json(this.ctx.storage.kv.get("daily") ?? null);
+    let calls = 0;
+    export class Relay extends Production {
+      fetch(req) {
+        if (new URL(req.url).pathname === "/inspect") {
+          return Response.json({
+            daily: this.ctx.storage.kv.get("daily"),
+            cap: this.pool ? undefined : this.cap,
+            grants: this.grants ?? 0,
+            rows: this.sql ? [...this.sql.exec("SELECT * FROM room_usage")] : [],
+          });
         }
-        if (new URL(req.url).pathname === "/stats") {
-          const saved = this.ctx.storage.kv.get("daily");
-          const rooms = !this.rebalancer && saved
-            ? this.ctx.storage.sql.exec(
-              "SELECT COUNT(*) AS count, SUM(used) AS total, MAX(epoch) AS epoch FROM room_usage"
-            ).one() : null;
-          return Response.json({ calls: this.calls, daily: this.daily, saved, rooms });
+        const result = super.fetch(req);
+        if (this.pool) {
+          this.grants = (this.grants ?? 0) + 1;
+          // Lose a successful grant reply once, after its durable commit.
+          if (this.env.LOSE_FIRST_GRANT && this.grants === 1 && result.ok)
+            return new Response(null, { status: 503 });
         }
-        this.calls++;
-        // Throw inside a real DO event so the Worker exercises its RPC catch.
-        if (this.env.FAIL_UPGRADE === "yes") throw new Error("test shard failure");
-        // Fail only the first configured grant attempts, then use the actual
-        // pool and its SQLite ledger.
-        if (this.rebalancer && this.calls <= Number(this.env.FAIL_GRANTS))
-          return new Response(null, { status: 503 });
-        return super.fetch(req);
+        return result;
       }
     }
     export default {
       fetch(req, env) {
-        const [, cmd, key, seq] = new URL(req.url).pathname.split("/");
-        if (cmd === "midnight" || cmd === "advance") {
-          now += cmd === "midnight" ? 1000 : Number(key);
-          return new Response(null, {status:204});
-        }
-        if (cmd === "stats") return env.ROOMS.getByName(key).fetch("https://test.invalid/stats");
-        if (cmd === "alarm") return env.ROOMS.getByName(key).fetch("https://test.invalid/alarm/" + seq);
-        if (cmd === "replay") return env.ROOMS.getByName("relay-rebalance-v1").fetch(
-          "https://test.invalid/" + Math.floor(now / 86400000) + "/" + key + "/" + seq);
-        return relay.fetch(req, env);
+        const [, route, name, seq] = new URL(req.url).pathname.split("/");
+        if (route === "tick") now += Number(name);
+        if (route === "calls" || route === "tick") return Response.json(calls);
+        if (route === "inspect")
+          return env.ROOMS.getByName(name).fetch("https://test.invalid/inspect");
+        if (route === "grant")
+          return env.ROOMS.getByName("relay-rebalance-v1").fetch(
+            "https://test.invalid/grant/" + Math.floor(now/day) + "/" + name + "/" + seq);
+        // Count actual edge lookups without exposing test routes in production.
+        return relay.fetch(req, {
+          SOURCE_SHA256: "fixture",
+          ROOMS: { getByName(key) { calls++; return env.ROOMS.getByName(key); } }
+        });
       }
     };
   `,
   );
-  const bindings = Object.entries({ SOURCE_SHA256: "fixture", ...limits }).map(
+  const bindings = Object.entries(limits).map(
     ([name, n]) => '(name = "' + name + '", text = "' + n + '")',
   );
   await writeFile(
@@ -107,14 +98,16 @@ async function start(t, limits = {}) {
       'modules = [(name = "clock.js", esModule = embed "clock.js"), (name = "index.js", esModule = embed "index.js")],',
       'durableObjectNamespaces = [(className = "Relay", uniqueKey = "test", enableSql = true)],',
       'durableObjectStorage = (localDisk = "state"),',
-      'bindings = [(name = "ROOMS", durableObjectNamespace = (className = "Relay")),',
-      bindings.join(","),
+      'bindings = [(name = "ROOMS", durableObjectNamespace = (className = "Relay"))',
+      ...bindings.map((binding) => "," + binding),
       '])), (name = "state", disk = (path = "state", writable = true))],',
       'sockets = [(name = "web", address = "127.0.0.1:0", http = (), service = "relay")]);',
     ].join("\n"),
   );
-  let worker;
-  let port;
+  const worker = spawn(workerd, ["serve", "test.capnp", "--control-fd=3"], {
+    cwd: dir,
+    stdio: ["ignore", "ignore", "inherit", "pipe"],
+  });
   const stop = async () => {
     if (worker.exitCode == null && worker.signalCode == null) {
       const exited = once(worker, "exit");
@@ -123,32 +116,21 @@ async function start(t, limits = {}) {
       await exited;
     }
   };
-  const boot = async () => {
-    worker = spawn(workerd, ["serve", "test.capnp", "--control-fd=3"], {
-      cwd: dir,
-      stdio: ["ignore", "ignore", "inherit", "pipe"],
-    });
-    const lines = createInterface({ input: worker.stdio[3] });
-    const [line] = await Promise.race([
-      once(lines, "line"),
-      once(worker, "exit").then(() => {
-        throw new Error("workerd failed to start");
-      }),
-    ]);
-    port = JSON.parse(line).port;
-    assert.ok(port);
-  };
   t.after(async () => {
     await stop();
-    await rm(dir, { recursive: true, force: true });
+    if (!retainedDir) await rm(dir, { recursive: true, force: true });
   });
-  await boot();
-  const restart = async () => {
-    await stop();
-    await boot();
-  };
+  const lines = createInterface({ input: worker.stdio[3] });
+  const [line] = await Promise.race([
+    once(lines, "line"),
+    once(worker, "exit").then(() => {
+      throw new Error("workerd failed to start");
+    }),
+  ]);
+  const port = JSON.parse(line).port;
+  assert.ok(port);
   const socket = (path) => {
-    const ws = new WebSocket("ws://127.0.0.1:" + port + "/_mixin/" + path);
+    const ws = new WebSocket("ws://127.0.0.1:" + port + "/_mixin/v2/" + path);
     ws.binaryType = "arraybuffer";
     t.after(() => {
       if (ws.readyState === WebSocket.OPEN) ws.close();
@@ -176,8 +158,7 @@ async function start(t, limits = {}) {
           resolve({
             code: res.statusCode,
             after: Number(res.headers["retry-after"]),
-            scope: res.headers["x-relay-scope"],
-            cache: res.headers["cache-control"],
+            headers: res.headers,
           });
         },
       );
@@ -187,481 +168,405 @@ async function start(t, limits = {}) {
       });
       req.on("error", reject);
     });
-  const midnight = async () => {
-    const res = await fetch("http://127.0.0.1:" + port + "/midnight");
-    assert.equal(res.status, 204);
-  };
   const get = (path) => fetch("http://127.0.0.1:" + port + "/" + path);
-  const stats = async (name = "shard-00") => (await get("stats/" + name)).json();
-  return { socket, status, midnight, stats, get, restart };
+  const json = async (path) => (await get(path)).json();
+  return { socket, status, get, json, dir, stop };
 }
 
-async function host(socket, room) {
-  const control = socket("host/" + room);
-  assert.equal((await once(control, "message"))[0].data, "ready");
-  return control;
-}
-
-async function pair(socket, room) {
-  const control = await host(socket, room);
-  const id = once(control, "message");
-  const client = socket("client/" + room);
-  const [[notice]] = await Promise.all([id, once(client, "open")]);
-  assert.match(notice.data, /^[a-f0-9-]{36}$/);
-  const peer = socket("accept/" + room + "/" + notice.data);
-  await once(peer, "open");
-  return { control, client, peer };
-}
-
-async function ping(control) {
-  const pong = once(control, "message");
-  control.send("ping");
-  assert.equal((await pong)[0].data, "pong");
-}
-
-async function forward(sender, receiver, bytes) {
-  const data = once(receiver, "message");
-  sender.send(bytes);
-  assert.deepEqual(new Uint8Array((await data)[0].data), bytes);
-}
-
-test("v1 routing, audit endpoints and upgrade validation", options, async (t) => {
-  const { get, status, stats } = await start(t);
-  assert.equal((await get("_mixin/health")).status, 204);
-  const version = await (await get("_mixin/version")).json();
-  assert.equal(version.license, "MIT");
-  assert.equal(version.sha256, "fixture");
-  assert.match(version.source, /cloudflare\/relay$/);
-  assert.equal((await get("_mixin/host/" + first)).status, 404);
-  for (const path of [
-    "blocks", "host/short", "host/" + first + "?x", "accept/" + first,
-    "accept/" + first + "/" + "-".repeat(36), "client/" + first + "/" + randomUUID(),
-  ]) assert.equal((await status(path)).code, 404);
-  for (const headers of [{ Origin: "https://example.org" }, { Authorization: "invalid" }])
-    assert.equal((await status("host/" + first, headers)).code, 404);
-  assert.equal((await stats()).calls, 0);
-});
-
-test("v1 control, both relay directions, 1 MiB boundary and oversized denial", options, async (t) => {
-  const { socket, stats } = await start(t);
-  const { control, client, peer } = await pair(socket, first);
-  await ping(control);
-  await forward(client, peer, Uint8Array.of(42));
-  const max = 1_048_576; // 1 MiB is inclusive, one more byte violates policy.
-  await forward(peer, client, new Uint8Array(max).fill(42));
-  assert.equal((await stats()).daily.used, 63); // 3 opens and 3 inbound messages.
-  const closed = once(client, "close");
-  client.send(new Uint8Array(max + 1));
-  assert.equal((await closed)[0].code, 1008);
-});
-
-test("ordered bursts cross both SQLite reservation boundaries", options, async (t) => {
-  const { socket, stats } = await start(t);
-  const { client, peer } = await pair(socket, first);
-  // 60 opening credits plus 941 messages cross 500 and 1,000 by one.
-  const count = 941;
-  const received = [];
-  const done = new Promise((resolve) => {
-    client.addEventListener("message", (event) => {
-      received.push(new Uint16Array(event.data)[0]);
-      if (received.length === count) resolve();
+async function message(ws, openingClient) {
+  const controller = new AbortController();
+  const { signal } = controller;
+  try {
+    // WebSocket is an EventTarget. A failed upgrade does not reject once().
+    const failed = new Promise((_, reject) => {
+      for (const socket of openingClient ? [ws, openingClient] : [ws]) {
+        if (socket.readyState === WebSocket.CLOSED)
+          return reject(new Error(`${socket.url} already closed before message`));
+        socket.addEventListener("close", ({ code, reason }) => {
+          reject(new Error(`${socket.url} closed before message: ${code} ${reason}`));
+        }, { signal });
+        socket.addEventListener("error", ({ error }) => {
+          reject(new Error(`${socket.url} failed before message`, { cause: error }));
+        }, { signal });
+      }
     });
-  });
-  for (let i = 0; i < count; i++) peer.send(Uint16Array.of(i));
-  await done;
-  assert.deepEqual(received, Array.from({ length: count }, (_, i) => i));
-  const { daily, saved, rooms } = await stats();
-  assert.equal(daily.used, 1_001);
-  assert.equal(saved.used, 2_000);
-  assert.equal(rooms.total, 1_000);
-  assert.equal(saved.pending[first][1], 1_500);
-});
-
-test("hot rooms borrow up to their hard cap and cannot poison the shard", options, async (t) => {
-  // Leave exactly one message after a complete pair. Soft covers one host.
-  const { socket, status, stats } = await start(t, {
-    ROOM_SOFT_CREDITS: 20, ROOM_HARD_CREDITS: 61,
-  });
-  const a = await pair(socket, first);
-  await ping(a.control);
-  const denied = await status("client/" + first);
-  assert.equal(denied.code, 429);
-  assert.equal(denied.scope, undefined);
-  assert.equal(denied.after, 1); // Fixture starts one second before UTC midnight.
-  const closed = once(a.client, "close");
-  a.client.send(Uint8Array.of(1));
-  assert.equal((await closed)[0].code, 1013);
-  await host(socket, second);
-  assert.equal((await stats()).daily.used, 81);
-});
-
-test("at 85% a heavy room yields to a newcomer with a full soft allowance", options, async (t) => {
-  // Three complete pairs consume 180/200, crossing the 85% threshold.
-  // One 20-credit floor remains. Disable borrowing from other shards here.
-  const { socket, stats } = await start(t, {
-    SHARD_CREDITS: 200, ROOM_SOFT_CREDITS: 20, REBALANCE_CREDITS: 0,
-  });
-  const a = await pair(socket, first);
-  await pair(socket, second);
-  await pair(socket, third);
-  assert.equal((await stats()).daily.used, 180);
-  const closed = once(a.control, "close");
-  a.control.send("ping");
-  assert.equal((await closed)[0].code, 1013);
-  await host(socket, shards[0][3]);
-  assert.equal((await stats()).daily.used, 200);
-});
-
-test("coarse grants are replayable and an empty pool is negatively cached", options, async (t) => {
-  // 360/400 triggers a partial 120-credit grant. Its RPC costs 20.
-  // At 480/520 the second RPC is denied, leaving one final host open.
-  const { socket, get, stats } = await start(t, {
-    SHARD_CREDITS: 400, REBALANCE_CREDITS: 120, REBALANCE_CHUNK_CREDITS: 200,
-  });
-  const pool = "relay-rebalance-v1";
-  for (const room of shards[0].slice(0, 17)) await host(socket, room);
-  assert.equal((await stats(pool)).calls, 0);
-  await host(socket, shards[0][17]);
-  const { daily } = await stats();
-  assert.equal(daily.cap, 520);
-  assert.equal(daily.used, 380);
-  assert.equal(daily.seq, 1);
-  assert.equal(await (await get("replay/shard-00/1")).json(), 120);
-  assert.equal((await stats(pool)).saved.used, 120);
-  for (const room of shards[0].slice(18, 23)) await host(socket, room);
-  assert.equal((await stats()).saved.exhausted, true);
-  assert.equal((await stats(pool)).calls, 3); // Grant, replay and 429.
-  await host(socket, shards[0][23]);
-  assert.equal((await stats(pool)).calls, 3);
-  assert.equal((await stats()).daily.used, 520);
-});
-
-test("a transient grant failure at capacity leaves the same client free to retry", options, async (t) => {
-  // Nine hosts use 180/200. The proactive RPC costs the final 20 credits.
-  // Fail it and the first forced refill, then let the next request recover.
-  const { socket, status, stats, midnight, get } = await start(t, {
-    SHARD_CREDITS: 200, REBALANCE_CREDITS: 200, FAIL_GRANTS: 2,
-  });
-  await midnight(); // Leave a full day for same-day retries.
-  const control = await host(socket, first);
-  for (const pin of shards[0].slice(1, 9)) await host(socket, pin);
-  const boundary = (await stats()).daily;
-  assert.equal(boundary.used, boundary.cap);
-  assert.equal(boundary.retryAt, boundary.cap);
-  const cooldown = await status("client/" + first);
-  assert.deepEqual(cooldown, { code: 503, cache: "no-store", scope: undefined, after: 5 });
-  await get("advance/4001");
-  assert.equal((await status("client/" + first)).after, 1); // Not cached as offline.
-  assert.equal((await stats("relay-rebalance-v1")).calls, 1);
-  assert.equal((await stats()).saved.used, 200);
-  await get("advance/999");
-  const denial = await status("client/" + first);
-  assert.equal(denial.code, 503);
-  assert.equal(denial.cache, "no-store");
-  assert.equal(denial.scope, undefined);
-  assert.equal(denial.after, 10);
-  const failed = (await stats()).saved;
-  assert.equal(failed.exhausted, false);
-  assert.equal(failed.seq, 0);
-  assert.equal(failed.used, 220);
-  assert.equal(failed.rebalanceFails, 2);
-  await get("advance/10000");
-  const notice = once(control, "message");
-  const client = socket("client/" + first);
-  const [[id]] = await Promise.all([notice, once(client, "open")]);
-  const peer = socket("accept/" + first + "/" + id.data);
-  await once(peer, "open");
-  const recovered = (await stats()).daily;
-  assert.equal(recovered.cap, 400);
-  assert.equal(recovered.used, 280); // 180 for hosts + 3 RPCs + 40 for the tunnel.
-  assert.equal(recovered.seq, 1);
-  assert.equal(recovered.retryAt, undefined);
-  assert.equal(recovered.rebalanceFails, 0);
-  assert.equal(recovered.retryAfter, 0);
-  assert.equal(recovered.dailyFails, 2);
-  assert.equal((await stats("relay-rebalance-v1")).calls, 3);
-  await forward(client, peer, Uint8Array.of(1));
-});
-
-test("a transient refill closes only the affected WebSocket and another room can retry", options, async (t) => {
-  // Three full pairs trigger the first failed RPC exactly at 90% of 200.
-  const { socket, stats, midnight, get } = await start(t, {
-    SHARD_CREDITS: 200, REBALANCE_CREDITS: 200, FAIL_GRANTS: 2,
-  });
-  await midnight();
-  const a = await pair(socket, first);
-  const b = await pair(socket, second);
-  const c = await pair(socket, third);
-  const closed = once(a.client, "close");
-  a.client.send(Uint8Array.of(1));
-  assert.equal((await closed)[0].code, 1013);
-  assert.equal((await stats()).saved.exhausted, false);
-  assert.equal((await stats("relay-rebalance-v1")).calls, 1);
-  await get("advance/5000");
-  const retried = once(c.client, "close");
-  c.client.send(Uint8Array.of(1));
-  assert.equal((await retried)[0].code, 1013);
-  assert.equal((await stats("relay-rebalance-v1")).calls, 2);
-  await get("advance/10000");
-  await forward(b.client, b.peer, Uint8Array.of(2));
-  assert.equal((await stats()).daily.used, 241); // Pairs, three RPCs, one forwarded frame.
-});
-
-test("a day-long grant outage costs at most 16 failed requests per shard", options, async (t) => {
-  const { socket, stats, status, midnight, get, restart } = await start(t, {
-    SHARD_CREDITS: 40, FAIL_GRANTS: 16,
-  });
-  await midnight();
-  await host(socket, first); // Below 90%, so the first client forces an immediate RPC.
-  for (let attempt = 0; attempt < 16; attempt++) {
-    const denial = await status("client/" + first);
-    const after = Math.min(60, 5 * 2 ** attempt);
-    assert.deepEqual(denial, { code: 503, cache: "no-store", scope: undefined, after });
-    assert.equal((await stats("relay-rebalance-v1")).calls, attempt + 1);
-    await get("advance/" + after * 1000);
+    const pending = [once(ws, "message", { signal })];
+    if (openingClient) pending.push(once(openingClient, "open", { signal }));
+    const settled = Promise.all(pending);
+    settled.catch(() => {});
+    failed.catch(() => {});
+    const [[{ data }]] = await Promise.race([settled, failed]);
+    assert.ok(data instanceof ArrayBuffer);
+    return Buffer.from(data);
+  } finally {
+    controller.abort();
   }
-  assert.equal((await status("client/" + first)).after, 60);
-  assert.equal((await stats("relay-rebalance-v1")).calls, 16);
-  assert.equal((await stats()).saved.used, 340); // Host and 16 failed grants.
-  await restart();
-  await midnight();
-  await get("advance/3600000"); // One hour past midnight, well beyond the cooldown.
-  const blocked = await status("host/" + second);
-  assert.deepEqual(blocked, { code: 503, cache: "no-store", scope: undefined, after: 60 });
-  assert.equal((await stats("relay-rebalance-v1")).calls, 0);
-  await get("advance/86400000");
-  await host(socket, second);
-  assert.equal((await stats()).saved.dailyFails, 0);
-});
+}
 
-test("offline LRU suppresses DO requests until a host arrives", options, async (t) => {
-  const { socket, status, stats } = await start(t);
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const result = await status("client/" + first);
-    assert.equal(result.code, 503);
-    assert.equal(result.after, 5);
-    assert.equal(result.cache, "no-store");
-  }
-  assert.equal((await stats()).calls, 1);
-  assert.equal((await stats()).daily.used, 20);
-  await pair(socket, first);
-  assert.equal((await stats()).calls, 4);
-  assert.equal((await stats()).daily.used, 80);
-});
+async function publish(socket, pin) {
+  const host = socket("host/" + pin);
+  const ready = await message(host);
+  // READY is one opcode followed by the big-endian u32 epoch.
+  assert.equal(ready.length, 5);
+  assert.equal(ready[0], 0x03);
+  return { host, epoch: ready.readUInt32BE(1) };
+}
 
-test("a shard exception returns an uncached 503 without poisoning the offline LRU", options, async (t) => {
-  const { status } = await start(t, { FAIL_UPGRADE: "yes" });
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const result = await status("client/" + first);
-    assert.equal(result.code, 503);
-    assert.equal(result.cache, "no-store");
-    assert.ok(Number.isNaN(result.after)); // Cached offline responses have Retry-After: 5.
-  }
-});
+async function connect(socket, host, pin, slot) {
+  const client = socket("client/" + pin);
+  const frame = await message(host, client);
+  // OPEN must allocate monotonic, nonzero, big-endian u16 slots.
+  assert.deepEqual(frame, Buffer.from([0x01, slot >> 8, slot & 0xff]));
+  return client;
+}
 
-test("a full shard suppresses subsequent opens only there and only for this day", options, async (t) => {
-  const { socket, stats, status, midnight } = await start(t, {
-    SHARD_CREDITS: 20, REBALANCE_CREDITS: 0, // Exactly one host per shard.
+test("v1 upgrades and malformed v2 requests never touch a DO", { timeout }, async (t) => {
+  const { status, get, json } = await start(t);
+  const health = await get("_mixin/health");
+  assert.equal(health.status, 204);
+  assert.equal(health.headers.get("cache-control"), "no-store");
+  const version = await get("_mixin/version");
+  assert.equal(version.headers.get("cache-control"), "no-store");
+  assert.deepEqual(await version.json(), {
+    source: "https://github.com/Edward-lyz/codex-mixin/tree/main/cloudflare/relay",
+    license: "MIT", sha256: "fixture", protocol: 2,
   });
-  await host(socket, first);
-  for (const room of [second, third]) {
-    const denial = await status("host/" + room);
-    assert.equal(denial.code, 429);
-    assert.equal(denial.after, 1);
-    assert.equal(denial.scope, undefined);
+  const nonce = "01234567-89ab-4cde-8fab-0123456789ab";
+  for (const path of ["host/" + a, "client/" + a, "accept/" + a + "/" + nonce]) {
+    const { code, headers } = await status(path);
+    assert.equal(code, 426);
+    assert.equal(headers["x-relay-min-protocol"], "2");
+    assert.equal(headers["cache-control"], "no-store");
   }
-  assert.equal((await stats()).calls, 2);
-  await host(socket, shards[1][0]);
-  await midnight();
-  await host(socket, second);
-  assert.equal((await stats()).calls, 3);
+  for (const path of ["v2/accept/" + a, "v2/host/" + a + "?extra", "v2/client/short", "grant",
+    "accept/" + a + "/" + "a".repeat(36),
+    "accept/" + a, "client/" + a + "/" + nonce, "host/" + a + "/" + nonce]) {
+    assert.equal((await status(path)).code, 404);
+  }
+  for (const header of ["Origin", "Authorization"])
+    assert.equal((await status("v2/client/" + a, { [header]: "fixture" })).code, 404);
+  assert.equal((await get("_mixin/v2/host/" + a)).status, 404);
+  assert.equal(await json("calls"), 0);
 });
 
-test("reconnect settles reservations and isolates pending tickets and other rooms", options, async (t) => {
-  // First host + pending client + replacement host exhaust this room.
-  const { socket, status, stats } = await start(t, { ROOM_HARD_CREDITS: 80 });
-  const control = await host(socket, first);
-  const before = await stats();
-  assert.equal(before.rooms.count, 0); // No SQL insert for a fresh host.
-  assert.equal(before.saved.pending[first][1], 80);
-  assert.equal(before.saved.used, 1_000); // Shard watermark.
-  assert.equal((await status("host/" + first)).code, 409);
-  const notice = once(control, "message");
-  const client = socket("client/" + first);
-  const [[id]] = await Promise.all([notice, once(client, "open")]);
-  const closed = once(client, "close");
-  control.close();
-  assert.equal((await closed)[0].code, 1001);
-  assert.equal((await stats()).rooms.total, 60);
-  await host(socket, first);
-  assert.ok((await stats()).saved.pending[first][0] > before.saved.pending[first][0]);
-  assert.equal((await status("accept/" + first + "/" + id.data)).code, 404);
-  assert.equal((await status("client/" + first)).code, 429);
-  const b = await pair(socket, second);
-  await forward(b.peer, b.client, Uint8Array.of(42));
-});
-
-test("sixteen pending clients exhaust only their own room's connection slots", options, async (t) => {
+test("multiplexing, bidirectional 1 MiB boundaries and close races", { timeout }, async (t) => {
   const { socket, status } = await start(t);
-  const control = await host(socket, first);
-  for (let i = 0; i < 16; i++) {
-    const notice = once(control, "message");
-    await Promise.all([once(socket("client/" + first), "open"), notice]);
+  const { host } = await publish(socket, a);
+  assert.equal((await status("v2/host/" + a)).code, 409);
+  const first = await connect(socket, host, a, 1);
+  const second = await connect(socket, host, a, 2);
+  // A full client message grows by the three-byte DATA header on the host leg.
+  const payload = Buffer.alloc(mib, 0xab);
+  const incoming = message(host);
+  first.send(payload);
+  assert.deepEqual(await incoming, Buffer.concat([Buffer.from([0, 0, 1]), payload]));
+  const outgoing = message(second);
+  host.send(Buffer.concat([Buffer.from([0, 0, 2]), payload.subarray(3)]));
+  assert.deepEqual(await outgoing, payload.subarray(3));
+  // Exercise both directions before server close. A silent Hibernation socket
+  // can leave workerd waiting for the close handshake until its idle timeout.
+  const reply = message(host);
+  second.send(Uint8Array.of(9));
+  assert.deepEqual(await reply, Buffer.from([0, 0, 2, 9]));
+
+  // BATCH_DATA includes an unknown slot and an inline u32::MAX close.
+  const left = message(first), right = message(second), ended = once(second, "close");
+  host.send(Uint8Array.of(
+    0x10,
+    0, 1, 0, 0, 0, 2, 11, 12,
+    0, 9, 0, 0, 0, 1, 99,
+    0, 2, 0, 0, 0, 1, 22,
+    0, 2, 255, 255, 255, 255,
+  ));
+  assert.deepEqual(await left, Buffer.from([11, 12]));
+  assert.deepEqual(await right, Buffer.from([22]));
+  assert.equal((await ended)[0].code, 1000);
+  host.send(Uint8Array.of(0x00, 0, 2, 33)); // Already closed.
+  host.send(Uint8Array.of(0x02, 0, 9)); // Never existed.
+  const closed = once(first, "close");
+  host.send(Uint8Array.of(0x02, 0, 1));
+  assert.equal((await closed)[0].code, 1000);
+
+  const third = await connect(socket, host, a, 3);
+  const notice = message(host);
+  third.close();
+  assert.deepEqual(await notice, Buffer.from([0x02, 0, 3]));
+  let slot = 3;
+  for (const invalid of ["ping", new ArrayBuffer(0), new ArrayBuffer(mib + 1)]) {
+    const client = await connect(socket, host, a, ++slot);
+    const stopped = once(client, "close"), close = message(host);
+    client.send(invalid);
+    assert.equal((await stopped)[0].code, 1008);
+    assert.deepEqual(await close, Buffer.from([0x02, 0, slot]));
   }
-  assert.equal((await status("client/" + first)).code, 429);
-  const b = await pair(socket, second);
-  await ping(b.control);
 });
 
-test("UTC rollover discards old tickets and charges existing sockets to today's cap", options, async (t) => {
-  const { socket, status, stats, midnight } = await start(t, {
-    SHARD_CREDITS: 120, REBALANCE_CREDITS: 0, // Two complete pairs per day.
+test("a room admits sixteen clients and frees capacity without reusing a slot", { timeout }, async (t) => {
+  const { socket, status } = await start(t);
+  const { host } = await publish(socket, a);
+  const clients = [];
+  for (let slot = 1; slot <= 16; slot++) clients.push(await connect(socket, host, a, slot));
+  assert.equal((await status("v2/client/" + a)).code, 429);
+  const notice = message(host);
+  clients[0].close();
+  assert.deepEqual(await notice, Buffer.from([2, 0, 1]));
+  await connect(socket, host, a, 17);
+});
+
+test("invalid host frames end only that epoch, including malformed batches", { timeout }, async (t) => {
+  const { socket } = await start(t);
+  const other = await publish(socket, b);
+  const peer = await connect(socket, other.host, b, 1);
+  // 65 valid records exceed the 64-record fan-out ceiling by one.
+  const record = [0, 1, 0, 0, 0, 1, 42];
+  const invalid = [
+    "ping", new ArrayBuffer(0), new ArrayBuffer(mib + 1),
+    [0x03], [0, 0, 1], [0x02, 0], [0x10], [0x10, 0, 1],
+    [0x10, 0, 1, 0, 0, 0, 0], [0x10, 0, 1, 0, 0, 0, 2, 42],
+    [0x10, ...record, 0], [0x10, ...Array(65).fill(record).flat()],
+  ];
+  let previous;
+  for (const frame of invalid) {
+    const { host, epoch } = await publish(socket, a);
+    if (previous !== undefined) assert.equal(epoch, previous + 1);
+    previous = epoch;
+    const client = await connect(socket, host, a, 1);
+    const data = message(host);
+    client.send(Uint8Array.of(7));
+    assert.deepEqual(await data, Buffer.from([0, 0, 1, 7]));
+    const ended = once(host, "close"), stopped = once(client, "close");
+    let forwarded = false;
+    client.onmessage = () => { forwarded = true; };
+    host.send(Array.isArray(frame) ? Uint8Array.from(frame) : frame);
+    const [close] = await ended;
+    assert.equal(close.code, 1008);
+    assert.equal(close.reason, "invalid frame");
+    assert.equal((await stopped)[0].code, 1008);
+    assert.equal(forwarded, false);
+  }
+  const good = message(peer);
+  other.host.send(Uint8Array.of(0, 0, 1, 42));
+  assert.deepEqual(await good, Buffer.from([42]));
+});
+
+test("offline LRU coalesces probes for five seconds and host arrival evicts", { timeout }, async (t) => {
+  const { status, socket, json } = await start(t);
+  const probe = () => status("v2/client/" + a);
+  const denied = await probe();
+  assert.equal(denied.code, 503);
+  assert.equal(denied.after, 5);
+  assert.equal((await json("inspect/shard-00")).daily.used, 20);
+  await json("tick/4999"); // One millisecond before expiry.
+  assert.equal((await probe()).code, 503);
+  assert.equal(await json("calls"), 1);
+  await json("tick/1");
+  assert.equal((await probe()).code, 503);
+  assert.equal(await json("calls"), 2);
+  const { host } = await publish(socket, a);
+  await connect(socket, host, a, 1);
+  assert.equal(await json("calls"), 4);
+});
+
+test("room and shard denials have distinct scope, and reset lazily at UTC midnight", { timeout }, async (t) => {
+  // Four 20-credit requests exhaust shard zero, including refused opens.
+  const { socket, status, json } = await start(t, {
+    SHARD_CREDITS: 80, ROOM_HARD_CREDITS: 20, REBALANCE_CREDITS: 0,
   });
-  const a = await pair(socket, first);
-  const control = await host(socket, second);
-  const notice = once(control, "message");
-  const waiting = socket("client/" + second);
-  const [[ticket]] = await Promise.all([notice, once(waiting, "open")]);
-  await midnight();
-  assert.equal((await status("accept/" + second + "/" + ticket.data)).code, 503);
-  await forward(a.client, a.peer, Uint8Array.of(1));
-  assert.equal((await stats()).daily.used, 1);
-  assert.equal((await stats()).rooms.count, 0);
-  assert.deepEqual(Object.keys((await stats()).saved.pending), [first]);
-  // Fill the other 119 credits with a pair, two hosts and 19 legacy pings.
-  await pair(socket, third);
-  await host(socket, shards[0][3]);
-  await host(socket, shards[0][4]);
-  for (let i = 0; i < 19; i++) await ping(a.control);
-  const closed = once(a.client, "close");
-  a.client.send(Uint8Array.of(2));
-  assert.equal((await closed)[0].code, 1013);
+  await publish(socket, a);
+  assert.equal((await status("v2/client/" + a)).code, 429);
+  await publish(socket, b);
+  await publish(socket, c);
+  const denied = await status("v2/host/" + d);
+  assert.equal(denied.code, 429);
+  assert.equal(denied.after, 10);
+  assert.equal(denied.headers["x-relay-scope"], undefined);
+  assert.equal((await status("v2/client/" + b)).code, 429);
+  assert.equal(await json("calls"), 5);
+  await publish(socket, shards[1][0]);
+  await json("tick/10000");
+  await publish(socket, d);
+  const { rows } = await json("inspect/shard-00");
+  assert.deepEqual(rows.map((row) => row.pin), [d]);
 });
 
-test("invalid bindings fail closed and oversized overrides cannot increase defaults", options, async (t) => {
-  for (const value of ["NaN", -1]) {
-    const { status } = await start(t, { SHARD_CREDITS: value });
-    assert.equal((await status("host/" + first)).code, 429);
-  }
-  const { socket, stats } = await start(t, { SHARD_CREDITS: 200_000 });
-  await host(socket, first);
-  assert.equal((await stats()).daily.cap, 100_000);
-});
-
-test("a same-day process crash retains shard and room reservations exactly once", options, async (t) => {
-  // Keep one host below the first SQL boundary and one above both watermarks.
-  // One more open after recovering its 1,500-point reservation hits the cap.
-  const { socket, stats, status, restart } = await start(t, { ROOM_HARD_CREDITS: 1_520 });
-  const { client, peer } = await pair(socket, first);
-  const count = 941; // 60 opening credits + 941 frames = 1,001.
-  let received = 0;
-  const done = new Promise((resolve) => {
-    peer.addEventListener("message", () => {
-      if (++received === count) resolve();
-    });
+test("a busy shard stops borrowing at 85% and preserves a small room's budget", { timeout }, async (t) => {
+  // Two pairs spend 80/100. Five extra frames borrow above soft until 85/100.
+  const { socket } = await start(t, {
+    SHARD_CREDITS: 100, ROOM_SOFT_CREDITS: 41, REBALANCE_CREDITS: 0,
   });
-  for (let i = 0; i < count; i++) client.send(Uint8Array.of(1));
-  await done;
-  await host(socket, second);
-  const before = await stats();
-  assert.equal(before.daily.used, 1_021);
-  assert.equal(before.saved.used, 2_000);
-  assert.equal(before.rooms.total, 1_000);
-  assert.equal(before.saved.pending[first][1], 1_500);
-  assert.equal(before.saved.pending[second][1], 500);
-  await restart(); // SIGKILL bypasses host close callbacks. Reuse the same SQLite files.
-  const cold = await stats();
-  assert.equal(cold.calls, 0);
-  assert.deepEqual(cold.saved, before.saved);
-  assert.deepEqual(cold.rooms, before.rooms);
-  const control = await host(socket, first);
-  await host(socket, second);
-  const warm = await stats();
-  assert.equal(warm.daily.used, 2_040); // Prior shard watermark plus two hosts.
-  assert.equal(warm.saved.writes, before.saved.writes + 2);
-  for (const pin of [first, second])
-    assert.ok(warm.saved.pending[pin][0] > before.saved.pending[pin][0]);
-  const closed = once(control, "close");
-  control.send("ping");
-  assert.equal((await closed)[0].code, 1013);
-  assert.equal((await status("host/" + first)).code, 429);
-});
-
-test("SQLite write cap survives reboot and charges next-day cleanup", options, async (t) => {
-  // Four writes buy one reset, one reservation and one SQL + KV settlement.
-  const { socket, stats, status, restart, midnight } = await start(t, { SHARD_WRITES: 4 });
-  const { control, client } = await pair(socket, first);
-  const closed = once(client, "close");
-  control.close();
-  await closed;
-  const before = await stats();
-  assert.equal(before.saved.writes, 4);
-  assert.equal(before.saved.used, 60);
-  assert.equal(before.rooms.total, 60);
-  await restart();
-  for (const pin of [second, third]) {
-    const denied = await status("host/" + pin);
-    assert.equal(denied.code, 429);
-    assert.equal(denied.scope, undefined);
+  const { host } = await publish(socket, a);
+  const client = await connect(socket, host, a, 1);
+  const other = await publish(socket, b);
+  const peer = await connect(socket, other.host, b, 1);
+  for (let i = 0; i < 4; i++) {
+    const data = message(host);
+    client.send(Uint8Array.of(i));
+    assert.deepEqual(await data, Buffer.from([0, 0, 1, i]));
   }
-  assert.equal((await stats()).calls, 1); // Second denial used the Worker cache.
-  assert.equal((await stats()).saved.writes, 4);
-  await midnight();
-  await host(socket, first);
-  const after = await stats();
-  assert.equal(after.rooms.count, 0);
-  assert.equal(after.saved.writes, 3); // Old row delete + reset + fresh reservation.
-  assert.ok(after.saved.pending[first][0] > before.rooms.epoch);
+  const reply = message(client);
+  host.send(Uint8Array.of(0, 0, 1, 9));
+  assert.deepEqual(await reply, Buffer.from([9]));
+  const ended = once(host, "close"), stopped = once(client, "close");
+  client.send(Uint8Array.of(42));
+  assert.equal((await ended)[0].code, 1013);
+  assert.equal((await stopped)[0].code, 1013);
+  const good = message(peer);
+  other.host.send(Uint8Array.of(0, 0, 1, 42));
+  assert.deepEqual(await good, Buffer.from([42]));
 });
 
-test("legacy alarm drains old per-pin state without resetting live ledgers", options, async (t) => {
-  const { get, socket, stats, midnight } = await start(t);
-  assert.equal(await (await get("alarm/" + first + "/old")).json(), null);
-  const retained = await (await get("alarm/" + first + "/current")).json();
-  assert.equal(retained.opens, 1);
-  await host(socket, second);
-  const shard = (await stats()).saved;
-  const pool = "relay-rebalance-v1";
-  await (await get("replay/shard-00/1")).json();
-  const reserve = (await stats(pool)).saved;
-  await midnight();
-  assert.deepEqual(await (await get("alarm/shard-00/check")).json(), shard);
-  assert.deepEqual(await (await get("alarm/" + pool + "/check")).json(), reserve);
-  assert.equal(await (await get("alarm/" + first + "/check")).json(), null);
+test("host close settles actual usage and a live epoch survives midnight", { timeout }, async (t) => {
+  // One pair, a message, another pair and one more message cost 82 credits.
+  const { socket, json, status } = await start(t, { ROOM_HARD_CREDITS: 82 });
+  const first = await publish(socket, a);
+  const client = await connect(socket, first.host, a, 1);
+  const data = message(first.host);
+  client.send(Uint8Array.of(42));
+  await data;
+  const offline = once(client, "close");
+  first.host.close();
+  assert.equal((await offline)[0].code, 1001);
+  const { rows: [row], daily } = await json("inspect/shard-00");
+  assert.equal(row.used, 41);
+  assert.equal(daily.used, 41);
+  assert.equal(row.epoch, first.epoch);
+  const second = await publish(socket, a);
+  assert.equal(second.epoch, first.epoch + 1);
+  const current = await connect(socket, second.host, a, 1);
+  const last = message(current);
+  second.host.send(Uint8Array.of(0, 0, 1, 42));
+  await last;
+  assert.equal((await status("v2/client/" + a)).code, 429);
+  await json("tick/10000");
+  const next = message(second.host);
+  current.send(Uint8Array.of(43));
+  assert.deepEqual(await next, Buffer.from([0, 0, 1, 43]));
+  const { rows } = await json("inspect/shard-00");
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].epoch, second.epoch);
 });
 
-test("1,000 deterministic rooms share 16 SQLite shards within the free pilot", { timeout: 120_000 }, async (t) => {
-  const { socket, stats } = await start(t);
-  // Keep well below CI file descriptor limits. Closing in batches also checks
-  // that previously settled rows survive subsequent admissions on the shard.
-  const batch = 20;
-  const pins = shards.flat();
-  for (let i = 0; i < pins.length; i += batch) {
-    const hosts = await Promise.all(pins.slice(i, i + batch).map((pin) => host(socket, pin)));
-    await Promise.all(hosts.map(async (ws) => {
-      const closed = once(ws, "close");
-      ws.close();
-      await closed;
+test("coarse grants replay idempotently and an exhausted reserve is negatively cached", { timeout }, async (t) => {
+  // 40/44 crosses 90%. Reserve funds one 20-credit RPC and one 40-credit grant.
+  const { socket, json, get } = await start(t, {
+    SHARD_CREDITS: 44, REBALANCE_CREDITS: 60, REBALANCE_CHUNK_CREDITS: 40,
+  });
+  const { host } = await publish(socket, a);
+  const client = await connect(socket, host, a, 1);
+  assert.equal((await json("inspect/shard-00")).cap, 84);
+  assert.deepEqual(await json("grant/shard-00/1"), { seq: 1, credits: 40 });
+  assert.equal((await get("grant/shard-00/3")).status, 409);
+  await publish(socket, b);
+  await publish(socket, c); // 80/84 triggers a denied refill.
+  assert.equal((await json("inspect/shard-00")).daily.rebalanceExhausted, true);
+  for (let i = 0; i < 4; i++) {
+    const good = message(client);
+    host.send(Uint8Array.of(0, 0, 1, i));
+    await good;
+  }
+  const ended = once(host, "close");
+  host.send(Uint8Array.of(0, 0, 1, 42));
+  assert.equal((await ended)[0].code, 1013);
+  // Initial grant + replay + skipped sequence + one denial, no per-frame RPCs.
+  const pool = await json("inspect/relay-rebalance-v1");
+  assert.equal(pool.grants, 4);
+  assert.equal(pool.daily.used, 60);
+});
+
+test("invalid ceilings fail closed and cannot inflate the free plan", { timeout }, async (t) => {
+  const { status, json } = await start(t, { SHARD_CREDITS: 999999, ROOM_HARD_CREDITS: "bad" });
+  assert.equal((await status("v2/host/" + a)).code, 429);
+  assert.equal((await json("inspect/shard-00")).cap, 100_000);
+});
+
+test("a same-day restart applies a lowered base to the retained ledger", { timeout }, async (t) => {
+  // SIGKILL drops the live host, leaving its 1,000-credit reservation in KV.
+  const initial = await start(t, { SHARD_CREDITS: 2_000, REBALANCE_CREDITS: 0 });
+  await publish(initial.socket, a);
+  const before = await initial.json("inspect/shard-00");
+  assert.equal(before.daily.used, 1_000);
+  await initial.stop();
+  const resumed = await start(t, { SHARD_CREDITS: 1_000, REBALANCE_CREDITS: 0 }, initial.dir);
+  assert.equal((await resumed.status("v2/host/" + a)).code, 429);
+  const after = await resumed.json("inspect/shard-00");
+  assert.equal(after.daily.day, before.daily.day);
+  assert.equal(after.cap, 1_000);
+  assert.equal(after.daily.used, before.daily.used);
+  await resumed.stop();
+});
+
+test("a lost refill reply retries the same sequence without poisoning the edge", { timeout }, async (t) => {
+  // 20/25 is below 90%, but the next 20-credit admission requires a grant.
+  const { socket, status, json } = await start(t, {
+    SHARD_CREDITS: 25, REBALANCE_CREDITS: 60, REBALANCE_CHUNK_CREDITS: 40,
+    LOSE_FIRST_GRANT: 1,
+  });
+  const { host } = await publish(socket, a);
+  const failure = await status("v2/client/" + a);
+  assert.equal(failure.code, 503);
+  assert.equal(failure.after, 5);
+  assert.equal(failure.headers["x-relay-scope"], undefined);
+  assert.equal(failure.headers["cache-control"], "no-store");
+  await json("tick/4999");
+  const cooling = await status("v2/client/" + a);
+  assert.equal(cooling.code, 503);
+  assert.equal(cooling.after, 1);
+  assert.equal(cooling.headers["x-relay-scope"], undefined);
+  assert.equal(cooling.headers["cache-control"], "no-store");
+  assert.equal((await json("inspect/relay-rebalance-v1")).grants, 1);
+  await json("tick/1");
+  await connect(socket, host, a, 1);
+  assert.equal(await json("calls"), 4);
+  const shard = await json("inspect/shard-00");
+  assert.equal(shard.daily.granted, 40);
+  assert.equal(shard.daily.seq, 1);
+  assert.equal(shard.cap, 65);
+  const pool = await json("inspect/relay-rebalance-v1");
+  assert.equal(pool.daily.used, 60);
+  assert.equal(pool.grants, 2);
+});
+
+test("SQLite write exhaustion closes one shard independently of credits", { timeout }, async (t) => {
+  // Day initialization + shard reservation + one room upsert consume three writes.
+  const { socket, status, json } = await start(t, { SHARD_WRITES: 3 });
+  await publish(socket, a);
+  const denied = await status("v2/host/" + b);
+  assert.equal(denied.code, 429);
+  assert.equal(denied.headers["x-relay-scope"], undefined);
+  assert.equal((await status("v2/host/" + c)).code, 429);
+  assert.equal(await json("calls"), 2);
+  const { daily, rows, cap } = await json("inspect/shard-00");
+  assert.equal(daily.writes, 3);
+  assert.ok(daily.used < cap);
+  assert.deepEqual(rows.map((r) => r.pin), [a]);
+  await publish(socket, shards[1][0]);
+  await json("tick/10000");
+  // Deleting yesterday's room takes the write that would fund today's upsert.
+  assert.equal((await status("v2/host/" + b)).code, 429);
+  assert.deepEqual((await json("inspect/shard-00")).rows, []);
+});
+
+test("1,000 deterministic rooms use all sixteen isolated ledgers", { timeout: timeout * 4 }, async (t) => {
+  const { socket, json } = await start(t);
+  // Keep only one wave of sixteen pairs alive to bound CI file descriptors.
+  for (let i = 0; i < pins.length; i += shards.length) {
+    await Promise.all(pins.slice(i, i + shards.length).map(async (pin) => {
+      const { host } = await publish(socket, pin);
+      const client = await connect(socket, host, pin, 1);
+      const received = message(host);
+      client.send(Buffer.from(pin));
+      assert.deepEqual((await received).subarray(3), Buffer.from(pin));
+      const closed = once(client, "close");
+      host.close();
+      assert.equal((await closed)[0].code, 1001);
     }));
   }
-  let credits = 0;
-  let rows = 0;
-  let writes = 0;
-  for (const [index, pins] of shards.entries()) {
-    const state = await stats("shard-" + String(index).padStart(2, "0"));
-    assert.ok(pins.length > 0);
-    assert.equal(state.rooms.count, pins.length);
-    assert.equal(state.rooms.total, pins.length * 20);
-    assert.equal(state.saved.used, state.rooms.total);
-    rows += state.rooms.count;
-    credits += state.saved.used;
-    writes += state.saved.writes;
+  assert.equal(await json("calls"), 2 * pins.length);
+  for (const [index, expected] of shards.entries()) {
+    const { rows, daily } = await json("inspect/shard-" + String(index).padStart(2, "0"));
+    assert.ok(expected.length > 0);
+    assert.deepEqual(rows.map((row) => row.pin).sort(), [...expected].sort());
+    assert.ok(rows.every((row) => row.used === 41)); // Two opens and one message.
+    assert.ok(daily.used >= 41 * expected.length && daily.used < 41 * expected.length + 1_000);
   }
-  assert.equal(rows, 1_000);
-  assert.equal(credits, 20_000);
-  // A KV reservation, a room settlement and its KV update per short host,
-  // plus one daily reset per shard. No second SQL write on admission.
-  assert.equal(writes, rows * 3 + shards.length);
-  assert.ok(writes < 72_000); // Independent shard write ceiling.
-  assert.ok(credits <= 85_000 * 20); // Free pilot ceiling in message units.
 });
