@@ -2,6 +2,9 @@
 //! ignored; required fields fail decoding so unknown states never render as
 //! "off" or "zero".
 
+#[path = "../../shared/quota_sample.rs"]
+mod quota_sample;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -542,9 +545,17 @@ impl QuotaEntry {
         self.unit.as_deref() == Some("percent")
     }
 
-    /// A wallet balance never renews and may be sampled without a reset time.
-    pub fn is_lifetime_total(&self) -> bool {
-        self.kind.as_deref() == Some("balance")
+    pub(crate) fn can_sample(&self, now: i64) -> bool {
+        self.error.is_none()
+            && quota_sample::measurement(
+                self.used,
+                self.limit,
+                self.reset_at.as_deref(),
+                self.window_seconds,
+                self.kind.as_deref(),
+                now,
+            )
+            .is_ok()
     }
 
     pub fn is_warning(&self) -> bool {

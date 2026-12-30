@@ -63,6 +63,8 @@ codex-mixin plugin account remove alternate --id workbuddy-proxy --purpose acces
 
 声明 `supports_quota: true` 的插件可通过既有 `provider.fetch_quota` 返回 `windows`。API 1.1 增加可选的窗口字段 `kind`（`subscription`、`plan`、`balance`）、`balance`、`credits`（主额度结束后还有可用积分）、`free`、`marker`（0–100 的刻度）、`outlasts`、`runs_out`、`runs_out_at`（毫秒）和 `sessions: { used, limit, reset_at? }`。余额型窗口可以省略已用和总额。老包仍使用原有字段。CLI 的 `quota --json` 和面板现有额度查询展示扩展信息。窗口元数据目前用于观测，不对 Mixin 路由作自动承诺。
 
+为共享设备按百分比分摊时，窗口须有有效的 `used`、`limit` 和可验证的周期：定期额度返回 `reset_at`，可选 `window_seconds` 用于确定本期起点；明确不重置的钱包返回 `kind: "balance"`。未开始的周期可以在用量为零时只返回时长。仅有 `unit: "credits"` 或 `credits: true` 不会让窗口变成永久额度；缺少边界仍可展示，但不能签发这种分摊。
+
 ## 交互式认证及文件解析
 
 支持 `auth.interactive@1` 的插件还需批准 `auth.callback:KEY` 和认证 HTTPS 来源。通过 `codex-mixin plugin account login --id PLUGIN --method METHOD` 启动已知的供应商登录方式。可选 `--purpose KEY` 选择已获授权的凭据槽，`--name NAME` 将登录结果写入新的未激活档案，`--no-open` 只显示批准的验证地址。已有 CLI 浏览器登录动作继续使用原有授权。

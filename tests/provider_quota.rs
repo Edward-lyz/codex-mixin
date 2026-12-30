@@ -21,15 +21,12 @@ async fn go_quota_output(status: axum::http::StatusCode, response: Value, args: 
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let mut provider = ProviderPreset::OpenCodeGo.create("my-plan", "go-fixture");
     provider.base_url = base;
-    let output = read_go_quota(provider, args).await;
+    let output = read_quota(provider, args).await;
     server.abort();
     output
 }
 
-async fn read_go_quota(
-    provider: codex_mixin::provider::ProviderDefinition,
-    args: &[&str],
-) -> String {
+async fn read_quota(provider: codex_mixin::provider::ProviderDefinition, args: &[&str]) -> String {
     let root = tempfile::tempdir().unwrap();
     let config = StoredGatewayConfig {
         providers: vec![provider],
@@ -65,7 +62,7 @@ async fn go_key_rejects_a_quota_override_on_another_origin() {
     let mut provider = ProviderPreset::OpenCodeGo.create("my-plan", "go-fixture");
     provider.base_url = format!("http://localhost:{}/zen/go", address.port());
     provider.quota_url = Some(format!("http://{address}/v1/usage?marker=go-fixture"));
-    let output = read_go_quota(provider, &["--json"]).await;
+    let output = read_quota(provider, &["--json"]).await;
     let rows: Vec<Value> = serde_json::from_str(&output).unwrap();
     assert!(rows[0]["error"].as_str().unwrap().contains("same origin"));
 }
@@ -335,4 +332,42 @@ async fn cny_counters_require_the_sites_exchange_rate() {
     assert_eq!(row["remaining"], 14.0);
     assert_eq!(row["used"], 3.5);
     assert_eq!(row["limit"], Value::Null);
+}
+
+#[tokio::test]
+async fn oneapi_monthly_rows_keep_only_the_reported_quota_boundary() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new()
+        .route(
+            "/dated",
+            get(|| async {
+                Json(json!({"data":{"used_quota":80,"month_quota_limit":100,
+            "reset_at":"2099-02-01T00:00:00+08:00","window_seconds":2678400}}))
+            }),
+        )
+        .route(
+            "/undated",
+            get(|| async {
+                Json(json!({"data":{"used_quota":80,"month_quota_limit":100,
+            "expires_at":4070908800_i64}}))
+            }),
+        );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    for (path, reset) in [
+        ("dated", Some("2099-02-01T00:00:00+08:00")),
+        ("undated", None),
+    ] {
+        let mut provider = ProviderPreset::Custom.create("my-plan", "local-fixture");
+        provider.base_url = base.clone();
+        provider.quota_url = Some(format!("{base}/{path}"));
+        provider.quota_username = Some("fixture".into());
+        provider.quota_parser = codex_mixin::provider::ProviderQuotaParser::BaiduOneApi;
+        let rows: Vec<Value> =
+            serde_json::from_str(&read_quota(provider, &["--json"]).await).unwrap();
+        assert_eq!(rows[0]["used"].as_f64(), Some(80.0));
+        assert_eq!(rows[0]["reset_at"].as_str(), reset);
+        assert_eq!(rows[0]["window_seconds"].as_u64(), reset.map(|_| 2678400));
+    }
+    server.abort();
 }

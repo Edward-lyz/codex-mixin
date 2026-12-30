@@ -6,11 +6,22 @@ use std::convert::Infallible;
 /// account's initial balance. A 1:3:4 price split must include local work.
 #[tokio::test]
 async fn sampled_window_attributes_two_shares_and_local_usage() {
+    exercise_sampled_window(false).await;
+}
+
+#[tokio::test]
+async fn sampled_absolute_quota_charges_the_spender_when_capacity_changes() {
+    exercise_sampled_window(true).await;
+}
+
+async fn exercise_sampled_window(absolute: bool) {
     let root = tempfile::tempdir().unwrap();
     let cache_keys = Arc::new(Mutex::new(Vec::new()));
     let observed = cache_keys.clone();
     let used = Arc::new(AtomicUsize::new(1900));
     let usage = used.clone();
+    let wallet = Arc::new(Mutex::new((80u64, 100u64)));
+    let balance = wallet.clone();
     let resumed_reads = Arc::new(AtomicUsize::new(0));
     let reads = resumed_reads.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -29,8 +40,13 @@ async fn sampled_window_attributes_two_shares_and_local_usage() {
             "/quota",
             get(move || {
                 let used = usage.load(Ordering::SeqCst) as f64 / 100.0;
+                let (spend, cap) = *balance.lock().unwrap();
                 let reads=reads.clone();
                 async move {
+                    if absolute {
+                        return Json(json!({"unit":"requests","limit":cap,"used":spend,
+                            "reset_at":"2099-01-01T00:00:00Z"}));
+                    }
                     if used==5.0 {
                         // Two callers racing to wake the idle meter must wait
                         // for the same slow observation of a later week.
@@ -132,7 +148,7 @@ async fn sampled_window_attributes_two_shares_and_local_usage() {
             .unwrap();
         paired["key"].as_str().unwrap().to_owned()
     };
-    let a = issue("one", 2).await;
+    let a = issue("one", if absolute { 5 } else { 2 }).await;
     let b = issue("two", 50).await;
     let send = async |model: &str, key: &str| {
         let mount = if key == "local-only" { "" } else { "/mixin" };
@@ -172,6 +188,36 @@ async fn sampled_window_attributes_two_shares_and_local_usage() {
     };
     let initial = readings().await;
     assert_eq!(initial["one"]["used"].as_f64(), Some(0.0));
+    if absolute {
+        let wait_meter = async |name: &str, expected: f64| {
+            tokio::time::timeout(STARTUP_TIMEOUT, async {
+                loop {
+                    let rows = readings().await;
+                    if rows[name]["used"].as_f64() == Some(expected) {
+                        return rows;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .expect("absolute debit should settle at the current limit")
+        };
+        // Only A spent during the top-up. Its cost is 20 / 200, even
+        // though upstream utilization fell from 80% to 50%.
+        assert_eq!(send("small-weights", &a).await, StatusCode::OK);
+        *wallet.lock().unwrap() = (100, 200);
+        assert_eq!(wait_meter("one", 10.).await["two"]["used"], 0.);
+        assert_eq!(
+            send("small-weights", &a).await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        // The next 8 / 200 was B's alone; no prior pending A weight remains.
+        assert_eq!(send("small-weights", &b).await, StatusCode::OK);
+        *wallet.lock().unwrap() = (108, 200);
+        assert_eq!(wait_meter("two", 4.).await["one"]["used"], 10.);
+        server.abort();
+        return;
+    }
     let directory: Value = client
         .get(format!("{base}/mixin/v1/models"))
         .bearer_auth(&a)
@@ -365,6 +411,57 @@ async fn sampled_window_attributes_two_shares_and_local_usage() {
     let fresh = readings().await;
     assert_eq!(fresh["one"]["used"].as_f64(), Some(0.0));
     assert_eq!(fresh["two"]["used"].as_f64(), Some(0.0));
+    drop(resumed);
+    // Now miss a reset without a measured span. The two just-completed remote
+    // requests must not split a balance from an unidentified intervening window.
+    let mut devices: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    for grant in devices.as_array_mut().unwrap() {
+        let meter = &mut grant["meters"][0];
+        let past = now - 10 * 86400;
+        meter["reset_at"] = json!(past);
+        for key in ["activity_at", "attempted_at", "checked_at"] {
+            meter["sample"][key] = json!(past);
+        }
+    }
+    fs::write(&path, serde_json::to_vec(&devices).unwrap()).unwrap();
+    used.store(700, Ordering::SeqCst);
+    let mut resumed = common::Gateway(
+        common::tokio_cli(root.path())
+            .args(["--no-tui", "start", "--bind", "127.0.0.1:0"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap(),
+    );
+    let runtime = wait_for_runtime(&root.path().join("runtime.json"), &mut resumed.0).await;
+    let response = client
+        .post(format!("http://{}/mixin/v1/responses", runtime.bind))
+        .bearer_auth(&b)
+        .json(&json!({"model":"small-weights","input":"wake","stream":true}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(response.contains("response.completed"));
+    let baseline = readings().await;
+    for name in ["one", "two"] {
+        assert_eq!(baseline[name]["used"].as_f64(), Some(0.));
+        assert_eq!(baseline[name]["unattributed"].as_f64(), Some(7.));
+    }
+    used.store(800, Ordering::SeqCst);
+    tokio::time::timeout(STARTUP_TIMEOUT, async {
+        while readings().await["two"]["used"].as_f64() != Some(1.) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(readings().await["one"]["used"].as_f64(), Some(0.));
     server.abort();
 }
 
