@@ -24,6 +24,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - name: Fetch the deployed sharded v1 Worker for the rollback test
+        # The default shallow checkout lacks the exact source running before v2.
+        run: git fetch --no-tags --depth=1 origin dadd832a046e0341b1be818a9c9de4bc5f35ce4b
       - uses: actions/setup-node@v6
         with:
           # Node 24 LTS provides native WebSocket and supports the pinned workerd.

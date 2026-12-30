@@ -2,7 +2,7 @@
 // node --test tests/relay_budget.mjs. The real Worker runs under workerd
 // with a temporary SQLite namespace and NO Cloudflare account credentials.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -30,10 +30,17 @@ const [a, b, c, d] = shards[0];
 const timeout = 30_000; // Allow cold workerd startup on shared CI runners.
 const mib = 1_048_576; // v2 inbound frame boundary.
 const fixtureTime = Date.now(); // A retained-ledger restart must use the same UTC day.
+const dayMs = 86_400_000;
+// The sharded Worker deployed before v2. Exercise its actual read and write
+// paths on the same SQLite files, even after main moves to the new protocol.
+const shardedV1 = "dadd832a046e0341b1be818a9c9de4bc5f35ce4b";
 
-async function start(t, limits = {}, retainedDir) {
+async function start(t, limits = {}, retainedDir, v1 = false) {
   const dir = retainedDir ?? await mkdtemp(join(tmpdir(), "mixin-budget-"));
-  await copyFile(join(root, "src/index.js"), join(dir, "index.js"));
+  if (v1) {
+    await writeFile(join(dir, "index.js"), execFileSync("git",
+      ["show", shardedV1 + ":cloudflare/relay/src/index.js"], { cwd: root }));
+  } else await copyFile(join(root, "src/index.js"), join(dir, "index.js"));
   await mkdir(join(dir, "state"), { recursive: true });
   // Only this isolated workerd entrypoint owns the test clock. The deployed
   // module has no test URL, clock override, or path to the internal ledger.
@@ -42,18 +49,28 @@ async function start(t, limits = {}, retainedDir) {
     `
     import relay, { Relay as Production } from "./index.js";
     // Ten seconds to UTC midnight gives room for two five-second TTLs.
-    const day = 86_400_000;
+    const day = ${dayMs};
     let now = (Math.floor(${fixtureTime}/day) + 2) * day - 10_000;
     Date.now = () => now;
     let calls = 0;
     export class Relay extends Production {
       fetch(req) {
+        const path = new URL(req.url).pathname;
+        if (path === "/drop-base" || path === "/bad-room") {
+          const daily = this.ctx.storage.kv.get("daily");
+          if (path === "/drop-base") delete daily.base;
+          // One more than the absolute 6,000-credit limit, even before overrides.
+          else this.ctx.storage.sql.exec("UPDATE room_usage SET used = 6001");
+          this.ctx.storage.kv.put("daily", daily);
+          return Response.json(daily);
+        }
         if (new URL(req.url).pathname === "/inspect") {
           return Response.json({
             daily: this.ctx.storage.kv.get("daily"),
-            cap: this.pool ? undefined : this.cap,
+            cap: this.daily?.cap,
             grants: this.grants ?? 0,
-            rows: this.sql ? [...this.sql.exec("SELECT * FROM room_usage")] : [],
+            rows: this.pool || this.rebalancer ? [] :
+              [...this.ctx.storage.sql.exec("SELECT * FROM room_usage")],
           });
         }
         const result = super.fetch(req);
@@ -73,6 +90,8 @@ async function start(t, limits = {}, retainedDir) {
         if (route === "calls" || route === "tick") return Response.json(calls);
         if (route === "inspect")
           return env.ROOMS.getByName(name).fetch("https://test.invalid/inspect");
+        if (route === "drop-base" || route === "bad-room")
+          return env.ROOMS.getByName(name).fetch("https://test.invalid/" + route);
         if (route === "grant")
           return env.ROOMS.getByName("relay-rebalance-v1").fetch(
             "https://test.invalid/grant/" + Math.floor(now/day) + "/" + name + "/" + seq);
@@ -130,7 +149,7 @@ async function start(t, limits = {}, retainedDir) {
   const port = JSON.parse(line).port;
   assert.ok(port);
   const socket = (path) => {
-    const ws = new WebSocket("ws://127.0.0.1:" + port + "/_mixin/v2/" + path);
+    const ws = new WebSocket("ws://127.0.0.1:" + port + "/_mixin/" + (v1 ? "" : "v2/") + path);
     ws.binaryType = "arraybuffer";
     t.after(() => {
       if (ws.readyState === WebSocket.OPEN) ws.close();
@@ -196,6 +215,7 @@ async function message(ws, openingClient) {
     settled.catch(() => {});
     failed.catch(() => {});
     const [[{ data }]] = await Promise.race([settled, failed]);
+    if (typeof data === "string" && !ws.url.includes("/_mixin/v2/")) return data;
     assert.ok(data instanceof ArrayBuffer);
     return Buffer.from(data);
   } finally {
@@ -429,7 +449,10 @@ test("host close settles actual usage and a live epoch survives midnight", { tim
   const { rows: [row], daily } = await json("inspect/shard-00");
   assert.equal(row.used, 41);
   assert.equal(daily.used, 41);
-  assert.equal(row.epoch, first.epoch);
+  // 6,000 room credits at 20 per open give READY 300 epochs per day.
+  // Storage retains v1's millisecond range while the host sees the compact u32.
+  assert.equal(row.epoch, daily.day * dayMs + 1);
+  assert.equal(first.epoch, daily.day * 300 + 1);
   const second = await publish(socket, a);
   assert.equal(second.epoch, first.epoch + 1);
   const current = await connect(socket, second.host, a, 1);
@@ -443,7 +466,7 @@ test("host close settles actual usage and a live epoch survives midnight", { tim
   assert.deepEqual(await next, Buffer.from([0, 0, 1, 43]));
   const { rows } = await json("inspect/shard-00");
   assert.equal(rows.length, 1);
-  assert.equal(rows[0].epoch, second.epoch);
+  assert.equal(rows[0].epoch, row.epoch + 1);
 });
 
 test("coarse grants replay idempotently and an exhausted reserve is negatively cached", { timeout }, async (t) => {
@@ -458,7 +481,7 @@ test("coarse grants replay idempotently and an exhausted reserve is negatively c
   assert.equal((await get("grant/shard-00/3")).status, 409);
   await publish(socket, b);
   await publish(socket, c); // 80/84 triggers a denied refill.
-  assert.equal((await json("inspect/shard-00")).daily.rebalanceExhausted, true);
+  assert.equal((await json("inspect/shard-00")).daily.exhausted, true);
   for (let i = 0; i < 4; i++) {
     const good = message(client);
     host.send(Uint8Array.of(0, 0, 1, i));
@@ -477,6 +500,157 @@ test("invalid ceilings fail closed and cannot inflate the free plan", { timeout 
   const { status, json } = await start(t, { SHARD_CREDITS: 999999, ROOM_HARD_CREDITS: "bad" });
   assert.equal((await status("v2/host/" + a)).code, 429);
   assert.equal((await json("inspect/shard-00")).cap, 100_000);
+});
+
+test("same-day v1 to v2 to v1 preserves existing and new shard ledgers", { timeout }, async (t) => {
+  // The old shard crosses 100 credits during v2. The reserve covers one
+  // 60-credit grant and its 20-credit RPC. The new shard needs no grant.
+  const limits = { SHARD_CREDITS: 100, REBALANCE_CREDITS: 80, REBALANCE_CHUNK_CREDITS: 60 };
+  const original = await start(t, limits, undefined, true);
+  const publisher = original.socket("host/" + a);
+  assert.equal(await message(publisher), "ready");
+  const receiver = original.socket("client/" + a);
+  const ticket = await message(publisher, receiver);
+  const tunnel = original.socket("accept/" + a + "/" + ticket);
+  await once(tunnel, "open");
+  const packet = message(tunnel);
+  receiver.send(Uint8Array.of(1));
+  assert.deepEqual(await packet, Buffer.from([1]));
+  const retired = once(publisher, "close");
+  publisher.close();
+  await retired;
+  const originalShard = await original.json("inspect/shard-00");
+  // One host, a prepaid client/accept pair and one message.
+  assert.equal(originalShard.daily.used, 61);
+  assert.equal(originalShard.rows[0].used, 61);
+  const baseEpoch = originalShard.daily.day * dayMs;
+  assert.equal(originalShard.rows[0].epoch, baseEpoch + 1);
+  await original.stop();
+
+  const v2 = await start(t, limits, original.dir);
+  const cases = [
+    ["shard-00", a, 103, 160, 2],
+    ["shard-01", shards[1][0], 42, 100, 1],
+  ];
+  for (const [shard, pin, used] of cases) {
+    const { host } = await publish(v2.socket, pin);
+    const client = await connect(v2.socket, host, pin, 1);
+    const request = message(host);
+    client.send(Uint8Array.of(1));
+    assert.deepEqual(await request, Buffer.from([0, 0, 1, 1]));
+    const response = message(client);
+    host.send(Uint8Array.of(0, 0, 1, 2));
+    assert.deepEqual(await response, Buffer.from([2]));
+    const closed = once(client, "close");
+    host.close();
+    assert.equal((await closed)[0].code, 1001);
+    const snapshot = await v2.json("inspect/" + shard);
+    assert.equal(snapshot.daily.used, used);
+    assert.equal(snapshot.rows[0].used, used);
+  }
+  await v2.stop();
+
+  const rollback = await start(t, limits, original.dir, true);
+  for (const [shard, pin, used, cap, generation] of cases) {
+    const host = rollback.socket("host/" + pin);
+    assert.equal(await message(host), "ready");
+    const active = await rollback.json("inspect/" + shard);
+    assert.equal(active.cap, cap);
+    assert.equal(active.daily.base, limits.SHARD_CREDITS);
+    assert.equal(active.daily.seq, Number(shard === "shard-00"));
+    assert.equal(active.daily.exhausted, false);
+    assert.equal(active.rows[0].epoch, baseEpoch + generation);
+    assert.equal(active.daily.pending[pin][0], baseEpoch + generation + 1);
+    const pong = message(host);
+    host.send("ping");
+    assert.equal(await pong, "pong");
+    const closed = once(host, "close");
+    host.close();
+    await closed;
+    const settled = await rollback.json("inspect/" + shard);
+    assert.equal(settled.daily.used, used + 21); // v1 open and ping.
+    assert.equal(settled.rows[0].used, used + 21);
+    assert.equal(settled.rows[0].epoch, baseEpoch + generation + 1);
+    assert.deepEqual(settled.daily.pending, {});
+  }
+  await rollback.stop();
+});
+
+test("a crashed v1 registration keeps its reserved credits and epoch through v2", { timeout }, async (t) => {
+  const original = await start(t, {}, undefined, true);
+  const host = original.socket("host/" + a);
+  assert.equal(await message(host), "ready");
+  const before = await original.json("inspect/shard-00");
+  assert.equal(before.daily.used, 1_000);
+  assert.deepEqual(before.rows, []);
+  const [epoch, reserved] = before.daily.pending[a];
+  assert.equal(reserved, 500);
+  await original.stop(); // No close callback: v1 has only its KV reservation.
+  const v2 = await start(t, {}, original.dir);
+  const resumed = await publish(v2.socket, a);
+  assert.equal(resumed.epoch, before.daily.day * 300 + 2);
+  const closed = once(resumed.host, "close");
+  resumed.host.close();
+  await closed;
+  const after = await v2.json("inspect/shard-00");
+  assert.equal(after.daily.used, before.daily.used + 20);
+  assert.deepEqual(after.daily.pending, {});
+  assert.equal(after.rows[0].epoch, epoch + 1);
+  assert.equal(after.rows[0].used, reserved + 20);
+  await v2.stop();
+});
+
+test("an unreadable same-day shard preserves its debit and rejects admission", { timeout }, async (t) => {
+  const original = await start(t, {}, undefined, true);
+  const host = original.socket("host/" + a);
+  assert.equal(await message(host), "ready");
+  const closed = once(host, "close");
+  host.close();
+  await closed;
+  const damaged = await original.json("drop-base/shard-00");
+  assert.equal(damaged.used, 20);
+  const other = original.socket("host/" + shards[1][0]);
+  assert.equal(await message(other), "ready");
+  const retired = once(other, "close");
+  other.close();
+  await retired;
+  const intact = await original.json("bad-room/shard-01");
+  await original.stop();
+  const resumed = await start(t, {}, original.dir);
+  assert.equal((await resumed.status("v2/host/" + a)).code, 503);
+  assert.deepEqual((await resumed.json("inspect/shard-00")).daily, damaged);
+  assert.equal((await resumed.status("v2/host/" + shards[1][0])).code, 503);
+  const rejected = await resumed.json("inspect/shard-01");
+  assert.deepEqual(rejected.daily, intact);
+  assert.equal(rejected.rows[0].used, 6_001);
+  await resumed.json("tick/10000");
+  await publish(resumed.socket, a);
+  await resumed.stop();
+});
+
+test("a zero base still lets a previously funded shard refill as in v1", { timeout }, async (t) => {
+  // 40 of 44 triggers the first grant. The reserve covers two 40-credit
+  // grants and two 20-credit RPCs across the configuration change.
+  const limits = { SHARD_CREDITS: 44, REBALANCE_CREDITS: 120, REBALANCE_CHUNK_CREDITS: 40 };
+  const original = await start(t, limits);
+  for (const pin of [a, b]) {
+    const { host } = await publish(original.socket, pin);
+    const ended = once(host, "close");
+    host.close();
+    await ended;
+  }
+  const before = await original.json("inspect/shard-00");
+  assert.equal(before.daily.cap, 84);
+  assert.equal(before.daily.used, 40);
+  await original.stop();
+  const resumed = await start(t, { ...limits, SHARD_CREDITS: 0 }, original.dir);
+  await publish(resumed.socket, c);
+  const after = await resumed.json("inspect/shard-00");
+  assert.equal(after.daily.base, 0);
+  assert.equal(after.daily.seq, 2);
+  assert.equal(after.daily.cap, 80);
+  assert.equal((await resumed.status("v2/host/" + shards[1][0])).code, 429);
+  await resumed.stop();
 });
 
 test("a same-day restart applies a lowered base to the retained ledger", { timeout }, async (t) => {
@@ -518,7 +692,7 @@ test("a lost refill reply retries the same sequence without poisoning the edge",
   await connect(socket, host, a, 1);
   assert.equal(await json("calls"), 4);
   const shard = await json("inspect/shard-00");
-  assert.equal(shard.daily.granted, 40);
+  assert.equal(shard.daily.cap - shard.daily.base, 40);
   assert.equal(shard.daily.seq, 1);
   assert.equal(shard.cap, 65);
   const pool = await json("inspect/relay-rebalance-v1");

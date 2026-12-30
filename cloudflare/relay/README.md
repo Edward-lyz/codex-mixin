@@ -24,7 +24,7 @@
 1. 每次开始新分享时，发布端生成独立证书和私钥，私钥以仅机主可读的文件保存在本机。邀请格式为 `mixin+e2e://mixin.edwardlyz.top/<指纹>#<一次性凭据>`。指纹为证书 DER 的 SHA-256，以无填充 Base64URL 编码。凭据不进入 WebSocket URL。
 2. 分享端连接 `/_mixin/v2/host/<指纹>`。接收端连接 `/_mixin/v2/client/<指纹>`。两端都用 GET 升级 WebSocket，禁止查询参数、Origin 和 Authorization。分享端的一条连接可承载同一房间的 16 个接收端，无需额外的 accept 连接。重复注册返回 409，已有分享端保持在线。
 3. 分享端先发公开证书。接收端比对短链指纹，以这张证书为唯一信任根校验证书、主机名和密钥持有证明。内层 TLS 1.3 只允许 [X25519MLKEM768](https://docs.rs/rustls/0.23.49/rustls/crypto/aws_lc_rs/kx_group/static.X25519MLKEM768.html)，混合 X25519 和 [ML-KEM-768](https://csrc.nist.gov/pubs/fips/203/final)。两端先检查协商结果，再传输 HTTP/2 请求、配对凭据与设备密钥。握手失败会断开连接。后量子保护覆盖密钥交换，证书身份签名仍为传统算法。外层 WSS 与上游连接各自独立协商。
-4. 可审阅 [接收端 TLS 与连接池](../../src/core/provider/tunnel.rs)、[分享端 TLS 与流式合包](../../src/runtime/server/relay/encrypted.rs)、[设备授权](../../src/infra/config/devices/mod.rs)。中继自身不解析 TLS，也不验证应用的授权策略。
+4. 可审阅 [接收端 TLS 与连接池](../../src/core/provider/tunnel/mod.rs)、[分享端 TLS 与流式合包](../../src/runtime/server/relay/encrypted/mux.rs)、[设备授权](../../src/infra/config/devices/mod.rs)。中继自身不解析 TLS，也不验证应用的授权策略。
 
 ## v2 二进制协议
 
@@ -53,7 +53,7 @@
 | `ROOM_SOFT_CREDITS` | 800 | 分片繁忙时的房间上限 |
 | `ROOM_HARD_CREDITS` | 6,000 | 每个房间的绝对上限 |
 
-变量只能下调，非法值按 0 处理。分片当天可用额度等于当前配置的初始额度加上当天已获批的追加额度，重新部署时立即按新配置计算。使用量低于 85% 时，房间可借用闲余额度直至硬上限。达到 85% 后保护用量较低的房间。达到 90% 或剩余额度不足以接纳本次请求时，分片按日期、分片名和序号申请追加额度。储备池返回 429 后当天停止申请。网络故障或超时时，额度不足的建连返回 503，下次沿用同一序号重试，避免重复分配。
+变量只能下调，非法值按 0 处理。同一天重新部署时，分片基础额度与已获批的追加额度分别受原账本和新配置中较低的上限约束。使用量低于 85% 时，房间可借用闲余额度直至硬上限。达到 85% 后保护用量较低的房间。达到 90% 或剩余额度不足以接纳本次请求时，分片按日期、分片名和序号申请追加额度。储备池返回 429 后当天停止申请。网络故障或超时时，额度不足的建连返回 503，下次沿用同一序号重试，避免重复分配。
 
 分片在 SQLite KV 的 `daily` 记录中每次预留 1,000 点，房间每次预留 500 点。分享端断开时结算房间用量，调度时结算分片用量。休眠恢复时按已预留额度计费，未使用的部分可能损失。跨日按需清理。v2 不创建定时任务，只处理旧版已安排的过期房间清理。
 
@@ -61,9 +61,15 @@ SQLite 写入独立计数，包含 KV 写入、房间记录更新和跨日删除
 
 离线返回 503 和 `Retry-After: 5`。每个 Worker 实例最多缓存 2,000 个离线指纹，5 秒后失效，分享端连接时立即清除。房间预算耗尽只影响本房间。分片耗尽后，该实例会缓存该分片的 429 至 UTC 次日。使用中的连接耗尽额度时以 1013 关闭，重连时按 429 的 `Retry-After` 等待。
 
+## 同日回滚
+
+回滚时先断开 v2 连接，恢复 [分片版 v1 Worker](https://github.com/Edward-lyz/codex-mixin/commit/dadd832a046e0341b1be818a9c9de4bc5f35ce4b)，再用 v1 网关重连。保留原有 `ROOMS` 命名空间和当日账本。两版共用 `base`、`cap`、`exhausted`、`pending` 及调拨序号。SQLite 保留 v1 的毫秒区间代次，只有 v2 的 READY 帧使用紧凑的 u32 代次。中断前未结算的预留仍计入当日用量。
+
+当天的分片账本缺少必要字段或额度不合法时，建连返回 503，并保留原记录。核对账本和版本，避免清空额度重试。日期有效的旧账本在下一个 UTC 日按正常流程重置。
+
 ## 复现部署
 
-使用已登录的 Cloudflare CLI，在本目录执行下列命令。独立部署时将 `cloudflare.config.ts` 中的 Worker 名、路由和区域改为你管理的值。客户端构建也需同步更新 `COMMUNITY`、`LINK` 和 WebSocket 路径。
+使用已登录的 Cloudflare CLI，在本目录执行下列命令。版本往返测试从 Git 读取线上分片版 v1 源码，浅克隆需先执行 `git fetch --no-tags --depth=1 origin dadd832a046e0341b1be818a9c9de4bc5f35ce4b`。独立部署时将 `cloudflare.config.ts` 中的 Worker 名、路由和区域改为你管理的值。客户端构建也需同步更新 `COMMUNITY`、`LINK` 和 WebSocket 路径。
 
 ```sh
 npm ci
