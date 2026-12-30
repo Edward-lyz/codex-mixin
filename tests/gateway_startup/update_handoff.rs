@@ -195,8 +195,8 @@ fn manager_upgrade_restarts_once_preserves_other_profiles_and_retries_unless_sto
 }
 
 #[cfg(target_os = "macos")]
-#[test]
-fn launch_agent_file_limit_migration() {
+#[tokio::test]
+async fn launch_agent_file_limit_migration() {
     use codex_mixin::platform::{
         StartupServiceSpec, home_dir_required, install_startup_service,
         startup_service_matches_gateway, startup_service_status,
@@ -229,6 +229,10 @@ fn launch_agent_file_limit_migration() {
     let path = home
         .join("Library/LaunchAgents")
         .join(format!("local.codex-mixin.{id}.service.plist"));
+    // The status probe allows two seconds for --version. Give a freshly
+    // linked CLI its first launch under the normal test command timeout.
+    let version = daemon_control(&root, &["--version"]).await;
+    assert!(version.status.success(), "{version:?}");
     let cli = common::cli(&root);
     let codex_home = root.join("codex");
     let spec = StartupServiceSpec {
