@@ -31,15 +31,16 @@ const LIMITS = {
   REBALANCE_CREDITS: 100_000,
   REBALANCE_CHUNK_CREDITS: 10_000, // Amortize RPCs over a tenth of a base share.
   ROOM_SOFT_CREDITS: 800, // Protect lighter rooms when a shard gets busy.
-  ROOM_HARD_CREDITS: 6_000, // Bound the cost of any one publishing certificate.
 };
+const MAX_SHARD_CREDITS = LIMITS.SHARD_CREDITS + LIMITS.REBALANCE_CREDITS;
 const BORROW_UNTIL = 0.85; // Protect the last 15% for below-soft rooms.
 const REFILL_AT = 0.90; // Ask for more with a chunk's worth of headroom left.
 const SHARD_FLUSH = 1_000, ROOM_FLUSH = 500; // Batch writes, with finer per-room accounting.
 const DAY = 86_400_000; // Unix milliseconds in a UTC budget day.
-// A purged room can have had at most hard/request registrations per day.
-// Give each UTC day a disjoint epoch range without retaining old pins.
-const EPOCHS_PER_DAY = Math.floor(LIMITS.ROOM_HARD_CREDITS / REQUEST);
+// Each registration costs one DO request. Even with the entire shared
+// reserve in one shard, adjacent UTC days have disjoint READY ranges.
+const EPOCHS_PER_DAY = Math.floor(MAX_SHARD_CREDITS / REQUEST);
+const MAX_READY_EPOCH = 0xffff_ffff; // READY carries an unsigned 32-bit epoch.
 const SECOND = 1_000; // Retry-After uses seconds.
 const today = () => Math.floor(Date.now() / DAY);
 const RPC_TIMEOUT = 5_000; // Bound the rare critical section below the DO reset timeout.
@@ -282,9 +283,9 @@ export class Relay extends DurableObject {
       const [reservedEpoch = 0, reserved = 0] = pending ?? [];
       const dayStart = this.daily.day * DAY;
       // A lower operator limit must not invalidate previously legal usage.
-      if (reserved > LIMITS.ROOM_HARD_CREDITS ||
+      if (reserved > MAX_SHARD_CREDITS ||
           (row && (!Number.isSafeInteger(row.used) || row.used < 0 ||
-          row.used > LIMITS.ROOM_HARD_CREDITS ||
+          row.used > MAX_SHARD_CREDITS ||
           !Number.isSafeInteger(row.epoch) || row.epoch < 0)) ||
           Math.max(row?.epoch ?? 0, reservedEpoch) > dayStart + EPOCHS_PER_DAY) return null;
       // SQL holds a reservation, so only a matching live epoch can recover
@@ -401,8 +402,7 @@ export class Relay extends DurableObject {
     // normal host close the exact room usage replaces its reservation.
     const busy = shard.used >= shard.cap * BORROW_UNTIL;
     shard.used += cost;
-    const limit = this.limits.ROOM_HARD_CREDITS;
-    const admitted = room && this.limits.ROOM_SOFT_CREDITS && room.used + cost <= limit &&
+    const admitted = room && this.limits.ROOM_SOFT_CREDITS &&
       (!busy || room.used + cost <= this.limits.ROOM_SOFT_CREDITS);
     // Offline probes and refused opens still cost shard credits. Without a
     // host there is no attachment to carry a partially consumed reservation.
@@ -412,14 +412,20 @@ export class Relay extends DurableObject {
       this.#saveShard(Math.min(shard.cap, shard.used + SHARD_FLUSH - cost));
     }
     if (admitted) {
-      room.used += cost;
+      // After a crash, a room can carry a larger reservation than the
+      // separately checkpointed shard. Saturate the room debit for fairness;
+      // admission still spends the full cost against the shard.
+      room.used = Math.min(MAX_SHARD_CREDITS, room.used + cost);
       // Persist the new epoch with its first reservation, before READY.
-      if (!host) room.epoch++;
-      if ((!host || room.used > room.checkpoint) &&
-          !this.#flushRoom(pin, room, Math.min(limit, room.used + ROOM_FLUSH - cost))) {
-        const survivor = host ?? this.#socket("host");
-        if (survivor) this.#stampShard(survivor);
-        return "shard";
+      if (!host) room.epoch = Math.max(room.epoch, shard.day * DAY) + 1;
+      if (!host || room.used > room.checkpoint) {
+        const headroom = Math.min(ROOM_FLUSH - cost, shard.cap - shard.used);
+        const reservation = Math.min(MAX_SHARD_CREDITS, room.used + headroom);
+        if (!this.#flushRoom(pin, room, reservation)) {
+          const survivor = host ?? this.#socket("host");
+          if (survivor) this.#stampShard(survivor);
+          return "shard";
+        }
       }
     }
     if (host) this.#stampShard(host);
@@ -455,6 +461,17 @@ export class Relay extends DurableObject {
     if (role === "host" && host) return reject(409);
     const room = host || role === "host" ? this.#room(pin) : undefined;
     if (room === null) return unavailable();
+    let wireEpoch;
+    if (role === "host") {
+      const day = this.daily.day;
+      const sequence = Math.max(0, room.epoch - day * DAY) + 1;
+      wireEpoch = day * EPOCHS_PER_DAY + sequence;
+      // Fail closed if a persisted sequence or the UTC day cannot fit READY.
+      if (sequence > EPOCHS_PER_DAY || wireEpoch > MAX_READY_EPOCH) {
+        this.rooms.delete(pin);
+        return unavailable();
+      }
+    }
     if (host && this.ctx.getWebSockets("c:" + pin)
       .filter((ws) => ws.readyState === WebSocket.OPEN &&
         ws.deserializeAttachment().epoch === room.epoch).length >= MAX_CLIENTS_PER_ROOM)
@@ -479,10 +496,7 @@ export class Relay extends DurableObject {
       this.#stampShard(peer, { role, pin, epoch: room.epoch, slot: 0 });
       const ready = new Uint8Array(5); // READY opcode + big-endian u32 epoch.
       ready[0] = READY;
-      // Compact only the READY wire value. The host registration count
-      // within the UTC day fits in EPOCHS_PER_DAY even across rollbacks.
-      const day = this.daily.day;
-      new DataView(ready.buffer).setUint32(1, day * EPOCHS_PER_DAY + (room.epoch - day * DAY));
+      new DataView(ready.buffer).setUint32(1, wireEpoch);
       peer.send(ready);
     } else {
       const state = host.deserializeAttachment();

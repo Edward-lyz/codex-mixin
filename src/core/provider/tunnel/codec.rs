@@ -35,10 +35,12 @@ const PREFIX_WINDOW_LOG: u32 = 23;
 // One TLS record of scratch space avoids preallocating the inflation cap.
 const DECODE_CHUNK: usize = 16 * 1024;
 const INFLATED: usize = 1 << WINDOW_LOG;
-// Two recent turns tolerate overlapping completions without retaining a
-// transcript. Limit retained bytes independently of the number of turns.
-const ENTRIES: usize = 2;
-const RETAIN: usize = 4 * FRAME;
+// One connection multiplexes interleaved agents. Keep a small working set
+// and always bound it by bytes: two maximum-size reference bodies in total.
+// Sixteen entries cover short parallel threads without an unbounded index.
+const ENTRIES: usize = 16;
+const MAX_BASE: usize = 4 * FRAME;
+const RETAIN: usize = 2 * MAX_BASE;
 // Level one favors small CPUs. Move large work off the async runtime at
 // the same threshold used by upstream JSON serialization.
 const LEVEL: i32 = 1;
@@ -54,6 +56,20 @@ struct Entry {
 #[derive(Clone, Default)]
 pub(crate) struct History(Arc<Mutex<VecDeque<Entry>>>);
 
+fn dictionary_scope(owner: &str, path: &str, headers: &HeaderMap) -> String {
+    // A child can share its parent's upstream affinity, but its request
+    // history belongs to the child. Use the opaque thread ID in preference
+    // to the affinity key. These hints never select a grant or an account.
+    let thread = headers
+        .get("thread-id")
+        .or_else(|| headers.get(crate::provider::SESSION_HEADER))
+        .or_else(|| headers.get(crate::provider::SESSION_HEADER_ALIAS));
+    let tag = thread
+        .map(|value| super::fingerprint(value.as_bytes()))
+        .unwrap_or_default();
+    format!("{owner}:{path}:{tag}")
+}
+
 impl History {
     fn find(&self, scope: &str, id: Option<&HeaderValue>) -> Option<Entry> {
         self.0
@@ -64,18 +80,41 @@ impl History {
             .cloned()
     }
     fn store(&self, entry: Entry) -> Option<HeaderValue> {
-        if entry.bytes.len() > RETAIN {
+        if entry.bytes.len() > MAX_BASE {
             return None;
         }
         let mut cache = self
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache.retain(|v| v.scope != entry.scope || v.id != entry.id);
+        // Keep the prior acknowledged revision for in-flight sends. Discard
+        // older revisions before evicting a different thread's latest base.
+        let mut kept_previous = false;
+        cache.retain(|v| {
+            if v.scope != entry.scope {
+                return true;
+            }
+            if kept_previous || v.id == entry.id {
+                return false;
+            }
+            kept_previous = true;
+            true
+        });
         while cache.len() >= ENTRIES
             || cache.iter().map(|v| v.bytes.len()).sum::<usize>() + entry.bytes.len() > RETAIN
         {
-            cache.pop_back();
+            let stale = (0..cache.len()).rev().find(|&i| {
+                cache[i].scope == entry.scope
+                    || cache
+                        .iter()
+                        .take(i)
+                        .any(|newer| newer.scope == cache[i].scope)
+            });
+            if let Some(index) = stale {
+                cache.remove(index);
+            } else {
+                cache.pop_back();
+            }
         }
         let id = entry.id.clone();
         cache.push_front(entry);
@@ -199,7 +238,7 @@ pub(super) async fn send(
     let grant = headers
         .get(header::AUTHORIZATION)
         .map_or(&[][..], HeaderValue::as_bytes);
-    let scope = format!("{}:{}", super::fingerprint(grant), uri.path());
+    let scope = dictionary_scope(&super::fingerprint(grant), uri.path(), &headers);
     let mut base = live.history.find(&scope, None);
     loop {
         let mut fields = headers.clone();
@@ -264,7 +303,7 @@ impl History {
         if request.method() != Method::POST {
             return Err(StatusCode::BAD_REQUEST);
         }
-        let scope = format!("{}:{}", device, request.uri().path());
+        let scope = dictionary_scope(device, request.uri().path(), request.headers());
         let id = request
             .headers()
             .get(ID)

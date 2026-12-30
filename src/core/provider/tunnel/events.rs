@@ -127,6 +127,7 @@ fn field(v: &Value) -> Option<(&'static str, bool)> {
         ) => Some(("/delta", false)),
         Some(
             "response.function_call_arguments.delta"
+            | "response.custom_tool_call_input.delta"
             | "response.reasoning_encrypted_content.delta"
             | "response.encrypted_reasoning.delta",
         ) => Some(("/delta", true)),

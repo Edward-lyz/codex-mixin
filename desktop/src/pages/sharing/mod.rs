@@ -118,17 +118,12 @@ impl SharingPage {
             _store: None,
             _inputs: inputs,
         };
-        view._inputs.push(cx.subscribe_in(
-            &view.name,
-            window,
-            |view, _, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. })
-                    && let Some(method) = view.current_method()
-                {
-                    view.generate(method, window, cx);
+        view._inputs
+            .push(cx.subscribe(&view.name, |view, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    view.generate(cx);
                 }
-            },
-        ));
+            }));
         let store = Store::global(cx);
         let subscription = cx.observe(&store, |page: &mut Self, _store, cx| {
             page.refresh(false, false, cx);
@@ -186,9 +181,6 @@ impl SharingPage {
                             view.invitation = None;
                             view.expires_at = None;
                         }
-                        if view.data.sharing.target != snapshot.sharing.target {
-                            view.method = snapshot.sharing.target.clone();
-                        }
                         view.data = snapshot;
                         view.error = None;
                     }
@@ -224,11 +216,13 @@ impl SharingPage {
         }
     }
 
-    fn generate(&mut self, method: String, _window: &mut Window, cx: &mut Context<Self>) {
+    fn generate(&mut self, cx: &mut Context<Self>) {
         if self.generating || !self.gateway_running(cx) || is_busy(cx) {
             return;
         }
-        let target = method;
+        let Some(target) = self.current_method() else {
+            return;
+        };
         let Ok(concurrency) = self
             .concurrency
             .read(cx)
@@ -247,10 +241,14 @@ impl SharingPage {
             raw.trim().to_owned()
         };
         // Keep each grant scoped even when no usage ceiling is selected.
-        let (action, destination) = if self.data.sharing.direct.contains(&target) {
-            ("invite", format!("--url={target}"))
-        } else {
+        let state = &self.data.sharing;
+        let (action, destination) = if state.target.as_ref() == Some(&target)
+            || state.relay.as_ref() == Some(&target)
+            || target.starts_with("lan:")
+        {
             ("share", format!("--via={target}"))
+        } else {
+            ("invite", format!("--url={target}"))
         };
         let mut args = vec![
             "remote".to_owned(),
@@ -312,14 +310,14 @@ impl SharingPage {
     fn methods(&self) -> Vec<(String, SharedString)> {
         let state = &self.data.sharing;
         let mut options = Vec::new();
-        if let Some(root) = &state.relay {
-            options.push((root.clone(), tr!("share.community")));
-        }
         for url in &state.direct {
-            options.push((url.clone(), url.clone().into()));
+            options.push((url.clone(), tr!("share.lan", ip = url)));
         }
         for ip in &state.lan_ips {
             options.push((format!("lan:{ip}"), tr!("share.lan", ip = ip)));
+        }
+        if let Some(root) = &state.relay {
+            options.push((root.clone(), tr!("share.community")));
         }
         options
     }
@@ -575,12 +573,13 @@ impl SharingPage {
             .find(|(key, _)| key == target)
             .map(|(_, label)| label)
             .unwrap_or_else(|| target.clone().into());
-        let detail = if target == "local" {
-            tr!("share.local_detail")
-        } else if target.starts_with("lan:") || state.direct.contains(target) {
-            tr!("share.lan_detail")
-        } else {
+        let is_relay = state.relay.as_ref() == Some(target);
+        let detail = if is_relay {
             tr!("share.relay_detail")
+        } else if target == "local" {
+            tr!("share.local_detail")
+        } else {
+            tr!("share.lan_detail")
         };
         let busy = is_busy(cx);
         Some(section(
@@ -623,7 +622,17 @@ impl SharingPage {
                         .text_xs()
                         .text_color(colors.muted_foreground)
                         .child(detail),
-                ),
+                )
+                .when(is_relay, |card| {
+                    card.child(
+                        div()
+                            .px_4()
+                            .pb_3()
+                            .text_xs()
+                            .text_color(colors.warning)
+                            .child(t!("share.community_warning")),
+                    )
+                }),
             cx,
         ))
     }
@@ -633,15 +642,14 @@ impl SharingPage {
         let running = self.gateway_running(cx);
         let busy = is_busy(cx);
         let choices = self.methods();
-        let method = self
-            .current_method()
-            .unwrap_or_else(|| choices.first().map(|v| v.0.clone()).unwrap_or_default());
-        let detail = if method == "local" {
-            tr!("share.local_detail")
-        } else if method.starts_with("lan:") || state.direct.contains(&method) {
-            tr!("share.lan_detail")
-        } else {
+        let method = self.current_method().unwrap_or_default();
+        let is_relay = state.relay.as_ref() == Some(&method);
+        let detail = if is_relay {
             tr!("share.relay_detail")
+        } else if method == "local" {
+            tr!("share.local_detail")
+        } else {
+            tr!("share.lan_detail")
         };
         let menu = cx.entity().downgrade();
         let body = v_flex()
@@ -673,6 +681,16 @@ impl SharingPage {
                         .text_color(cx.theme().colors.muted_foreground)
                         .child(detail),
                 )
+                .when(is_relay, |body| {
+                    body.child(
+                        div()
+                            .px_4()
+                            .pb_2()
+                            .text_xs()
+                            .text_color(cx.theme().colors.warning)
+                            .child(t!("share.community_warning")),
+                    )
+                })
                 .child(row_divider(cx))
             })
             .child(setting_row(
@@ -719,9 +737,7 @@ impl SharingPage {
                             .label(t!("share.generate"))
                             .loading(self.generating)
                             .disabled(!running || busy || self.generating || method.is_empty())
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                view.generate(method.clone(), window, cx)
-                            })),
+                            .on_click(cx.listener(|view, _, _, cx| view.generate(cx))),
                     ),
                 cx,
             ))

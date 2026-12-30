@@ -1,0 +1,10 @@
+[Unit]
+Description=Update the community relay traffic budget
+
+[Timer]
+OnBootSec=5s
+OnUnitActiveSec=10s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

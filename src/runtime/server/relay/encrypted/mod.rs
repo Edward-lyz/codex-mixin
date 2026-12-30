@@ -9,6 +9,7 @@ use axum::{
     http::{Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::watch::Receiver;
 async fn forward(
     mut routes: Receiver<Router>,
@@ -58,7 +59,66 @@ pub(super) async fn publish(share: &Sharing, routes: Receiver<Router>) -> anyhow
         .context("missing sharing identity")?;
     let acceptor = identity.acceptor()?;
     let route = ShareRoute(route_id(share.secret));
-    let socket = tokio::time::timeout(tunnel::HANDSHAKE, mux::register(&identity.pin())).await??;
-    let _live = share.publish()?;
-    mux::run(socket, routes, route, acceptor).await
+    let pin = identity.pin();
+    // Hold exactly one readiness lock while at least one route is registered.
+    // Both futures belong to the publisher: unshare drops both multiplexers.
+    let live = Mutex::new(Weak::<std::fs::File>::new());
+    futures_util::future::try_join_all(
+        tunnel::relays()
+            .iter()
+            .map(|&relay| publish_route(relay, &pin, share, &live, &routes, &route, &acceptor)),
+    )
+    .await?;
+    Ok(())
+}
+
+async fn publish_route(
+    relay: tunnel::Relay,
+    pin: &str,
+    share: &Sharing,
+    live: &Mutex<Weak<std::fs::File>>,
+    routes: &Receiver<Router>,
+    route: &ShareRoute,
+    acceptor: &tokio_rustls::TlsAcceptor,
+) -> anyhow::Result<()> {
+    let mut delay = super::POLL;
+    loop {
+        let result = match tokio::time::timeout(tunnel::HANDSHAKE, mux::register(relay, pin)).await
+        {
+            Ok(Ok(socket)) => {
+                let _ready = {
+                    let mut active = live
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    match active.upgrade() {
+                        Some(guard) => guard,
+                        None => {
+                            let guard = Arc::new(share.publish()?);
+                            *active = Arc::downgrade(&guard);
+                            guard
+                        }
+                    }
+                };
+                tracing::info!(?relay, "community relay registered");
+                delay = super::POLL;
+                mux::run(socket, routes.clone(), route.clone(), acceptor.clone()).await
+            }
+            Ok(Err(error)) => Err(error),
+            Err(error) => Err(error.into()),
+        };
+        let pause = result
+            .as_ref()
+            .err()
+            .and_then(|e| e.downcast_ref::<tunnel::BudgetPause>())
+            .map(|p| std::time::Duration::from_secs(p.0));
+        let wait = pause.unwrap_or(delay);
+        tracing::warn!(
+            ?relay,
+            seconds = wait.as_secs(),
+            daily_budget = pause.is_some(),
+            "community relay reconnect scheduled"
+        );
+        tokio::time::sleep(wait).await;
+        delay = (delay * 2).min(super::MAX_BACKOFF);
+    }
 }

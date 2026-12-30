@@ -214,6 +214,8 @@ function technicalDetails(error) {
 // ---------- Dialogs ----------
 
 const pendingDialogCloses = new WeakMap();
+const COMMUNITY_LINK_SCHEME = "mixin+e2e://";
+const communityRelayWarning = () => t("公益加密中转线路可能不稳定，每日可传递的会话消息数量有限。");
 
 function closeDialog(dialog) {
   if (!dialog.open || pendingDialogCloses.has(dialog)) return;
@@ -240,11 +242,15 @@ function closeDialog(dialog) {
   dialog.addEventListener("animationend", done);
 }
 
-function confirmAction(title, text, okLabel = t("确认")) {
+function confirmAction(title, text, okLabel = t("确认"), danger = true) {
   const dialog = $("#confirm");
+  if (dialog.open) return Promise.resolve(false);
   $("#confirm-title").textContent = title;
   $("#confirm-text").textContent = text;
-  $("#confirm-ok").textContent = okLabel;
+  const ok = $("#confirm-ok");
+  ok.textContent = okLabel;
+  ok.classList.toggle("btn-danger", danger);
+  ok.classList.toggle("btn-primary", !danger);
   return new Promise((resolve) => {
     const onClose = () => resolve(dialog.returnValue === "ok");
     dialog.addEventListener("close", onClose, { once: true });
@@ -588,7 +594,7 @@ function setPanelToken(token) {
   if ($("#confirm").open) $("#confirm").close("cancel");
   if (["apps", "usage", "routing", "keys"].includes(document.body.dataset.page) && $("#sheet").open) $("#sheet").close();
   ++keysPage.request;
-  Object.assign(keysPage, { data: null, created: null, loading: false, error: null });
+  Object.assign(keysPage, { data: null, created: null, loading: false, error: null, shareMethod: null, shareUrl: "" });
   resetUsageSession();
 }
 
@@ -670,7 +676,7 @@ function navigate(pageId, options = {}) {
   if (changed && state.page === "plugins" && pluginView.detail) closeSheet();
   if (changed && state.page === "keys") {
     ++keysPage.request;
-    Object.assign(keysPage, { data: null, created: null, loading: false, error: null });
+    Object.assign(keysPage, { data: null, created: null, loading: false, error: null, shareUrl: "" });
     if ($("#sheet").open) closeSheet();
   }
   if (changed && state.page === "routing" && $("#sheet").open) closeSheet();
@@ -2870,6 +2876,7 @@ function openAddProvider() {
     timeout: formRow(t("OAuth 授权超时（秒）"), inlineInput("oauth_timeout_seconds", catalog.oauth_timeout_seconds ?? "", { inputmode: "numeric" })),
   };
   let pending = false;
+  let confirming = false;
   const hint = h("p", { class: "muted", hidden: true, text: t("点击新增后将在浏览器授权。关闭网页不会回传取消，可在此取消等待；超过时限会自动结束。") });
   const sync = () => {
     const definition = providerDefinition(preset.querySelector("select").value);
@@ -2917,6 +2924,7 @@ function openAddProvider() {
   const form = h("form", { class: "svc-form", autocomplete: "off" }, formGroup(null, formRow(t("预设"), preset), hint, ...Object.values(rows)), h("div", { class: "form-actions" }, h("button", { class: "btn btn-ghost", type: "button", text: t("取消"), onclick: closeSheet }), submitButton(t("新增服务商"))));
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
+    if (pending || confirming) return;
     const values = formValues(form);
     const options = {};
     for (const [name, value] of Object.entries(values)) {
@@ -2927,6 +2935,18 @@ function openAddProvider() {
     if (values.preset === "remote-mixin") {
       options.key = options.remote_link;
       delete options.remote_link;
+      if (options.key?.startsWith(COMMUNITY_LINK_SCHEME)) {
+        const session = panelSession;
+        confirming = true;
+        const proceed = await confirmAction(
+          t("公益加密中转"),
+          communityRelayWarning(),
+          t("继续配对"),
+          false,
+        );
+        confirming = false;
+        if (!proceed || session !== panelSession || !form.closest("#sheet[open]")) return;
+      }
     }
     if (options.protocol) options.api_path = providerProtocols().find(([id]) => id === options.protocol)?.[2];
     pending = true;
@@ -2944,6 +2964,7 @@ function openAddProvider() {
   });
   openSheet(t("新增服务商"), form);
   $("#sheet").addEventListener("close", () => {
+    rows.remote.querySelector("input").value = "";
     if (pending) api("/api/actions/cancel", { method: "POST" }).catch(error => toast("bad", t("取消失败"), error.message, error));
   }, { once: true });
 }
@@ -5958,7 +5979,7 @@ function importBackup(button) {
   picker.click();
 }
 
-const keysPage = { data: null, loading: false, error: null, created: null, request: 0 };
+const keysPage = { data: null, loading: false, error: null, created: null, request: 0, shareMethod: null, shareUrl: "" };
 
 // The host validates IDs and selects the authoritative quota window. Both
 // issuance forms submit the same optional policy through the CLI.
@@ -6220,7 +6241,10 @@ RENDERERS.keys = () => {
         h("td", { text: key.created_at ? new Date(key.created_at).toLocaleString() : t("早期版本生成") }),
         h("td", { class: "r" }, revoke));
     }))));
-  const host = textInput("url", "", { type: "url", required: true, placeholder: "https://ai.example.com", autocomplete: "off" });
+  const host = textInput("url", keysPage.shareUrl, { type: "url", required: true, placeholder: "https://ai.example.com", autocomplete: "off" });
+  host.addEventListener("input", () => {
+    keysPage.shareUrl = host.value;
+  });
   const device = textInput("device", "", { required: true, maxlength: "64", placeholder: t("例如：工作笔记本") });
   const addresses = keysPage.data?.gateway_urls || [];
   const addressField = h("div", { class: "gateway-address" }, field(t("网关地址"), host),
@@ -6239,19 +6263,45 @@ RENDERERS.keys = () => {
   const notice = h("div", { role: "status" });
   const deviceScope = accessLimits();
   const sharing = keysPage.data?.sharing;
-  const onRelay = sharing?.relay && sharing.target === sharing.relay;
-  const mode = selectControl("share_mode", [["community", t("Cloudflare 加密中转")], ["direct", t("网关直连")]], "community");
+  const onRelay = Boolean(sharing?.relay && sharing.target === sharing.relay);
+  const activeMethod = onRelay ? "community" : sharing?.target;
+  const methods = [
+    ...(sharing?.direct || []).map(url => `direct:${url}`),
+    ...(sharing?.lan_ips || []).map(ip => `lan:${ip}`),
+    ...(sharing?.relay ? ["community"] : []),
+    "direct",
+  ];
+  const selectedMethod = activeMethod || keysPage.shareMethod || methods[0];
+  if (!methods.includes(selectedMethod)) methods.push(selectedMethod);
+  const methodLabel = (method) => {
+    if (method === "community") return t("公益加密中转");
+    if (method === "direct") return t("网关直连");
+    if (method === "local") return t("本机预览");
+    if (method.startsWith("lan:") || method.startsWith("direct:")) {
+      return t("局域网 · {0}", method.slice(method.indexOf(":") + 1));
+    }
+    return method;
+  };
+  const mode = selectControl("share_mode", methods.map(method => [method, methodLabel(method)]), selectedMethod);
   const picker = mode.querySelector("select");
-  const privacy = h("p", {class:"field-hint"});
+  picker.disabled = Boolean(activeMethod);
+  const privacy = h("p", { class: "field-hint" });
+  const relayWarning = h("p", { class: "issue", text: communityRelayWarning() });
   const syncMode = () => {
     const encrypted = picker.value === "community";
-    addressField.hidden = encrypted;
-    host.disabled = encrypted;
+    addressField.hidden = picker.value !== "direct";
+    host.disabled = addressField.hidden;
+    relayWarning.hidden = !encrypted;
     privacy.textContent = encrypted
       ? t("配对和对话在设备间加密。中转可见 IP、连接时间和流量大小。请私下传递短链。")
-      : t("HTTP 会明文传输设备密钥和对话，仅在可信内网使用。");
+      : picker.value === "local"
+        ? t("短链只能在本机使用。")
+        : t("HTTP 会明文传输设备密钥和对话，仅在可信内网使用。");
   };
-  picker.addEventListener("change", syncMode);
+  picker.addEventListener("change", () => {
+    keysPage.shareMethod = picker.value;
+    syncMode();
+  });
   syncMode();
   const stop = h("button", {type:"button",class:"btn btn-sm btn-danger",text:t("停止分享"),onclick: async () => {
     const result = await runAction(stop,"remote_unshare",null,{ok:t("已停止分享"),
@@ -6259,8 +6309,8 @@ RENDERERS.keys = () => {
     if (result) await loadKeys();
   }});
   const remote = h("form", { class: "form" },
-    field(t("分享方式"),mode),privacy,
-    onRelay ? h("div",{class:"card-actions"},t(sharing.connected ? "中转已连接" : "中转连接中"),stop) : null,
+    field(t("分享方式"), mode), privacy, relayWarning,
+    activeMethod ? h("div", { class: "card-actions" }, t(sharing.connected ? "分享已连接" : "分享连接中"), stop) : null,
     addressField, field(t("设备名称"), device),
     deviceScope.editor,
     h("div", { class: "card-actions" }, invite), notice);
@@ -6268,7 +6318,11 @@ RENDERERS.keys = () => {
     event.preventDefault();
     const access = deviceScope.read();
     if (!access) return;
-    const destination = picker.value === "community" ? {community:true} : {url:host.value.trim()};
+    let destination;
+    if (picker.value === "community") destination = { community: true };
+    else if (picker.value === "direct") destination = { url: host.value.trim() };
+    else if (picker.value.startsWith("direct:")) destination = { url: picker.value.slice("direct:".length) };
+    else destination = { via: picker.value };
     const result = await runAction(invite, "remote_invite", { name: device.value.trim(), ...destination, ...access },
       { ok: t("已生成配对短链"), inline: notice });
     if (!result?.json?.link || state.page !== "keys") return;
@@ -6279,6 +6333,7 @@ RENDERERS.keys = () => {
     openSheet(t("Mixin 配对短链"), h("div", { class: "form" },
       field(t("只能使用一次，{0} 前有效", new Date(expires_at * 1000).toLocaleTimeString()), value),
       accessSummary(result.json),
+      link.startsWith(COMMUNITY_LINK_SCHEME) ? h("p", { class: "issue", text: communityRelayWarning() }) : null,
       h("p", { class: "muted", text: t("在另一台电脑的新增服务商中选择 Remote Mixin，粘贴此短链。") }),
       h("div", { class: "card-actions" }, copy)));
     $("#sheet").addEventListener("close", () => {

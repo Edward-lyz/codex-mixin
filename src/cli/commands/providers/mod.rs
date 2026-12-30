@@ -42,6 +42,19 @@ pub(in crate::cli) async fn join_remote(
     display_name: Option<String>,
 ) -> anyhow::Result<(String, usize)> {
     use codex_mixin::application::provider::{after_provider_commit_async, discovery, remote};
+    use std::io::IsTerminal;
+    // GUI callers confirm in their own dialog. Keep scripted JSON output clean.
+    if std::io::stderr().is_terminal() && link.trim().starts_with("mixin+e2e://") {
+        if rust_i18n::locale().starts_with("zh") {
+            eprintln!(
+                "\u{516c}\u{76ca}\u{52a0}\u{5bc6}\u{4e2d}\u{8f6c}\u{7ebf}\u{8def}\u{53ef}\u{80fd}\u{4e0d}\u{7a33}\u{5b9a}\u{ff0c}\u{6bcf}\u{65e5}\u{53ef}\u{4f20}\u{9012}\u{7684}\u{4f1a}\u{8bdd}\u{6d88}\u{606f}\u{6570}\u{91cf}\u{6709}\u{9650}\u{3002}"
+            );
+        } else {
+            eprintln!(
+                "The community encrypted relay may be unstable and has a daily message limit."
+            );
+        }
+    }
     let id = remote::join(link, id, display_name).await?;
     let result = after_provider_commit_async(
         "remote model discovery",

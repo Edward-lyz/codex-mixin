@@ -21,6 +21,28 @@ use tokio_tungstenite_proxy::{
 
 pub(crate) const COMMUNITY: &str = "https://mixin.edwardlyz.top/_mixin";
 pub(crate) const LINK: &str = "mixin+e2e://mixin.edwardlyz.top/";
+// The link identifies the pinned peer, never a caller-selected relay URL.
+// Oracle's public HTTPS listener uses port 80 because 443 already serves
+// another application. Both outer connections require WebPKI verification.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Relay {
+    Oracle,
+    Cloudflare,
+}
+
+pub(crate) fn relays() -> &'static [Relay] {
+    // A single local fixture must never spill over to either public service.
+    #[cfg(debug_assertions)]
+    match (
+        std::env::var_os("MIXIN_LOCAL_WORKER_PORT"),
+        std::env::var_os("MIXIN_LOCAL_BACKUP_PORT"),
+    ) {
+        (Some(_), None) => return &[Relay::Oracle],
+        (None, Some(_)) => return &[Relay::Cloudflare],
+        _ => {}
+    }
+    &[Relay::Oracle, Relay::Cloudflare]
+}
 // Negotiated only inside the authenticated, pinned HTTP/2 session. Older
 // publishers ignore this header and reply with an ordinary conditional GET.
 pub(crate) const WATCH: &str = "x-mixin-catalog-watch";
@@ -171,12 +193,21 @@ async fn relay_proxy() -> anyhow::Result<Option<WebSocketProxy>> {
     Ok(Some(WebSocketProxy::parse(url.as_str())?))
 }
 
-pub(crate) async fn socket(path: &str) -> anyhow::Result<Socket> {
-    let mut url = url::Url::parse(COMMUNITY)?;
+pub(crate) async fn socket(relay: Relay, path: &str) -> anyhow::Result<Socket> {
+    let mut url = url::Url::parse(match relay {
+        Relay::Oracle => "https://oracle.edwardlyz.top:80",
+        Relay::Cloudflare => COMMUNITY,
+    })?;
     url.set_scheme("wss")
         .map_err(|_| anyhow::anyhow!("invalid relay URL"))?;
     #[cfg(debug_assertions)]
-    if let Ok(port) = std::env::var("MIXIN_LOCAL_WORKER_PORT") {
+    if std::env::var_os("MIXIN_LOCAL_WORKER_PORT").is_some()
+        || std::env::var_os("MIXIN_LOCAL_BACKUP_PORT").is_some()
+    {
+        let port = std::env::var(match relay {
+            Relay::Oracle => "MIXIN_LOCAL_WORKER_PORT",
+            Relay::Cloudflare => "MIXIN_LOCAL_BACKUP_PORT",
+        })?;
         url = url::Url::parse(&format!("ws://127.0.0.1:{}/_mixin", port.parse::<u16>()?))?;
     }
     url.set_path(&format!("/_mixin/v2/{path}"));
@@ -349,11 +380,14 @@ type Sender = SendRequest<reqwest::Body>;
 struct Live {
     sender: Sender,
     history: codec::History,
+    relay: Relay,
 }
 #[derive(Default)]
 struct Channel {
     live: Arc<OnceCell<Live>>,
-    retry: Option<Instant>,
+    // A 429 on one service must not suppress the other for the whole day.
+    retry: [Option<Instant>; 2],
+    probe: Option<Instant>,
     last: Option<Instant>,
 }
 type Session = Arc<Mutex<Channel>>;
@@ -365,7 +399,11 @@ async fn channel(pin: &str) -> anyhow::Result<Live> {
         sessions.retain(|_, s| {
             Arc::strong_count(s) > 1
                 || s.try_lock().is_ok_and(|cached| {
-                    cached.retry.is_some_and(|end| end > Instant::now())
+                    cached
+                        .retry
+                        .iter()
+                        .flatten()
+                        .any(|end| *end > Instant::now())
                         || cached.live.initialized()
                 })
         });
@@ -373,11 +411,6 @@ async fn channel(pin: &str) -> anyhow::Result<Live> {
     };
     let cell = {
         let mut cached = slot.lock().await;
-        if let Some(end) = cached.retry
-            && let Some(remaining) = end.checked_duration_since(Instant::now())
-        {
-            return Err(BudgetPause(remaining.as_secs().max(1)).into());
-        }
         if cached
             .live
             .get()
@@ -386,30 +419,99 @@ async fn channel(pin: &str) -> anyhow::Result<Live> {
             cached.live = Arc::default();
         }
         cached.last = Some(Instant::now());
+        // While the backup is healthy, probe the preferred route on activity
+        // only. Existing streams continue on the old H2 connection.
+        if cached
+            .live
+            .get()
+            .is_some_and(|live| live.relay == Relay::Cloudflare)
+            && relays().contains(&Relay::Oracle)
+            && cached.retry[Relay::Oracle as usize].is_none_or(|until| until <= Instant::now())
+            && cached.probe.is_none_or(|at| at <= Instant::now())
+        {
+            cached.probe = Some(Instant::now() + PROBE_INTERVAL);
+            let previous = cached.live.clone();
+            let slot = slot.clone();
+            let pin = pin.to_owned();
+            tokio::spawn(async move {
+                let next = Arc::new(OnceCell::new());
+                if let Ok(live) = dial(&pin, Relay::Oracle, &slot, &next).await {
+                    let mut cached = slot.lock().await;
+                    if Arc::ptr_eq(&cached.live, &previous) && next.set(live).is_ok() {
+                        cached.live = next;
+                        tracing::info!("preferred community relay restored");
+                    }
+                }
+            });
+        }
         cached.live.clone()
     };
     // OnceCell coordinates concurrent first requests without holding the
     // pool or the session mutex during either WebSocket or TLS negotiation.
     let live = cell
         .get_or_try_init(|| async {
-            let ws = match socket(&format!("client/{pin}")).await {
-                Ok(ws) => ws,
-                Err(error) => {
-                    if let Some(pause) = error.downcast_ref::<BudgetPause>() {
-                        slot.lock().await.retry =
-                            Some(Instant::now() + Duration::from_secs(pause.0));
+            // Select a verified channel before dispatch. Never replay a model
+            // request or a one-time pairing ticket after sending its body.
+            let mut failure = None;
+            let mut pause = None;
+            for &relay in relays() {
+                match dial(pin, relay, &slot, &cell).await {
+                    Ok(live) => {
+                        if relay == Relay::Cloudflare {
+                            slot.lock().await.probe = Some(Instant::now() + PROBE_INTERVAL);
+                            tracing::info!("using backup community relay");
+                        }
+                        return Ok(live);
                     }
-                    return Err(error);
+                    Err(error) => {
+                        if let Some(wait) = error.downcast_ref::<BudgetPause>() {
+                            pause = Some(pause.map_or(wait.0, |s: u64| s.min(wait.0)));
+                        } else {
+                            failure = Some(error);
+                        }
+                    }
                 }
-            };
-            connect(pin, ws, &slot, &cell).await
+            }
+            Err(failure.unwrap_or_else(|| BudgetPause(pause.unwrap_or(1)).into()))
         })
         .await?;
     Ok(live.clone())
 }
 
+// Leave time for the backup within the share command's 12 s readiness check.
+const ROUTE_TIMEOUT: Duration = Duration::from_secs(5);
+// Match the publisher's maximum reconnect interval without idle probes.
+const PROBE_INTERVAL: Duration = Duration::from_secs(30);
+
+async fn dial(
+    pin: &str,
+    relay: Relay,
+    slot: &Session,
+    cell: &Arc<OnceCell<Live>>,
+) -> anyhow::Result<Live> {
+    if let Some(until) = slot.lock().await.retry[relay as usize]
+        && let Some(remaining) = until.checked_duration_since(Instant::now())
+    {
+        return Err(BudgetPause(remaining.as_secs().max(1)).into());
+    }
+    let result = tokio::time::timeout(ROUTE_TIMEOUT, async {
+        let ws = socket(relay, &format!("client/{pin}")).await?;
+        connect(pin, relay, ws, slot, cell).await
+    })
+    .await
+    .context("community relay handshake timed out")?;
+    if let Err(error) = &result
+        && let Some(pause) = error.downcast_ref::<BudgetPause>()
+    {
+        slot.lock().await.retry[relay as usize] =
+            Some(Instant::now() + Duration::from_secs(pause.0));
+    }
+    result
+}
+
 async fn connect(
     pin: &str,
+    relay: Relay,
     ws: Socket,
     slot: &Session,
     cell: &Arc<OnceCell<Live>>,
@@ -466,6 +568,7 @@ async fn connect(
     Ok(Live {
         sender,
         history: codec::History::default(),
+        relay,
     })
 }
 

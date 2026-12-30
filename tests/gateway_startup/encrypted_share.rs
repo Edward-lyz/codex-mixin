@@ -154,6 +154,8 @@ async fn ferry(listener: TcpListener, traffic: Arc<Traffic>) {
 fn verify_events(text: &str) {
     let mut visible = String::new();
     let mut arguments = String::new();
+    let mut custom = [String::new(), String::new()];
+    let mut custom_chunks = 0;
     let mut tools = 0;
     let mut sequence = 0;
     let mut annotated = 0;
@@ -184,6 +186,12 @@ fn verify_events(text: &str) {
                 arguments.push_str(value["delta"].as_str().unwrap());
                 tools += 1;
             }
+            Some("response.custom_tool_call_input.delta") => {
+                let slot = value["output_index"].as_u64().unwrap() as usize - 2;
+                assert_eq!(value["item_id"], format!("custom-{slot}"));
+                custom[slot].push_str(value["delta"].as_str().unwrap());
+                custom_chunks += 1;
+            }
             Some("response.completed") => assert!(value["sequence_number"].is_u64()),
             _ => (),
         }
@@ -200,6 +208,18 @@ fn verify_events(text: &str) {
     );
     assert_eq!(annotated, 1);
     assert!(tools < 5);
+    for (slot, text) in custom.iter().enumerate() {
+        assert_eq!(
+            *text,
+            (0..32)
+                .map(|i| format!("input-{slot}-{i}\n"))
+                .collect::<String>()
+        );
+    }
+    assert!(
+        custom_chunks < 6,
+        "unbatched custom tool input: {custom_chunks}"
+    );
     assert!(text.contains("response.completed"));
     assert!(!text.contains("mixin.route"));
 }
@@ -216,11 +236,20 @@ async fn history_turns(http: &reqwest::Client, url: &str, traffic: &Traffic) {
     // Keep the first 95% verbatim and replace the last 2,500 records.
     let mut followup = history[..history.len() * 95 / 100].to_owned();
     followup.extend(records);
+    // An unrelated request on the same paired connection must neither use
+    // the other thread's dictionary nor evict it before the follow-up.
+    let unrelated = history.replace("message number", "another record");
+    let unrelated = format!("message number 00000000\n{unrelated}");
     let mut totals = Vec::new();
-    for (input, max) in [(history, 2), (followup, 1)] {
+    for (thread, input, max) in [
+        ("first", history, 2),
+        ("second", unrelated, 2),
+        ("first", followup, 1),
+    ] {
         traffic.uploads.lock().unwrap().clear();
         let response = http
             .post(format!("{url}/responses"))
+            .header("thread-id", thread)
             .json(&json!({"model":"first-fixture-source","input":input,"stream":true}))
             .send()
             .await
@@ -240,11 +269,13 @@ async fn history_turns(http: &reqwest::Client, url: &str, traffic: &Traffic) {
     }
     // Plain compression must be observably larger than a warm dictionary.
     assert!(
-        totals[0] > 100 * 1024 && totals[0] < FRAME,
+        totals[..2]
+            .iter()
+            .all(|&size| size > 100 * 1024 && size < FRAME),
         "upload bytes {totals:?}"
     );
     assert!(
-        totals[1] < 25 * 1024 && totals[1] * 4 < totals[0],
+        totals[2] < 25 * 1024 && totals[2] * 4 < totals[0],
         "upload bytes {totals:?}"
     );
 }
@@ -255,7 +286,11 @@ async fn live_catalog_and_batched_stream() {
     let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = relay.local_addr().unwrap().port();
     let frames = Arc::new(Traffic::default());
-    let _relay = AbortOnDropHandle::new(tokio::spawn(ferry(relay, frames.clone())));
+    let primary = AbortOnDropHandle::new(tokio::spawn(ferry(relay, frames.clone())));
+    let backup = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backup_port = backup.local_addr().unwrap().port();
+    let backup_frames = Arc::new(Traffic::default());
+    let _backup = AbortOnDropHandle::new(tokio::spawn(ferry(backup, backup_frames.clone())));
     let release = Arc::new(Notify::new());
     let held = release.clone();
     let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -298,8 +333,16 @@ async fn live_catalog_and_batched_stream() {
                     let chunk=json!({"type":"response.function_call_arguments.delta","sequence_number":100+n,"item_id":"call","output_index":1,"delta":format!("arg-{n:03}")});
                     yield Ok(Bytes::from(format!("data: {chunk}\n\n")));
                 }
-                // Number the completion after all 100 visible and 50 tool events.
-                let end=quota_warmup_sse("first").replacen("data: {","data: {\"sequence_number\":150,",1);
+                // Two adjacent custom calls must remain separate even when batched.
+                let mut sequence = 150;
+                for slot in 0..2 {
+                    for i in 0..32 {
+                        let chunk=json!({"type":"response.custom_tool_call_input.delta","sequence_number":sequence,"item_id":format!("custom-{slot}"),"output_index":2+slot,"delta":format!("input-{slot}-{i}\n")});
+                        yield Ok(Bytes::from(format!("data: {chunk}\n\n")));
+                        sequence += 1;
+                    }
+                }
+                let end=quota_warmup_sse("first").replacen("data: {",&format!("data: {{\"sequence_number\":{sequence},"),1);
                 yield Ok(Bytes::from(end));
             };
             ([(header::CONTENT_TYPE, "text/event-stream")], Body::from_stream(events))
@@ -311,6 +354,7 @@ async fn live_catalog_and_batched_stream() {
     let cmd = |dir: &std::path::Path| {
         let mut c = common::tokio_cli(dir);
         c.env("MIXIN_LOCAL_WORKER_PORT", port.to_string())
+            .env("MIXIN_LOCAL_BACKUP_PORT", backup_port.to_string())
             .arg("--no-tui");
         c
     };
@@ -469,6 +513,19 @@ async fn live_catalog_and_batched_stream() {
     })
     .await
     .expect("encrypted invalidation did not refresh the receiver");
+    // Keep both endpoints registered, but send traffic over only one.
+    assert_eq!(backup_frames.clients.load(Ordering::Relaxed), 0);
+    primary.abort();
+    let _ = primary.await;
+    let rediscovered = cmd(client.path())
+        .args(["providers", "discover", "source"])
+        .output()
+        .await
+        .unwrap();
+    assert!(rediscovered.status.success());
+    assert!(backup_frames.clients.load(Ordering::Relaxed) > 0);
+    // The existing receiver must also recover without another invitation.
+    history_turns(&http, &url, &backup_frames).await;
     let revoke = cmd(host.path())
         .args(["remote", "revoke", issued["id"].as_str().unwrap(), "--json"])
         .output()

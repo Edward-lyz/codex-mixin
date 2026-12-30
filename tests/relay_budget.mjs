@@ -31,6 +31,7 @@ const timeout = 30_000; // Allow cold workerd startup on shared CI runners.
 const mib = 1_048_576; // v2 inbound frame boundary.
 const fixtureTime = Date.now(); // A retained-ledger restart must use the same UTC day.
 const dayMs = 86_400_000;
+const epochsPerDay = (100_000 + 100_000) / 20; // Base shard plus the entire reserve.
 // The sharded Worker deployed before v2. Exercise its actual read and write
 // paths on the same SQLite files, even after main moves to the new protocol.
 const shardedV1 = "dadd832a046e0341b1be818a9c9de4bc5f35ce4b";
@@ -59,8 +60,8 @@ async function start(t, limits = {}, retainedDir, v1 = false) {
         if (path === "/drop-base" || path === "/bad-room") {
           const daily = this.ctx.storage.kv.get("daily");
           if (path === "/drop-base") delete daily.base;
-          // One more than the absolute 6,000-credit limit, even before overrides.
-          else this.ctx.storage.sql.exec("UPDATE room_usage SET used = 6001");
+          // One more than any shard could fund, even with the entire reserve.
+          else this.ctx.storage.sql.exec("UPDATE room_usage SET used = 200001");
           this.ctx.storage.kv.put("daily", daily);
           return Response.json(daily);
         }
@@ -387,13 +388,13 @@ test("offline LRU coalesces probes for five seconds and host arrival evicts", { 
   assert.equal(await json("calls"), 4);
 });
 
-test("room and shard denials have distinct scope, and reset lazily at UTC midnight", { timeout }, async (t) => {
-  // Four 20-credit requests exhaust shard zero, including refused opens.
+test("shard denials are scoped and reset lazily at UTC midnight", { timeout }, async (t) => {
+  // Four 20-credit requests exhaust shard zero.
   const { socket, status, json } = await start(t, {
-    SHARD_CREDITS: 80, ROOM_HARD_CREDITS: 20, REBALANCE_CREDITS: 0,
+    SHARD_CREDITS: 80, REBALANCE_CREDITS: 0,
   });
-  await publish(socket, a);
-  assert.equal((await status("v2/client/" + a)).code, 429);
+  const { host } = await publish(socket, a);
+  await connect(socket, host, a, 1);
   await publish(socket, b);
   await publish(socket, c);
   const denied = await status("v2/host/" + d);
@@ -437,7 +438,7 @@ test("a busy shard stops borrowing at 85% and preserves a small room's budget", 
 
 test("host close settles actual usage and a live epoch survives midnight", { timeout }, async (t) => {
   // One pair, a message, another pair and one more message cost 82 credits.
-  const { socket, json, status } = await start(t, { ROOM_HARD_CREDITS: 82 });
+  const { socket, json } = await start(t);
   const first = await publish(socket, a);
   const client = await connect(socket, first.host, a, 1);
   const data = message(first.host);
@@ -449,17 +450,15 @@ test("host close settles actual usage and a live epoch survives midnight", { tim
   const { rows: [row], daily } = await json("inspect/shard-00");
   assert.equal(row.used, 41);
   assert.equal(daily.used, 41);
-  // 6,000 room credits at 20 per open give READY 300 epochs per day.
   // Storage retains v1's millisecond range while the host sees the compact u32.
   assert.equal(row.epoch, daily.day * dayMs + 1);
-  assert.equal(first.epoch, daily.day * 300 + 1);
+  assert.equal(first.epoch, daily.day * epochsPerDay + 1);
   const second = await publish(socket, a);
   assert.equal(second.epoch, first.epoch + 1);
   const current = await connect(socket, second.host, a, 1);
   const last = message(current);
   second.host.send(Uint8Array.of(0, 0, 1, 42));
   await last;
-  assert.equal((await status("v2/client/" + a)).code, 429);
   await json("tick/10000");
   const next = message(second.host);
   current.send(Uint8Array.of(43));
@@ -467,6 +466,60 @@ test("host close settles actual usage and a live epoch survives midnight", { tim
   const { rows } = await json("inspect/shard-00");
   assert.equal(rows.length, 1);
   assert.equal(rows[0].epoch, row.epoch + 1);
+  const retired = once(current, "close");
+  second.host.close();
+  assert.equal((await retired)[0].code, 1001);
+  const third = await publish(socket, a);
+  assert.equal(third.epoch, (daily.day + 1) * epochsPerDay + 1);
+});
+
+test("one room forwards over 6,000 messages and keeps its debit through a restart and rollback", { timeout }, async (t) => {
+  const messageCount = 6_001;
+  const original = await start(t);
+  const { host } = await publish(original.socket, a);
+  const client = await connect(original.socket, host, a, 1);
+  const payload = Uint8Array.of(0, 0, 1, 42);
+  const delivered = new Promise((resolve, reject) => {
+    let received = 0;
+    client.addEventListener("close", ({ code }) => {
+      reject(new Error(`room closed with ${code} after ${received} messages`));
+    }, { once: true });
+    client.addEventListener("message", () => {
+      if (++received === messageCount) resolve();
+    });
+  });
+  for (let i = 0; i < messageCount; i++) host.send(payload);
+  await delivered;
+  const closed = once(client, "close");
+  host.close();
+  assert.equal((await closed)[0].code, 1001);
+  const before = await original.json("inspect/shard-00");
+  assert.equal(before.daily.used, messageCount + 40);
+  assert.equal(before.rows[0].used, before.daily.used);
+  await original.stop();
+
+  const rollback = await start(t, {}, original.dir, true);
+  assert.equal((await rollback.status("host/" + a)).code, 429);
+  const allowed = rollback.socket("host/" + b);
+  assert.equal(await message(allowed), "ready");
+  const ended = once(allowed, "close");
+  allowed.close();
+  await ended;
+  const rolledBack = await rollback.json("inspect/shard-00");
+  assert.equal(rolledBack.daily.used, before.daily.used + 20);
+  assert.deepEqual(rolledBack.rows.find((row) => row.pin === a), before.rows[0]);
+  await rollback.stop();
+
+  const restarted = await start(t, {}, original.dir);
+  const republished = await publish(restarted.socket, a);
+  const retired = once(republished.host, "close");
+  republished.host.close();
+  await retired;
+  const after = await restarted.json("inspect/shard-00");
+  const room = after.rows.find((row) => row.pin === a);
+  assert.equal(after.daily.used, rolledBack.daily.used + 20);
+  assert.equal(room.used, before.rows[0].used + 20);
+  assert.equal(room.epoch, before.rows[0].epoch + 1);
 });
 
 test("coarse grants replay idempotently and an exhausted reserve is negatively cached", { timeout }, async (t) => {
@@ -497,7 +550,7 @@ test("coarse grants replay idempotently and an exhausted reserve is negatively c
 });
 
 test("invalid ceilings fail closed and cannot inflate the free plan", { timeout }, async (t) => {
-  const { status, json } = await start(t, { SHARD_CREDITS: 999999, ROOM_HARD_CREDITS: "bad" });
+  const { status, json } = await start(t, { SHARD_CREDITS: 999999, ROOM_SOFT_CREDITS: "bad" });
   assert.equal((await status("v2/host/" + a)).code, 429);
   assert.equal((await json("inspect/shard-00")).cap, 100_000);
 });
@@ -588,7 +641,7 @@ test("a crashed v1 registration keeps its reserved credits and epoch through v2"
   await original.stop(); // No close callback: v1 has only its KV reservation.
   const v2 = await start(t, {}, original.dir);
   const resumed = await publish(v2.socket, a);
-  assert.equal(resumed.epoch, before.daily.day * 300 + 2);
+  assert.equal(resumed.epoch, before.daily.day * epochsPerDay + 2);
   const closed = once(resumed.host, "close");
   resumed.host.close();
   await closed;
@@ -622,7 +675,7 @@ test("an unreadable same-day shard preserves its debit and rejects admission", {
   assert.equal((await resumed.status("v2/host/" + shards[1][0])).code, 503);
   const rejected = await resumed.json("inspect/shard-01");
   assert.deepEqual(rejected.daily, intact);
-  assert.equal(rejected.rows[0].used, 6_001);
+  assert.equal(rejected.rows[0].used, 200_001);
   await resumed.json("tick/10000");
   await publish(resumed.socket, a);
   await resumed.stop();

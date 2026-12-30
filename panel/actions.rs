@@ -5,6 +5,7 @@
 //! another flag, and secrets travel through the child environment only.
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -102,6 +103,7 @@ pub(super) enum PanelAction {
         community: bool,
         #[serde(default)]
         url: String,
+        via: Option<String>,
         limits: Option<codex_mixin::gateway_access::AccessLimits>,
     },
     RemoteUnshare,
@@ -443,6 +445,61 @@ fn provider_id_command(operation: &str, id: &str) -> Result<CliInvocation, Strin
     Ok(invocation)
 }
 
+fn remote_invite_command(
+    name: &str,
+    community: bool,
+    url: &str,
+    via: Option<&str>,
+    limits: Option<&codex_mixin::gateway_access::AccessLimits>,
+) -> Result<CliInvocation, String> {
+    if url.contains(['@', '?', '#']) || via.is_some_and(|via| via.contains(['@', '?', '#'])) {
+        return Err("gateway URL must not contain credentials, query or fragment".to_owned());
+    }
+    let mut invocation = if let Some(via) = via {
+        if community || !url.is_empty() {
+            return Err("choose one sharing destination".to_owned());
+        }
+        let loopback_preview = url::Url::parse(via).is_ok_and(|url| {
+            url.scheme() == "http"
+                && url.path() == "/"
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none()
+                && match url.host() {
+                    Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                    Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                    _ => false,
+                }
+        });
+        if via != "local"
+            && !loopback_preview
+            && !via
+                .strip_prefix("lan:")
+                .is_some_and(|ip| ip.parse::<IpAddr>().is_ok())
+        {
+            return Err("choose a LAN IP or local preview".to_owned());
+        }
+        let mut invocation = CliInvocation::fixed(&["remote", "share", "--json"]);
+        invocation.push_value("via", via)?;
+        invocation
+    } else if community {
+        CliInvocation::fixed(&["remote", "share", "--via=community", "--json"])
+    } else {
+        let mut invocation = CliInvocation::fixed(&["remote", "invite", "--json"]);
+        invocation.push_value("url", url.trim())?;
+        invocation
+    };
+    invocation.push_value("name", name.trim())?;
+    if let Some(limits) = limits {
+        invocation.push_value(
+            "limits-json",
+            &serde_json::to_string(limits).map_err(|e| e.to_string())?,
+        )?;
+    }
+    Ok(invocation)
+}
+
 fn plugin_identifier(
     invocation: &mut CliInvocation,
     flag: &str,
@@ -665,31 +722,10 @@ impl PanelAction {
             Self::RemoteInvite {
                 name,
                 url,
+                via,
                 limits,
                 community,
-            } => {
-                let mut invocation = if *community {
-                    CliInvocation::fixed(&["remote", "share", "--via=community", "--json"])
-                } else {
-                    CliInvocation::fixed(&["remote", "invite", "--json"])
-                };
-                if url.contains(['@', '?', '#']) {
-                    return Err(
-                        "gateway URL must not contain credentials, query or fragment".to_owned(),
-                    );
-                }
-                invocation.push_value("name", name.trim())?;
-                if !*community {
-                    invocation.push_value("url", url.trim())?;
-                }
-                if let Some(limits) = limits {
-                    invocation.push_value(
-                        "limits-json",
-                        &serde_json::to_string(limits).map_err(|e| e.to_string())?,
-                    )?;
-                }
-                Ok(invocation)
-            }
+            } => remote_invite_command(name, *community, url, via.as_deref(), limits.as_ref()),
             Self::RemoteRevoke { id } => {
                 let mut invocation = CliInvocation::fixed(&["remote", "revoke"]);
                 invocation.push_id("device id", id)?;
