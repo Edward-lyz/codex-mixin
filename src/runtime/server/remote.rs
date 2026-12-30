@@ -15,7 +15,10 @@ use crate::provider::tunnel::codec;
 
 pub(super) use crate::gateway_access::DEVICE_HEADER;
 #[derive(Clone)]
-pub(super) struct GrantOwner(pub String);
+pub(super) struct GrantOwner {
+    pub id: String,
+    pub usage_agent: Option<String>,
+}
 
 /// Read sanitized quota windows for the immutable serving generation.
 pub type QuotaReader = fn(Arc<GatewayConfig>) -> BoxFuture<'static, anyhow::Result<Vec<Value>>>;
@@ -298,18 +301,23 @@ pub(super) async fn authorize(
             return Ok(response);
         }
     };
-    request.extensions_mut().insert(GrantOwner(device.clone()));
     if !access.limits.unrestricted() {
         request.extensions_mut().insert(Arc::new(access));
     }
     // Never pass the device credential, local-trust markers, vendor overrides
     // or workspace paths through to the native inference handlers.
     let headers = request.headers_mut();
-    let incoming = std::mem::take(headers);
+    let mut incoming = std::mem::take(headers);
+    // A peer's UA is a usage hint only. Classify it in isolation, before the
+    // native handlers can forward the raw device fingerprint to a provider.
+    let usage_agent = incoming.remove(header::USER_AGENT).map(|ua| {
+        state
+            .gateway
+            .usage_agent(&HeaderMap::from_iter([(header::USER_AGENT, ua)]))
+    });
     for name in [
         "accept",
         "content-type",
-        header::USER_AGENT.as_str(),
         "anthropic-version",
         "anthropic-beta",
         "openai-beta",
@@ -341,6 +349,10 @@ pub(super) async fn authorize(
         DEVICE_HEADER,
         device.parse().map_err(|_| GatewayError::Unauthorized)?,
     );
+    request.extensions_mut().insert(GrantOwner {
+        id: device,
+        usage_agent,
+    });
     let mut response = next.run(request).await;
     if let Some(stamp) = stamp {
         response.extensions_mut().insert(stamp);

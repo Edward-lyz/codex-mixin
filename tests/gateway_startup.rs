@@ -3901,9 +3901,28 @@ async fn remote_mixin_pairs_once_and_revokes_live_model_and_quota_access() {
     host.providers[0]
         .cached_models
         .retain(|model| matches!(model.id.as_str(), "m1" | "m2"));
-    let mut replacement = host.providers[0].clone();
-    replacement.id = "replacement".into();
-    replacement.cached_models.retain(|m| m.id == "m1");
+    // A subscription upstream forwards local Codex headers. The same account
+    // must not receive a paired device's raw client fingerprint on failover.
+    fs::create_dir_all(server.path().join("oauth/accounts")).unwrap();
+    fs::write(
+        server.path().join("oauth/accounts/replacement.json"),
+        json!({"tokens":{"access_token":"fixture-token","account_id":"fixture-account"}})
+            .to_string(),
+    )
+    .unwrap();
+    let mut replacement = ProviderPreset::OpenAi.create("replacement", "");
+    replacement.oauth = Some(ProviderOAuthBinding::new(
+        OAuthCredentialSource::Account,
+        Some("fixture-account".into()),
+    ));
+    replacement.base_url = upstream.clone();
+    replacement.api_path = "/v1/responses".into();
+    replacement.model_source = ProviderModelSource::Static;
+    replacement.model_selection = ModelSelectionMode::All;
+    replacement.cached_models = vec![ProviderModel {
+        id: "m1".into(),
+        ..Default::default()
+    }];
     host.providers.push(replacement);
     save_stored_config_to_path(&path, &host).unwrap();
     tokio::time::timeout(STARTUP_TIMEOUT, async {
@@ -3959,8 +3978,10 @@ async fn remote_mixin_pairs_once_and_revokes_live_model_and_quota_access() {
         );
         assert!(buckets[0].get("session").is_none());
     }
+    let device_ua = "codex_cli_rs/1.0 (paired device)";
     let switched = client
         .post(format!("http://{}/v1/responses", listening.bind))
+        .header(header::USER_AGENT, device_ua)
         .json(&json!({"model":"m2-vendor-vps","input":"pinned directory","stream":true}))
         .send()
         .await
@@ -3972,6 +3993,46 @@ async fn remote_mixin_pairs_once_and_revokes_live_model_and_quota_access() {
         .unwrap();
     assert!(switched.contains("response.completed"));
     assert!(!switched.contains("mixin.route"));
+    let account_turns: Vec<Value> = client
+        .get(format!("{root}/v1/usage/turns?provider=replacement"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(account_turns[0]["client"], "Codex");
+    {
+        let calls = requests.lock().unwrap();
+        let headers = &calls.last().unwrap().headers;
+        assert_eq!(headers["chatgpt-account-id"], "fixture-account");
+        assert_ne!(
+            headers
+                .get(header::USER_AGENT)
+                .and_then(|ua| ua.to_str().ok()),
+            Some(device_ua)
+        );
+    }
+    let local_ua = "codex_cli_rs/1.0 (local device)";
+    let local_reply = client
+        .post(format!("{root}/v1/responses"))
+        .header(header::USER_AGENT, local_ua)
+        .json(&json!({"model":"m1-replacement","input":"local","stream":true}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(local_reply.contains("response.completed"));
+    assert_eq!(
+        requests.lock().unwrap().last().unwrap().headers[header::USER_AGENT],
+        local_ua
+    );
     let turns: Vec<Value> = client
         .get(format!(
             "http://{}/v1/usage/turns?provider=vps",
@@ -4069,7 +4130,8 @@ async fn remote_mixin_pairs_once_and_revokes_live_model_and_quota_access() {
             .status(),
         StatusCode::UNAUTHORIZED
     );
-    assert_eq!(requests.lock().unwrap().len(), 5 + affinity.len());
+    // One initial call, two primary/fallback pairs and one local control.
+    assert_eq!(requests.lock().unwrap().len(), 6 + affinity.len());
     vendor.abort();
 }
 

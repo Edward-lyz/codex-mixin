@@ -44,6 +44,7 @@ pub(crate) struct CacheShapeTracker {
     pub(super) usage: Arc<TokenUsageAggregator>,
     pub(crate) token_debit: Option<Arc<crate::config::devices::TokenDebit>>,
     pub(crate) grant_id: Option<String>,
+    pub(crate) grant_agent: Option<String>,
 }
 
 /// One upstream request that failed before any reply streamed.
@@ -85,7 +86,7 @@ impl CacheShapeTracker {
                     routing.map_or(ANONYMOUS_SESSION, |routing| &routing.session_id),
                 ),
                 session_display: None,
-                client: Some(client.to_owned()),
+                client: Some(self.grant_agent.as_deref().unwrap_or(client).to_owned()),
                 provider_id: provider_id.to_owned(),
                 catalog_slug: catalog_slug.to_owned(),
                 upstream_model_id: upstream_model_id.to_owned(),
@@ -116,6 +117,7 @@ impl CacheShapeTracker {
             usage: Arc::new(usage),
             token_debit: None,
             grant_id: None,
+            grant_agent: None,
         }
     }
 
@@ -128,6 +130,7 @@ impl CacheShapeTracker {
             usage: Arc::new(self.usage.reconfigured(providers)?),
             token_debit: None,
             grant_id: None,
+            grant_agent: None,
         })
     }
 
@@ -249,6 +252,7 @@ pub(crate) fn record_provider_prefix(
     client: &str,
     shape: CacheShape,
 ) -> Option<PrefixObservation> {
+    let client = tracker.grant_agent.as_deref().unwrap_or(client);
     let Some(routing) = routing else {
         // No conversation identity (no session header and no user text to
         // derive one from): the request still counts toward usage, but its
