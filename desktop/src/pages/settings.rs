@@ -1,10 +1,7 @@
 //! Settings page: gateway service, official ECH proxy, configuration
 //! backup, diagnostics, updates and about.
 
-use gpui_kit::AppContext as _;
 use std::time::Instant;
-
-mod sharing;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -49,7 +46,6 @@ struct DoctorCheck {
 }
 
 pub struct SettingsPage {
-    sharing: Entity<sharing::SharePanel>,
     autostart: Option<bool>,
     doctor: Option<Result<Doctor, SharedString>>,
     running_doctor: bool,
@@ -60,21 +56,18 @@ pub struct SettingsPage {
 }
 
 impl SettingsPage {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
         let store = Store::global(cx);
         let updater = cx.observe(&Updater::global(cx), |_, _, cx| cx.notify());
         let subscription = cx.observe(&store, |page, store: Entity<Store>, cx| {
             let revision = store.read(cx).revision;
             if revision != page.revision {
                 page.revision = revision;
-                page.sharing
-                    .update(cx, |sharing, cx| sharing.refresh(false, cx));
                 page.reload(cx);
             }
             cx.notify();
         });
         let mut page = Self {
-            sharing: cx.new(|cx| sharing::SharePanel::new(window, cx)),
             autostart: None,
             doctor: None,
             running_doctor: false,
@@ -665,7 +658,6 @@ impl Render for SettingsPage {
                     ))
                     .child(self.render_about(cx))
                     .child(self.render_gateway(cx))
-                    .child(self.sharing.clone())
                     .child(self.render_backup(cx))
                     .child(self.render_diagnostics(cx)),
             )

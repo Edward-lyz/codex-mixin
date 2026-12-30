@@ -6,8 +6,8 @@
       "zh-CN": "技术详情"
     },
     "copy_details": {
-      "en": "Copy technical details",
-      "zh-CN": "复制技术详情"
+      "en": "Copy error details",
+      "zh-CN": "复制详细报错信息"
     },
     "inline": {
       "en": "%{title}. %{hint} (Technical details: %{detail})",

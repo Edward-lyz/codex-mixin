@@ -1769,6 +1769,36 @@ settings.export_label:
 share.title:
   en: "Remote sharing"
   zh-CN: "远程共享"
+console.page.sharing:
+  en: "Sharing"
+  zh-CN: "共享"
+share.subtitle_idle:
+  en: "Share the gateway with your other devices through a single-use link"
+  zh-CN: "通过一次性短链把本地网关共享给其他设备"
+share.subtitle_connecting:
+  en: "Sharing is active. Waiting for the relay to connect."
+  zh-CN: "共享已开启，正在等待中继连接"
+share.subtitle_connected:
+  en: "Sharing is active and reachable from paired devices."
+  zh-CN: "共享已开启，已配对设备可以连接"
+share.inactive:
+  en: "Not sharing"
+  zh-CN: "未共享"
+share.gateway_off:
+  en: "The local gateway is not running"
+  zh-CN: "本地网关未运行"
+share.open_settings:
+  en: "Open settings"
+  zh-CN: "前往设置"
+share.devices_title:
+  en: "Shared devices"
+  zh-CN: "已授权设备"
+share.devices_detail:
+  en: "Devices that redeemed a link from this connection. Revoke one to cut off its requests."
+  zh-CN: "通过本次分享的短链配对成功的设备。撤销后其请求会立即停止。"
+share.no_devices:
+  en: "No device has redeemed a link yet."
+  zh-CN: "还没有设备使用短链配对。"
 connection.chatgpt_oauth:
   en: "ChatGPT OAuth sign-in"
   zh-CN: "ChatGPT OAuth 登录"
@@ -1812,8 +1842,8 @@ share.bad_value:
   en: "Use a whole percentage from 1 to 100, or a positive request count."
   zh-CN: "额度比例须为 1–100 的整数，请求次数须为正整数。"
 share.estimate:
-  en: "Share of the full quota. Active usage changes are split every 10 seconds by estimated USD cost. Delayed reporting can cause overshoot."
-  zh-CN: "按官方窗口总额度分配。活跃时每 10 秒按请求美元成本分摊变化，统计延迟可能导致超限。"
+  en: "Share of the full quota window. Active usage changes are split every 10 seconds by estimated USD cost. Delayed reporting can cause overshoot."
+  zh-CN: "按该额度的总量分配。活跃时每 10 秒按请求美元成本分摊变化，统计延迟可能导致超限。"
 share.checking:
   en: "Checking quota windows…"
   zh-CN: "正在查询此服务商的额度窗口…"
@@ -1821,8 +1851,8 @@ share.window_hint:
   en: "Choose a quota window and share, or a separate request cap for this link."
   zh-CN: "选择官方额度窗口和比例，或单独限制这条短链的请求次数。"
 share.no_window:
-  en: "No measured percentage window available. You can limit requests."
-  zh-CN: "暂无可分摊的百分比窗口，可按请求次数限制。"
+  en: "No measurable quota window available. You can limit requests."
+  zh-CN: "暂无可分摊的额度窗口，可按请求次数限制。"
 share.clear:
   en: "Clear group"
   zh-CN: "清空本组"
@@ -1902,8 +1932,62 @@ share.hint:
   en: "One use per link, valid for 10 minutes."
   zh-CN: "10 分钟内有效，每条短链只能配对一次。"
 share.start:
-  en: "Start the local gateway above first."
-  zh-CN: "请先启动上方的本地网关。"
+  en: "Start the local gateway to create sharing links."
+  zh-CN: "启动本地网关后即可创建分享短链。"
+share.start_gateway:
+  en: "Start gateway"
+  zh-CN: "启动网关"
+share.loading:
+  en: "Loading sharing status…"
+  zh-CN: "正在读取共享状态…"
+share.load_failed:
+  en: "Could not read sharing status"
+  zh-CN: "读取共享状态失败"
+share.retry:
+  en: "Retry"
+  zh-CN: "重试"
+share.compose_title:
+  en: "New invitation"
+  zh-CN: "新建邀请"
+share.active_title:
+  en: "Active sharing"
+  zh-CN: "正在共享"
+share.invitation_title:
+  en: "Invitation link"
+  zh-CN: "邀请短链"
+share.invitation_waiting:
+  en: "Waiting for pairing"
+  zh-CN: "等待配对"
+share.invitation_expired_pill:
+  en: "Expired"
+  zh-CN: "已过期"
+share.invitation_expires:
+  en: "%{time} left"
+  zh-CN: "剩余 %{time}"
+share.invitation_hint:
+  en: "Send this link privately. One use within 10 minutes."
+  zh-CN: "请私下发送给对方，10 分钟内有效，限用一次。"
+share.invitation_expired:
+  en: "This link has expired. Create a new invitation."
+  zh-CN: "短链已过期，请重新生成。"
+share.copy_link:
+  en: "Copy link"
+  zh-CN: "复制短链"
+share.link_copied:
+  en: "Link copied"
+  zh-CN: "短链已复制"
+share.stop_confirm_title:
+  en: "Stop sharing?"
+  zh-CN: "停止分享？"
+share.stop_confirm:
+  en: "All invitations and device grants on this connection are revoked and paired devices disconnect immediately."
+  zh-CN: "将撤销本次分享的所有短链和设备授权，已配对设备会立即断开。"
+share.revoke_confirm_title:
+  en: "Revoke %{name}?"
+  zh-CN: "撤销 %{name} 的授权？"
+share.revoke_confirm:
+  en: "Requests from this device stop immediately."
+  zh-CN: "该设备的请求会立即停止。"
 share.refresh:
   en: "Refresh sharing"
   zh-CN: "刷新分享状态"
