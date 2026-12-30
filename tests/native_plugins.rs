@@ -671,6 +671,29 @@ rl.on('line', async (line) => {
         "expected native plugin quota row in {rows:?}"
     );
 
+    // A visible schema-1 credits counter with no cycle/explicit wallet cannot
+    // be issued as a sampled share, even when both used and limit are present.
+    let policy = json!({"budgets":[{"source":"sampled","provider_id":"plugin-workbuddy",
+            "quota_id":"wb_plan","percent":5}]});
+    let denied = common::tokio_cli(temp.path())
+        .args([
+            "--no-tui",
+            "remote",
+            "invite",
+            "--name",
+            "unmeasured",
+            "--url",
+            "http://127.0.0.1",
+            "--json",
+            "--limits-json",
+            &policy.to_string(),
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("quota reset is not available"));
+
     // Boot real gateway router with the persisted config & plugin pipeline.
     let config_path = temp.path().join("config.json");
     let stored = codex_mixin::config::load_stored_config_from_path(&config_path)
