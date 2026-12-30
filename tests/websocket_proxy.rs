@@ -36,13 +36,17 @@ async fn relay_join_uses_private_connect_proxy_and_stops_on_denial() {
     )
     .unwrap();
     let deny = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let target = read_connect_target(&mut stream).await.unwrap();
-        stream
-            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
-            .await
-            .unwrap();
-        target
+        let mut targets = Vec::new();
+        // Both routes must honor the same explicitly configured proxy.
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            targets.push(read_connect_target(&mut stream).await.unwrap());
+            stream
+                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        }
+        targets
     });
     let ticket = "Z".repeat(24);
     let link = format!(
@@ -52,6 +56,7 @@ async fn relay_join_uses_private_connect_proxy_and_stops_on_denial() {
     let mut command = common::tokio_cli(root.path());
     command
         .env_remove("MIXIN_LOCAL_WORKER_PORT")
+        .env_remove("MIXIN_LOCAL_BACKUP_PORT")
         .env("PAIR_LINK", link)
         .args([
             "--no-tui",
@@ -71,7 +76,10 @@ async fn relay_join_uses_private_connect_proxy_and_stops_on_denial() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(target, "mixin.edwardlyz.top:443");
+    assert_eq!(
+        target,
+        ["oracle.edwardlyz.top:80", "mixin.edwardlyz.top:443"]
+    );
     for bytes in [&output.stderr, &output.stdout] {
         assert!(!String::from_utf8_lossy(bytes).contains(&ticket));
     }

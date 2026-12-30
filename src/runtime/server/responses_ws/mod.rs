@@ -1,4 +1,5 @@
 use super::auth::check_gateway_auth;
+use super::continuation::{Anchor, Turn};
 use super::*;
 use crate::upstream::transport_log::is_subscription_reserve;
 use crate::upstream::websocket::UpstreamWebSocket;
@@ -24,23 +25,31 @@ struct ResponsesWsContext<'a> {
     official_socket: &'a mut Option<OfficialWebSocket>,
     official_state: &'a mut Option<OfficialWebSocketState>,
     custom_state: &'a mut Option<CustomWebSocketState>,
+    anchor: Option<&'a Anchor>,
+    official_turn: Option<Turn>,
 }
 
 pub(super) async fn responses_ws(
     State(state): State<AppState>,
     headers: HeaderMap,
+    anchor: Option<axum::Extension<Anchor>>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, GatewayError> {
     check_gateway_auth(&state, &headers).await?;
     Ok(ws
         .max_message_size(super::request_body::MAX_REQUEST_BYTES)
         .max_frame_size(super::request_body::MAX_REQUEST_BYTES)
-        .on_upgrade(move |socket| handle_responses_ws(state, headers, socket))
+        .on_upgrade(move |socket| handle_responses_ws(state, headers, socket, anchor.map(|v| v.0)))
         .into_response())
 }
 
-async fn handle_responses_ws(state: AppState, headers: HeaderMap, client_socket: WebSocket) {
-    if let Err(err) = route_responses_ws(state, headers, client_socket).await {
+async fn handle_responses_ws(
+    state: AppState,
+    headers: HeaderMap,
+    client_socket: WebSocket,
+    anchor: Option<Anchor>,
+) {
+    if let Err(err) = route_responses_ws(state, headers, client_socket, anchor).await {
         tracing::warn!(
             error = %format!("{err:#}"),
             "responses websocket failed"
@@ -52,6 +61,7 @@ async fn route_responses_ws(
     state: AppState,
     headers: HeaderMap,
     client_socket: WebSocket,
+    anchor: Option<Anchor>,
 ) -> anyhow::Result<()> {
     let (mut client_sender, mut client_receiver) = client_socket.split();
     let mut official_socket = None;
@@ -86,6 +96,8 @@ async fn route_responses_ws(
             official_socket: &mut official_socket,
             official_state: &mut official_state,
             custom_state: &mut custom_state,
+            anchor: anchor.as_ref(),
+            official_turn: None,
         };
         let mut pending_pong = None;
         let result = {
@@ -155,6 +167,47 @@ async fn handle_responses_ws_request(
     mut body: Value,
     model: &str,
 ) -> anyhow::Result<()> {
+    if let Some(anchor) = context.anchor {
+        let owner = anchor.owner.clone();
+        let active = tokio::task::spawn_blocking(move || {
+            crate::config::devices::history::active_key(&owner)
+        })
+        .await??;
+        if !active {
+            send_responses_ws_failure(
+                context.client_sender,
+                None,
+                None,
+                "gateway key revoked",
+                "invalid_request_error",
+            )
+            .await?;
+            return Ok(());
+        }
+        // On the same socket retain native continuation, tool inventory and
+        // route checks. A fresh socket may only use this exact grant's record.
+        let live = body["previous_response_id"].as_str().is_some_and(|id| {
+            context
+                .custom_state
+                .as_ref()
+                .is_some_and(|s| s.response_id == id)
+                || context
+                    .official_state
+                    .as_ref()
+                    .is_some_and(|s| s.response_id == id)
+        });
+        if !live && let Err(error) = anchor.restore(&mut body, model).await {
+            send_responses_ws_failure(
+                context.client_sender,
+                None,
+                None,
+                error,
+                "invalid_request_error",
+            )
+            .await?;
+            return Ok(());
+        }
+    }
     if let Ok(route) = context
         .state
         .gateway
@@ -216,6 +269,13 @@ async fn handle_official_ws_request(
                 return Ok(());
             }
         };
+    context.official_turn = context.anchor.and_then(|anchor| {
+        let input = request_history
+            .as_ref()
+            .map(|s| s.history.as_slice())
+            .or_else(|| body["input"].as_array().map(Vec::as_slice));
+        input.map(|items| anchor.socket_turn(downstream_model, items))
+    });
     let mut real_request;
     let observation = {
         if let Some(continuation) = request_history.as_mut() {

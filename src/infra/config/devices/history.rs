@@ -124,6 +124,13 @@ fn configured_key_owners(path: &Path) -> anyhow::Result<HashSet<String>> {
         .as_ref()
         .map_or_else(|| Ok(HashSet::new()), |c| key_owners(path, c))
 }
+
+// An upgraded socket can outlive a CLI key revocation and a router reload.
+pub(crate) fn active_key(owner: &str) -> anyhow::Result<bool> {
+    let config = stored_config_path();
+    let _lock = lock_stored_config(&config, LockPurpose::Read)?;
+    Ok(configured_key_owners(&config)?.contains(owner))
+}
 fn is_active(config: &Path, owner: &str) -> anyhow::Result<bool> {
     if owner.starts_with(KEY_PREFIX) {
         return Ok(configured_key_owners(config)?.contains(owner));

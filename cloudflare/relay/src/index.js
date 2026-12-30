@@ -30,10 +30,14 @@ const LIMITS = {
   SHARD_WRITES: SHARD_MAX_WRITES,
   REBALANCE_CREDITS: 100_000,
   REBALANCE_CHUNK_CREDITS: 10_000, // Amortize RPCs over a tenth of a base share.
-  ROOM_SOFT_CREDITS: 800, // Protect lighter rooms when a shard gets busy.
+  ROOM_SOFT_CREDITS: 800, // Protect the starts of rooms' daily usage under pressure.
 };
 const MAX_SHARD_CREDITS = LIMITS.SHARD_CREDITS + LIMITS.REBALANCE_CREDITS;
-const BORROW_UNTIL = 0.85; // Protect the last 15% for below-soft rooms.
+const FAIR_SHARE_WINDOW = 0.15; // Phase in protection over the final 15% of capacity.
+const NEW_ROOM_CREDITS = 2 * REQUEST; // Leave space for a publisher and its first receiver.
+// The frame that trips fairness and the first host reconnect are both billed.
+// Keep their cost outside the new pair's budget, even on small shards.
+const FAIR_RETRY_CREDITS = 1 + REQUEST;
 const REFILL_AT = 0.90; // Ask for more with a chunk's worth of headroom left.
 const SHARD_FLUSH = 1_000, ROOM_FLUSH = 500; // Batch writes, with finer per-room accounting.
 const DAY = 86_400_000; // Unix milliseconds in a UTC budget day.
@@ -147,6 +151,7 @@ export class Relay extends DurableObject {
     this.daily = this.kv.get("daily");
     if (this.pool || this.daily?.opens !== undefined) return;
     this.rooms = new Map();
+    this.activeHosts = new Map();
     this.sql = ctx.storage.sql;
     this.sql.exec(`CREATE TABLE IF NOT EXISTS room_usage (
       day INTEGER, pin TEXT, used INTEGER, epoch INTEGER, PRIMARY KEY(day, pin)
@@ -180,7 +185,11 @@ export class Relay extends DurableObject {
       for (const host of ctx.getWebSockets("host")) {
         const state = host.deserializeAttachment();
         if (state?.slot === undefined) legacyHost = true;
-        else this.#restoreShard(state);
+        else {
+          this.#restoreShard(state);
+          if (!state.closed && host.readyState === WebSocket.OPEN)
+            this.activeHosts.set(state.pin, state.epoch);
+        }
       }
       if (legacyHost) {
         // Sharded v1 used the same host tags, but no u16 slot attachments.
@@ -398,12 +407,28 @@ export class Relay extends DurableObject {
       if (cooling || !retry) return "transient";
       return this.#rebalance(pin, retry);
     }
+    const roomShare = this.limits.ROOM_SOFT_CREDITS;
+    let fairnessDenied = false;
+    if (room && roomShare && room.used + cost > roomShare) {
+      const remaining = shard.cap - shard.used - cost;
+      const window = shard.cap * FAIR_SHARE_WINDOW;
+      const pair = Math.min(roomShare, NEW_ROOM_CREDITS);
+      const floor = pair + FAIR_RETRY_CREDITS;
+      if (remaining < Math.max(window, floor)) {
+        const competitors = this.activeHosts.size - Number(this.activeHosts.has(pin));
+        const target = competitors * roomShare + pair;
+        const reserve = Math.max(floor, target * (1 - remaining / window));
+        fairnessDenied = remaining < reserve;
+      }
+      // A busy shard can need a grant before the normal refill watermark.
+      if (fairnessDenied && retry && canBorrow && !cooling &&
+          shard.writes + refillWrites <= this.limits.SHARD_WRITES)
+        return this.#rebalance(pin, retry);
+    }
     // Checkpoint *ahead* so eviction cannot refund a partial batch. On a
     // normal host close the exact room usage replaces its reservation.
-    const busy = shard.used >= shard.cap * BORROW_UNTIL;
     shard.used += cost;
-    const admitted = room && this.limits.ROOM_SOFT_CREDITS &&
-      (!busy || room.used + cost <= this.limits.ROOM_SOFT_CREDITS);
+    const admitted = room && roomShare && !fairnessDenied;
     // Offline probes and refused opens still cost shard credits. Without a
     // host there is no attachment to carry a partially consumed reservation.
     if (!admitted) host ??= this.#socket("host");
@@ -429,7 +454,7 @@ export class Relay extends DurableObject {
       }
     }
     if (host) this.#stampShard(host);
-    if (room && !admitted) return "room";
+    if (room && !admitted) return fairnessDenied ? "fairness" : "room";
     if (retry && canBorrow && !cooling && shard.used >= shard.cap * REFILL_AT &&
         shard.writes + refillWrites <= this.limits.SHARD_WRITES)
       this.ctx.waitUntil(this.#rebalance(pin));
@@ -481,6 +506,7 @@ export class Relay extends DurableObject {
     if (denial instanceof Promise) return denial;
     if (denial) {
       if (!host) this.rooms.delete(pin);
+      if (denial === "fairness") return unavailable();
       if (denial === "transient") {
         const delay = this.daily.dailyFails >= REBALANCE_MAX_FAILS
           ? REBALANCE_MAX_BACKOFF_MS : this.daily.retryAfter - Date.now();
@@ -493,6 +519,7 @@ export class Relay extends DurableObject {
     const [socket, peer] = Object.values(new WebSocketPair());
     if (role === "host") {
       this.ctx.acceptWebSocket(peer, ["host", "h:" + pin]);
+      this.activeHosts.set(pin, room.epoch);
       this.#stampShard(peer, { role, pin, epoch: room.epoch, slot: 0 });
       const ready = new Uint8Array(5); // READY opcode + big-endian u32 epoch.
       ready[0] = READY;
@@ -581,6 +608,7 @@ export class Relay extends DurableObject {
     // The callback may be the only reference to the socket that woke us.
     this.#restoreShard(state);
     const { pin, epoch } = state;
+    if (this.activeHosts.get(pin) === epoch) this.activeHosts.delete(pin);
     host.serializeAttachment({ ...state, closed: true });
     try {
       if (host.readyState === WebSocket.OPEN) host.close(code, reason);

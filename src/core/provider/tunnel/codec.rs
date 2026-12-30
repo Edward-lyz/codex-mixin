@@ -9,7 +9,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use bytes::Bytes;
-use futures_util::TryStreamExt;
+use futures_util::{StreamExt, TryStreamExt};
 use hyper::body::{Body as _, Incoming};
 use ring::digest::{SHA256, digest};
 use std::{
@@ -63,7 +63,7 @@ struct Entry {
 #[derive(Clone, Default)]
 pub(crate) struct History(Arc<Mutex<VecDeque<Entry>>>);
 
-fn dictionary_scope(owner: &str, path: &str, headers: &HeaderMap) -> String {
+pub(crate) fn dictionary_scope(owner: &str, path: &str, headers: &HeaderMap) -> String {
     // A child can share its parent's upstream affinity, but its request
     // history belongs to the child. Use the opaque thread ID in preference
     // to the affinity key. These hints never select a grant or an account.
@@ -453,7 +453,7 @@ pub(crate) struct Snapshot {
 pub(crate) async fn decode(
     request: &mut Request,
     owner: &str,
-    plain_limit: usize,
+    memory_limit: usize,
     lookup: impl FnOnce(&str, &str) -> anyhow::Result<Option<Vec<u8>>> + Send + 'static,
 ) -> Result<Option<Snapshot>, StatusCode> {
     let encoding = request.headers().get(ENCODING).cloned();
@@ -471,7 +471,7 @@ pub(crate) async fn decode(
     match encoding.as_ref().map(HeaderValue::as_bytes) {
         None => {
             // Leave large native uploads on their existing streaming path.
-            if request.body().size_hint().lower() > MAX as u64 {
+            if request.body().size_hint().lower() > memory_limit as u64 {
                 return Ok(None);
             }
         }
@@ -491,14 +491,37 @@ pub(crate) async fn decode(
     if encoding.is_some() && expected.is_none() {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let limit = if encoding.is_some() { MAX } else { plain_limit };
-    let data = to_bytes(std::mem::replace(request.body_mut(), Body::empty()), limit)
-        .await
-        .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
-    if encoding.is_none() && (data.is_empty() || data.len() > MAX) {
-        *request.body_mut() = Body::from(data);
+    // A decompressor may not know the length. Return the sampled prefix
+    // and unread stream to the normal spill path as soon as it exceeds the
+    // RAM limit. Malformed data is a 400; only actual overflows are 413.
+    let mut stream = std::mem::replace(request.body_mut(), Body::empty()).into_data_stream();
+    let limit = if encoding.is_some() {
+        MAX
+    } else {
+        memory_limit
+    };
+    let mut data = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| StatusCode::BAD_REQUEST)?;
+        if chunk.len() > limit - data.len() {
+            if encoding.is_some() {
+                return Err(StatusCode::PAYLOAD_TOO_LARGE);
+            }
+            let head = futures_util::stream::iter([Ok(Bytes::from(data)), Ok(chunk)]);
+            *request.body_mut() = Body::from_stream(head.chain(stream));
+            return Ok(None);
+        }
+        // Match the native parser: an uneven chunk must not double capacity
+        // past the spill threshold just before returning the stream.
+        if data.len() + chunk.len() > data.capacity() && data.capacity() > limit / 2 {
+            data.reserve_exact(limit - data.len());
+        }
+        data.extend_from_slice(&chunk);
+    }
+    if data.is_empty() && encoding.is_none() {
         return Ok(None);
     }
+    let data = Bytes::from(data);
     let snapshot = tokio::task::spawn_blocking(move || {
         let base = if let Some(id) = base_id {
             let key = id.to_str().map_err(|_| StatusCode::BAD_REQUEST)?;

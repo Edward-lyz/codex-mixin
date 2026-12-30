@@ -3,9 +3,12 @@ use axum::Json;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{Datelike, Utc};
 use codex_mixin::provider::ProviderProtocol;
+use futures_util::{SinkExt, StreamExt};
 use ring::digest::{SHA256, digest};
 use rusqlite::{Connection, OpenFlags};
+use std::net::SocketAddr;
 use std::path::Path;
+use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
 
 const MODEL: &str = "sample-history";
 const THREAD: &str = "fixture-private-history-thread";
@@ -43,6 +46,27 @@ async fn start_gateway(root: &Path) -> (common::Gateway, String) {
     (gateway, format!("http://{}", runtime.bind))
 }
 
+fn configure_provider(config: &Path, upstream: SocketAddr) {
+    let mut provider = ProviderPreset::Custom.create("history", UPSTREAM_KEY);
+    provider.base_url = format!("http://{upstream}");
+    provider.api_path = "/v1/responses".into();
+    provider.protocol = ProviderProtocol::OpenAiResponses;
+    provider.model_source = ProviderModelSource::Static;
+    provider.model_selection = ModelSelectionMode::All;
+    provider.cached_models = vec![ProviderModel {
+        id: "sample".into(),
+        ..Default::default()
+    }];
+    save_stored_config_to_path(
+        config,
+        &StoredGatewayConfig {
+            providers: vec![provider],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+}
+
 fn bodies(path: &Path) -> Vec<Vec<u8>> {
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     db.prepare("SELECT body FROM history ORDER BY body")
@@ -72,6 +96,249 @@ async fn completed(response: reqwest::Response, expected_ack: &str) {
 fn delta_missed(response: reqwest::Response) {
     assert_eq!(response.status(), StatusCode::PRECONDITION_REQUIRED);
     assert_eq!(response.headers()["x-mixin-delta-miss"], "1");
+}
+
+fn http_turn(
+    client: &reqwest::Client,
+    base: &str,
+    key: &str,
+    thread: &str,
+    body: &Value,
+) -> reqwest::RequestBuilder {
+    client
+        .post(format!("{base}/v1/responses"))
+        .bearer_auth(key)
+        .header("thread-id", thread)
+        .json(body)
+}
+
+async fn stream_turn(
+    client: &reqwest::Client,
+    base: &str,
+    key: &str,
+    thread: &str,
+    websocket: bool,
+    mut body: Value,
+) -> Value {
+    let events: Vec<Value> = if websocket {
+        body["type"] = json!("response.create");
+        let mut request = format!("{}/v1/responses", base.replacen("http://", "ws://", 1))
+            .into_client_request()
+            .unwrap();
+        request.headers_mut().insert(
+            header::AUTHORIZATION,
+            format!("Bearer {key}").parse().unwrap(),
+        );
+        request
+            .headers_mut()
+            .insert("thread-id", thread.parse().unwrap());
+        tokio::time::timeout(STARTUP_TIMEOUT, async {
+            let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+            socket
+                .send(Message::Text(body.to_string().into()))
+                .await
+                .unwrap();
+            let mut events = Vec::new();
+            while let Some(frame) = socket.next().await {
+                if let Message::Text(frame) = frame.unwrap() {
+                    let event: Value = serde_json::from_str(frame.as_str()).unwrap();
+                    let terminal = matches!(
+                        event["type"].as_str(),
+                        Some("response.completed" | "response.failed" | "error")
+                    );
+                    events.push(event);
+                    if terminal {
+                        break;
+                    }
+                }
+            }
+            events
+        })
+        .await
+        .unwrap()
+    } else {
+        body["stream"] = json!(true);
+        http_turn(client, base, key, thread, &body)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .await
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter(|data| *data != "[DONE]")
+            .map(|data| serde_json::from_str(data).unwrap())
+            .collect()
+    };
+    let completed = events
+        .last()
+        .filter(|event| event["type"] == "response.completed")
+        .unwrap_or_else(|| panic!("turn did not complete: {events:?}"));
+    let id = &completed["response"]["id"];
+    assert!(
+        events
+            .iter()
+            .any(|event| { event["type"] == "response.created" && &event["response"]["id"] == id })
+    );
+    completed["response"].clone()
+}
+
+#[tokio::test]
+async fn gateway_response_history_resumes_across_http_and_websocket() {
+    const EMPTY_OUTPUT: &str = "finish without output";
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    configure_provider(&root.join("config.json"), listener.local_addr().unwrap());
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let observed = requests.clone();
+    let vendor = Router::new().route(
+        "/v1/responses",
+        post(move |Json(body): Json<Value>| {
+            let turn = {
+                let mut requests = observed.lock().unwrap();
+                requests.push(body.clone());
+                requests.len()
+            };
+            async move {
+                let id = format!("resp_transport_{turn}");
+                let output = if body["input"][0]["content"][0]["text"] == EMPTY_OUTPUT {
+                    json!([])
+                } else {
+                    json!([{"type":"message","role":"assistant","status":"completed", "id":format!("msg_transport_{turn}"),
+                        "content":[{"type":"output_text","text":format!("reply to {id}")}]}])
+                };
+                let created = json!({"type":"response.created","response":{"object":"response","id":id,
+                    "status":"in_progress","model":body["model"],"output":[]}});
+                let completed = json!({"type":"response.completed","response":{"object":"response","id":id,
+                    "status":"completed","model":body["model"],"output":output}});
+                (
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    format!("data: {created}\n\ndata: {completed}\n\n"),
+                )
+            }
+        }),
+    );
+    let upstream_task = tokio::spawn(async move { axum::serve(listener, vendor).await.unwrap() });
+
+    let owner = keys(root, &["create", "--name", "continuation-owner"]).await;
+    let other = keys(root, &["create", "--name", "other-key"]).await;
+    let owner = owner["key"].as_str().unwrap();
+    let other = other["key"].as_str().unwrap();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(STARTUP_TIMEOUT)
+        .build()
+        .unwrap();
+    let user = |text: &str| {
+        json!({"type":"message","role":"user",
+        "content":[{"type":"input_text","text":text}]})
+    };
+    let cases = [
+        (false, false, "http to http"),
+        (false, true, "http to websocket"),
+        (true, false, "websocket to http"),
+        (true, true, "websocket to websocket"),
+        (false, false, EMPTY_OUTPUT),
+        (true, true, EMPTY_OUTPUT),
+    ];
+    let (mut gateway, base) = start_gateway(root).await;
+    let malformed = client
+        .post(format!("{base}/v1/responses"))
+        .bearer_auth(owner)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CONTENT_ENCODING, "gzip")
+        .body("invalid gzip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+    let mut responses = Vec::new();
+    for (from_websocket, _, thread) in cases {
+        let response = stream_turn(
+            &client,
+            &base,
+            owner,
+            thread,
+            from_websocket,
+            json!({"model":MODEL,"input":[user(thread)]}),
+        )
+        .await;
+        assert_eq!(
+            response["output"].as_array().unwrap().is_empty(),
+            thread == EMPTY_OUTPUT
+        );
+        responses.push(response);
+    }
+
+    // Reopen the real gateway and use a fresh client socket for every WS turn.
+    gateway.0.kill().await.unwrap();
+    let (_gateway, base) = start_gateway(root).await;
+    for ((_, to_websocket, thread), previous) in cases.into_iter().zip(responses) {
+        let next = format!("next after {thread}");
+        let follow =
+            json!({"model":MODEL,"previous_response_id":previous["id"],"input":[user(&next)]});
+        let denied = http_turn(&client, &base, other, thread, &follow)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::BAD_REQUEST);
+        let reply = stream_turn(&client, &base, owner, thread, to_websocket, follow).await;
+        assert_ne!(reply["id"], previous["id"]);
+
+        let seen = requests.lock().unwrap();
+        let upstream = seen.last().unwrap();
+        assert!(upstream.get("previous_response_id").is_none());
+        let items = upstream["input"].as_array().unwrap();
+        let actual: Vec<_> = items
+            .iter()
+            .map(|item| {
+                (
+                    item["role"].as_str().unwrap(),
+                    item["content"][0]["text"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        let mut expected = vec![("user", thread)];
+        if thread != EMPTY_OUTPUT {
+            expected.push((
+                "assistant",
+                previous["output"][0]["content"][0]["text"]
+                    .as_str()
+                    .unwrap(),
+            ));
+        }
+        expected.push(("user", &next));
+        assert_eq!(actual, expected, "{thread}");
+    }
+    assert_eq!(requests.lock().unwrap().len(), cases.len() * 2);
+    // Cross the native 8 MiB spill boundary without a Content-Length. The
+    // gateway must preserve both sides of the split and skip the snapshot.
+    let chunks = futures_util::stream::iter([
+        Ok::<_, std::io::Error>(format!(r#"{{"model":"{MODEL}","input":"#)),
+        Ok(" ".repeat(8 * 1024 * 1024)),
+        Ok(r#""large chunked request","stream":true}"#.to_owned()),
+    ]);
+    let large = client
+        .post(format!("{base}/v1/responses"))
+        .bearer_auth(owner)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(reqwest::Body::wrap_stream(chunks))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert!(!large.headers().contains_key("x-mixin-base-ack"));
+    assert!(large.text().await.unwrap().contains("response.completed"));
+    assert_eq!(
+        requests.lock().unwrap().last().unwrap()["input"],
+        "large chunked request"
+    );
+    upstream_task.abort();
 }
 
 #[tokio::test]
@@ -114,25 +381,8 @@ async fn gateway_request_history_is_encrypted_persistent_and_revoked_per_grant()
     );
     let upstream_task = tokio::spawn(async move { axum::serve(listener, vendor).await.unwrap() });
 
-    let mut provider = ProviderPreset::Custom.create("history", UPSTREAM_KEY);
-    provider.base_url = format!("http://{upstream}");
-    provider.api_path = "/v1/responses".into();
-    provider.protocol = ProviderProtocol::OpenAiResponses;
-    provider.model_source = ProviderModelSource::Static;
-    provider.model_selection = ModelSelectionMode::All;
-    provider.cached_models = vec![ProviderModel {
-        id: "sample".into(),
-        ..Default::default()
-    }];
     let config = root.join("config.json");
-    save_stored_config_to_path(
-        &config,
-        &StoredGatewayConfig {
-            providers: vec![provider],
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    configure_provider(&config, upstream);
     let ordinary = keys(root, &["create", "--name", "ordinary"]).await;
     let limited = keys(root, &["create", "--name", "limited", "--model", MODEL]).await;
     let ordinary_key = ordinary["key"].as_str().unwrap();
@@ -202,14 +452,14 @@ async fn gateway_request_history_is_encrypted_persistent_and_revoked_per_grant()
         history.join(format!("key-{fingerprint}.sqlite3"))
     );
     let ordinary_bodies = bodies(&ordinary_db);
-    assert_eq!(ordinary_bodies.len(), 1);
+    assert_eq!(ordinary_bodies.len(), 2);
     assert!(!limited_db.exists());
     delta_missed(resume(&base, "", limited_key).await.unwrap());
     assert_eq!(inputs.lock().unwrap().len(), 1);
 
     completed(plain(&base, "/mixin", limited_key).await.unwrap(), &id).await;
     let limited_bodies = bodies(&limited_db);
-    assert_eq!(limited_bodies.len(), 1);
+    assert_eq!(limited_bodies.len(), 2);
     assert_ne!(ordinary_bodies, limited_bodies);
     assert_eq!(bodies(&ordinary_db), ordinary_bodies);
 
