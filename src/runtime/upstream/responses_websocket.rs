@@ -147,7 +147,7 @@ impl UpstreamAccess {
         );
         // A transport error after a write may mean the server accepted the turn.
         // Only explicit pre-generation rejections are eligible for an HTTP replay.
-        self.charge_send().await?;
+        self.charge_send(None).await?;
         tokio::time::timeout(timeout, socket.send(Message::Text(message.into())))
             .await
             .context("official Responses WebSocket write timed out")

@@ -8,7 +8,7 @@
 //! outer response while the CLI waits inside the MCP call, and the next
 //! request's tool results answer that call so the same process continues.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -21,7 +21,8 @@ use axum::routing::post;
 use axum::{Json, Router};
 use bytes::Bytes;
 use serde_json::{Value, json};
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
+use tokio_util::sync::CancellationToken;
 
 use super::{AnthropicByteStream, UpstreamAccess};
 use crate::anthropic::{ContentBlock, Message, MessageRequest};
@@ -90,28 +91,35 @@ impl LiveTools {
         self.desk.pending()
     }
 
-    /// A closed receiver means the CLI may have continued without this batch.
-    pub(super) fn deliver(&self, results: Vec<(String, Value)>) -> bool {
-        // Avoid releasing siblings to a process we already know is stale.
-        // The send itself still checks for cancellation during delivery.
-        if results.len() > 1
-            && self
-                .desk
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .waiters
-                .values()
-                .any(oneshot::Sender::is_closed)
-        {
-            return false;
+    /// Stage the whole batch before reserving a device request. A closed
+    /// receiver forces a cold start; no sibling can release its HTTP reply
+    /// until the reservation succeeds. Early results wait on the same gate.
+    pub(super) fn stage(
+        &self,
+        results: Vec<(String, Value)>,
+    ) -> Option<(watch::Sender<bool>, &CancellationToken)> {
+        let interrupted = self.desk.interrupted.as_ref()?;
+        if interrupted.is_cancelled() {
+            return None;
         }
-        self.desk.deliver(results)
+        let (release, admission) = watch::channel(false);
+        self.desk
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .admission = Some(admission);
+        if !self.desk.deliver(results) || interrupted.is_cancelled() {
+            return None;
+        }
+        Some((release, interrupted))
     }
 }
 
 impl Drop for LiveTools {
     fn drop(&mut self) {
+        if let Some(interrupted) = &self.desk.interrupted {
+            interrupted.cancel();
+        }
         {
             let mut state = self
                 .desk
@@ -139,6 +147,7 @@ impl Bridge {
         let desk = Arc::new(ToolDesk {
             tools: tools.to_vec(),
             server_name,
+            interrupted: Some(CancellationToken::new()),
             ..Default::default()
         });
         self.desks
@@ -164,6 +173,8 @@ struct ToolDesk {
     client_names: HashMap<String, String>,
     state: Mutex<DeskState>,
     announced: Notify,
+    /// Only live AGY processes can advance independently on tool cancellation.
+    interrupted: Option<CancellationToken>,
 }
 
 #[derive(Default)]
@@ -174,6 +185,9 @@ struct DeskState {
     pending: Vec<String>,
     results: HashMap<String, Value>,
     waiters: HashMap<String, oneshot::Sender<Value>>,
+    /// JSON-RPC ids exist before the CLI writes the corresponding planner row.
+    requests: HashSet<Value>,
+    admission: Option<watch::Receiver<bool>>,
 }
 
 struct Session {
@@ -269,7 +283,7 @@ impl UpstreamAccess {
                 (session, Step::NewTurn(latest))
             }
         };
-        self.charge_send().await?;
+        self.charge_send(None).await?;
         match step {
             Step::Resume(results, extra) => {
                 session.desk.deliver(results);
@@ -825,11 +839,23 @@ async fn mcp_call(
     let Some(desk) = desk else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    let params = &message["params"];
     let Some(id) = message.get("id").cloned() else {
+        if message["method"] == "notifications/cancelled"
+            && let Some(interrupted) = &desk.interrupted
+            && let Some(request) = params.get("requestId")
+            && desk
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .requests
+                .contains(request)
+        {
+            interrupted.cancel();
+        }
         // Notifications need no reply.
         return StatusCode::ACCEPTED.into_response();
     };
-    let params = &message["params"];
     let result = match message["method"].as_str() {
         Some("initialize") => json!({
             "protocolVersion": params["protocolVersion"].as_str().unwrap_or(MCP_PROTOCOL_VERSION),
@@ -849,7 +875,51 @@ async fn mcp_call(
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             let use_id = params["_meta"]["claudecode/toolUseId"].as_str();
-            let result = desk.call(name, &arguments, use_id).await;
+            let result = if let Some(interrupted) = &desk.interrupted {
+                // The HTTP request can disappear before announce() has even
+                // supplied a tool id. Track it from the first poll until reply.
+                if !desk
+                    .state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .requests
+                    .insert(id.clone())
+                {
+                    return Json(json!({
+                        "jsonrpc": "2.0", "id": id,
+                        "error": {"code": -32600, "message": "Duplicate active request id"},
+                    }))
+                    .into_response();
+                }
+                let guard = interrupted.drop_guard_ref();
+                tracing::debug!("registered live MCP tool request");
+                let reply = tokio::select! {
+                    biased;
+                    () = interrupted.cancelled() => None,
+                    result = async {
+                        let output = desk.call(name, &arguments, use_id).await?;
+                        let mut admission = desk.state.lock().unwrap_or_else(PoisonError::into_inner)
+                            .admission.clone()?;
+                        admission.wait_for(|ready| *ready).await.ok()?;
+                        Some(output)
+                    } => result,
+                };
+                desk.state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .requests
+                    .remove(&id);
+                if interrupted.is_cancelled() {
+                    // No JSON-RPC reply for a cancelled operation.
+                    return StatusCode::ACCEPTED.into_response();
+                }
+                if reply.is_some() {
+                    guard.disarm();
+                }
+                reply
+            } else {
+                desk.call(name, &arguments, use_id).await
+            };
             match result {
                 Some(result) => result,
                 None => {

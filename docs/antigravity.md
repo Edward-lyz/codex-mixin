@@ -41,9 +41,13 @@ gateway parks the process. The loopback server's
 covers the 20-minute idle window plus one minute for the cleanup sweep.
 This keeps a long tool call from hitting the CLI's default three-minute limit.
 
-If the CLI has closed the pending MCP request, the gateway discards that
-process and starts a new conversation with the completed tool result from the
-client's history. The client does not need to run the tool again. A changed
+The bridge tracks each HTTP call from arrival, even before its planner row
+appears. If the CLI closes the request or [cancels its JSON-RPC id](https://modelcontextprotocol.io/specification/2025-06-18/basic/utilities/cancellation),
+the gateway discards that process and starts a new conversation with the
+completed tool result from the client's history. Results that arrive before
+the corresponding HTTP call stay queued. A replacement process must be ready
+before the gateway charges a device request. The client does not need to run
+the tool again. A changed
 toolset, instructions, model or history also starts a new conversation. A
 thread's conversation database is removed when its process is stopped.
 

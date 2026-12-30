@@ -134,14 +134,9 @@ impl UpstreamAccess {
             let plan = sessions::plan(&session, &normalized.pieces, fingerprint);
             plan.map(|plan| (session, plan))
         });
-        // A failed MCP delivery has already reserved this send. Rebuild from
-        // the client's completed history without charging or running tools twice.
-        let (resumed, charge_on_start) = match planned {
-            Some((session, plan)) => {
-                self.charge_send().await?;
-                (sessions::continue_session(session, plan).await?, None)
-            }
-            None => (None, Some(self)),
+        let (resumed, charged) = match planned {
+            Some((session, plan)) => sessions::continue_session(session, plan, self).await?,
+            None => (None, false),
         };
         let mut session = match resumed {
             Some(session) => session,
@@ -157,7 +152,7 @@ impl UpstreamAccess {
                     effort_arg,
                     fingerprint,
                     &self.agy,
-                    charge_on_start,
+                    (!charged).then_some(self),
                 )
                 .await?
             }
