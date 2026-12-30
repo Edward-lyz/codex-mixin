@@ -171,9 +171,10 @@ pub(super) async fn probe_model_once(
         anyhow::bail!("web search probe failed: {error}");
     }
 
-    // Run the same mapper used for real requests. The shallow type check alone
-    // is not enough: an upstream that omits `server_tool_use.id` or `tool_use_id`
-    // must be rejected here instead of being cached as supported.
+    // Run the same mapper used for real requests and judge from its output:
+    // pairing, id-less aborted empty searches and interleaved calls follow the
+    // mapper's rules, and only a completed `web_search_call` item counts as
+    // positive evidence (skipped or failed searches produce none).
     let upstream =
         futures_util::stream::iter([Ok::<_, reqwest::Error>(bytes::Bytes::from(raw_response))]);
     let mapped = crate::protocol::openai_events::map_anthropic_sse(
@@ -185,10 +186,27 @@ pub(super) async fn probe_model_once(
     let mut mapped_decoder = SseDecoder::default();
     let mut mapped_completed = false;
     let mut mapped_failed = false;
+    let mut mapped_search_completed = false;
+    let mut mapped_search_item_seen = false;
     while let Some(chunk) = mapped.next().await {
         for event in mapped_decoder.push(&chunk.expect("infallible mapper")) {
             match event.event.as_deref() {
-                Some("response.completed") => mapped_completed = true,
+                Some("response.completed") => {
+                    mapped_completed = true;
+                    if let Ok(value) = serde_json::from_str::<Value>(&event.data)
+                        && let Some(items) =
+                            value.pointer("/response/output").and_then(Value::as_array)
+                    {
+                        for item in items.iter().filter(|item| {
+                            item.get("type").and_then(Value::as_str) == Some("web_search_call")
+                        }) {
+                            mapped_search_item_seen = true;
+                            if item.get("status").and_then(Value::as_str) == Some("completed") {
+                                mapped_search_completed = true;
+                            }
+                        }
+                    }
+                }
                 Some("response.failed") => mapped_failed = true,
                 _ => {}
             }
@@ -200,13 +218,20 @@ pub(super) async fn probe_model_once(
     if observation.ordinary_tool_call {
         return Ok(ProbeVerdict::Unsupported("ordinary_client_tool_call"));
     }
-    if observation.server_search_result && observation.message_stop && mapped_completed {
+    if observation.server_tool_started
+        && mapped_search_completed
+        && observation.message_stop
+        && mapped_completed
+    {
         return Ok(ProbeVerdict::Supported("complete_server_tool_lifecycle"));
     }
-    if observation.server_tool_started && !observation.server_search_result {
-        anyhow::bail!("web search server tool started without returning a result");
-    }
     if !upstream_model.to_ascii_lowercase().starts_with("gpt-") {
+        return Ok(ProbeVerdict::NoEvidence);
+    }
+    // Text fallback only applies to flattened text-only replies. Once structured
+    // hosted search blocks were emitted, skipped or failed searches must not be
+    // rescued by a matching release tag in the text.
+    if observation.server_tool_started || mapped_search_item_seen {
         return Ok(ProbeVerdict::NoEvidence);
     }
     let Some(release_reference) = release_reference else {
@@ -256,8 +281,6 @@ pub(super) enum ProbeVerdict {
 #[derive(Default)]
 pub(super) struct ProbeObservation {
     pub(super) server_tool_started: bool,
-    pub(super) server_search_result: bool,
-    pub(super) server_tool_id: Option<String>,
     pub(super) message_stop: bool,
     pub(super) ordinary_tool_call: bool,
     pub(super) text: String,
@@ -303,25 +326,7 @@ impl ProbeObservation {
             Some("server_tool_use")
                 if block.get("name").and_then(Value::as_str) == Some("web_search") =>
             {
-                match block.get("id").and_then(Value::as_str) {
-                    Some(id) if !id.is_empty() => {
-                        self.server_tool_started = true;
-                        self.server_tool_id = Some(id.to_owned());
-                    }
-                    _ => self.error = Some("server tool use missing id".to_owned()),
-                }
-            }
-            Some("web_search_tool_result") => {
-                match block.get("tool_use_id").and_then(Value::as_str) {
-                    Some(id) if self.server_tool_id.as_deref() == Some(id) => {
-                        self.server_search_result = true;
-                    }
-                    Some(_) => {
-                        self.error =
-                            Some("server tool result tool_use_id does not match".to_owned());
-                    }
-                    _ => self.error = Some("server tool result missing tool_use_id".to_owned()),
-                }
+                self.server_tool_started = true;
             }
             Some("tool_use") if block.get("name").and_then(Value::as_str) == Some("web_search") => {
                 self.ordinary_tool_call = true;
@@ -344,4 +349,119 @@ pub(super) fn response_matches_release(text: &str, release_reference: &str) -> b
         .or_else(|| release_reference.strip_prefix('v'))
         .unwrap_or(&release_reference);
     text.contains(&release_reference) || text.contains(bare_version)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider::{ProviderModel, ProviderPreset, ProviderRegistry};
+    use axum::Router;
+    use axum::http::header;
+    use axum::routing::post;
+
+    async fn spawn_sse_upstream(sse: String) -> (String, tokio::task::JoinHandle<()>) {
+        let app = Router::new().route(
+            "/v1/messages",
+            post(move || {
+                let sse = sse.clone();
+                async move { ([(header::CONTENT_TYPE, "text/event-stream")], sse) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (base, handle)
+    }
+
+    fn sse(events: &[Value]) -> String {
+        events
+            .iter()
+            .map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap()))
+            .collect()
+    }
+
+    async fn run_probe_against(base_url: &str) -> anyhow::Result<ProbeVerdict> {
+        let mut def = ProviderPreset::Custom.create("custom", "fixture-key");
+        def.base_url = base_url.to_owned();
+        def.api_path = "/v1/messages".to_owned();
+        def.protocol = ProviderProtocol::AnthropicMessages;
+        def.cached_models = vec![ProviderModel {
+            id: "gpt-test".to_owned(),
+            ..Default::default()
+        }];
+        def.selected_models = vec!["gpt-test".to_owned()];
+        let registry = ProviderRegistry::new(vec![def]).unwrap();
+        let resolved = registry.resolve("gpt-test-custom").unwrap();
+        let client = Client::builder().no_proxy().build()?;
+        probe_model_once(
+            &client,
+            resolved.provider,
+            "gpt-test",
+            "web_search_20250305",
+            Some("rust-v0.123.4"),
+        )
+        .await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn gpt_text_fallback_does_not_override_skipped_empty_search() {
+        let body = sse(&[
+            json!({"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"model":"gpt-test","stop_reason":null,"usage":{"input_tokens":10,"output_tokens":1}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","name":"web_search","input":{}}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"content_block_start","index":1,"content_block":{"type":"web_search_tool_result","content":[]}}),
+            json!({"type":"content_block_stop","index":1}),
+            json!({"type":"content_block_start","index":2,"content_block":{"type":"text","text":"tag is rust-v0.123.4"}}),
+            json!({"type":"content_block_stop","index":2}),
+            json!({"type":"message_stop"}),
+        ]);
+        let (base, handle) = spawn_sse_upstream(body).await;
+        let verdict = run_probe_against(&base).await.unwrap();
+        handle.abort();
+        assert!(
+            matches!(verdict, ProbeVerdict::NoEvidence),
+            "skipped empty search is not flattened text search"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn gpt_text_fallback_does_not_override_failed_search_item() {
+        let body = sse(&[
+            json!({"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"model":"gpt-test","stop_reason":null,"usage":{"input_tokens":10,"output_tokens":1}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"srv_fail_1","name":"web_search","input":{}}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"query\":\"codex\"}"}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"content_block_start","index":1,"content_block":{"type":"web_search_tool_result","tool_use_id":"srv_fail_1","content":[{"type":"web_search_tool_result_error","error_code":"max_uses_exceeded"}]}}),
+            json!({"type":"content_block_stop","index":1}),
+            json!({"type":"content_block_start","index":2,"content_block":{"type":"text","text":"tag is rust-v0.123.4"}}),
+            json!({"type":"content_block_stop","index":2}),
+            json!({"type":"message_stop"}),
+        ]);
+        let (base, handle) = spawn_sse_upstream(body).await;
+        let verdict = run_probe_against(&base).await.unwrap();
+        handle.abort();
+        assert!(
+            matches!(verdict, ProbeVerdict::NoEvidence),
+            "failed search item must not be overridden by text tag"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn gpt_plain_text_tag_still_uses_text_fallback() {
+        let body = sse(&[
+            json!({"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"model":"gpt-test","stop_reason":null,"usage":{"input_tokens":10,"output_tokens":1}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"Latest release tag is rust-v0.123.4"}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_stop"}),
+        ]);
+        let (base, handle) = spawn_sse_upstream(body).await;
+        let verdict = run_probe_against(&base).await.unwrap();
+        handle.abort();
+        assert!(matches!(
+            verdict,
+            ProbeVerdict::Supported("verified_flattened_search_result")
+        ));
+    }
 }

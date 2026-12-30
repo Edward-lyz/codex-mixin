@@ -759,3 +759,437 @@ async fn disabled_provider_models_are_never_probed_automatically() {
         "a disabled provider received paid completion requests"
     );
 }
+
+fn sse_lines(events: &[serde_json::Value]) -> String {
+    events
+        .iter()
+        .map(|event| {
+            format!(
+                "event: {}\ndata: {event}\n\n",
+                event["type"].as_str().unwrap()
+            )
+        })
+        .collect()
+}
+
+fn message_start_event() -> serde_json::Value {
+    json!({"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"model":"fixture","stop_reason":null,"usage":{"input_tokens":10,"output_tokens":1}}})
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn catalog_unknown_baidu_models_are_probeable_explicitly_but_declared_ones_stay_unprobed() {
+    use axum::http::{StatusCode, header};
+    use axum::response::IntoResponse;
+    use std::sync::Mutex;
+
+    let requested = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = Arc::clone(&requested);
+    let app = Router::new()
+        .route(
+            "/openapi/v2/available_models",
+            post(|| async {
+                axum::Json(json!({
+                    "success": true,
+                    "data": [
+                        {"model":"declared-yes","price_type":"normal","capability_set":["web_search"],
+                         "capability":{"supports_image":false,"context_window":128000,"ratio":"1.0","model_description":"declared"}},
+                        {"model":"unknown-ok","price_type":"normal","capability_set":[],
+                         "capability":{"supports_image":false,"context_window":128000,"ratio":"1.0","model_description":"unknown ok"}},
+                        {"model":"unknown-no","price_type":"normal","capability_set":[],
+                         "capability":{"supports_image":false,"context_window":128000,"ratio":"1.0","model_description":"unknown no"}}
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/v1/messages",
+            post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                let seen = Arc::clone(&seen);
+                async move {
+                    let model = body["model"].as_str().unwrap_or("").to_owned();
+                    seen.lock().unwrap().push(model.clone());
+                    match model.as_str() {
+                        "unknown-ok" => (
+                            [(header::CONTENT_TYPE, "text/event-stream")],
+                            common::web_search_sse(),
+                        )
+                            .into_response(),
+                        "unknown-no" => (
+                            StatusCode::BAD_REQUEST,
+                            axum::Json(
+                                json!({"error":{"code":"unsupported_tool","param":"tools[0].type"}}),
+                            ),
+                        )
+                            .into_response(),
+                        _ => (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("unexpected probe for {model}"),
+                        )
+                            .into_response(),
+                    }
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut provider = ProviderPreset::BaiduOneApi.create("baidu-oneapi", "fixture-key");
+    provider.quota_username = Some("fixture-user".to_owned());
+    provider.base_url = format!("http://{address}");
+    provider.api_path = "/v1/messages".to_owned();
+    provider.protocol = ProviderProtocol::AnthropicMessages;
+    provider.models_refreshed_at_ms = Some(1);
+    provider.cached_models = [
+        ("declared-yes", Some(true)),
+        ("unknown-ok", None),
+        ("unknown-no", None),
+    ]
+    .into_iter()
+    .map(|(id, flag)| ProviderModel {
+        id: id.into(),
+        supports_web_search: flag,
+        context_window: Some(128000),
+        ..Default::default()
+    })
+    .collect();
+    provider.selected_models = vec![
+        "declared-yes".into(),
+        "unknown-ok".into(),
+        "unknown-no".into(),
+    ];
+    let config_path = root.join("config.json");
+    save_stored_config_to_path(
+        &config_path,
+        &StoredGatewayConfig {
+            config_version: CONFIG_VERSION,
+            providers: vec![provider],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let metadata_path = root.join("metadata.json");
+    std::fs::write(&metadata_path, b"{}").unwrap();
+
+    let run = |args: &[&str]| {
+        let mut cmd = common::tokio_cli(root);
+        cmd.arg("--no-tui")
+            .args(args)
+            .env("CODEX_GATEWAY_CONFIG", &config_path)
+            .env("CODEX_GATEWAY_MODEL_METADATA", &metadata_path);
+        async move { cmd.output().await.unwrap() }
+    };
+
+    // Ordinary catalog reads never send inference.
+    let out = run(&["models", "--json"]).await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(requested.lock().unwrap().is_empty());
+
+    // Explicit probe decides each unknown model; catalog-declared model is skipped.
+    let out = run(&["probe-web-search", "--json"]).await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let summary: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    {
+        let seen = requested.lock().unwrap();
+        assert_eq!(
+            summary["attempted"],
+            json!(2),
+            "only the two catalog-unknown models may be attempted: {summary}"
+        );
+        let result_for = |slug: &str| {
+            summary["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["model"] == json!(slug))
+                .unwrap_or_else(|| panic!("missing {slug} in {summary}"))
+                .clone()
+        };
+        assert_eq!(
+            result_for("unknown-ok-baidu-oneapi")["supported"],
+            json!(true),
+            "unknown-ok must be measured as supported: {summary}"
+        );
+        assert_eq!(
+            result_for("unknown-no-baidu-oneapi")["supported"],
+            json!(false),
+            "unknown-no must be measured as unsupported: {summary}"
+        );
+        assert_eq!(
+            result_for("declared-yes-baidu-oneapi")["supported"],
+            json!(true)
+        );
+        assert_eq!(seen.len(), 2, "declared-yes must never be probed: {seen:?}");
+        assert!(seen.iter().all(|m| m != "declared-yes"), "{seen:?}");
+    }
+
+    let out = run(&["models", "--json"]).await;
+    let models: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap();
+    let flag_of = |id: &str| {
+        models
+            .iter()
+            .find(|m| m["id"] == json!(format!("{id}-baidu-oneapi")))
+            .unwrap_or_else(|| panic!("missing {id} in {models:?}"))["supports_web_search"]
+            .clone()
+    };
+    assert_eq!(flag_of("declared-yes"), json!(true));
+    assert_eq!(flag_of("unknown-ok"), json!(true));
+    assert_eq!(flag_of("unknown-no"), json!(false));
+
+    // A second non-forced explicit run reuses cached probe results.
+    requested.lock().unwrap().clear();
+    let out = run(&["probe-web-search", "--json"]).await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let summary: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        summary["attempted"],
+        json!(0),
+        "cached probe results must be reused: {summary}"
+    );
+    assert!(requested.lock().unwrap().is_empty());
+
+    // --force still never probes a catalog-declared boolean, only unknown models.
+    requested.lock().unwrap().clear();
+    let out = run(&["probe-web-search", "--force", "--json"]).await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    {
+        let seen = requested.lock().unwrap();
+        assert_eq!(
+            seen.len(),
+            2,
+            "forced probe must not hit declared-yes: {seen:?}"
+        );
+        assert!(seen.iter().all(|m| m != "declared-yes"), "{seen:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn explicit_probe_matches_mapper_for_idless_skips_and_interleaved_searches() {
+    use axum::http::header;
+    use axum::response::IntoResponse;
+
+    let app = Router::new().route(
+        "/v1/messages",
+        post(|axum::Json(body): axum::Json<serde_json::Value>| async move {
+            let model = body["model"].as_str().unwrap_or("");
+            let events = match model {
+                "idless-skip-then-real" => {
+                    let mut ev = vec![
+                        message_start_event(),
+                        // Aborted empty search omitting id (Baidu OneAPI Kimi shape).
+                        json!({"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","name":"web_search","input":{}}}),
+                        json!({"type":"content_block_stop","index":0}),
+                        // Exact empty result without tool_use_id retires the skipped search.
+                        json!({"type":"content_block_start","index":1,"content_block":{"type":"web_search_tool_result","content":[]}}),
+                        json!({"type":"content_block_stop","index":1}),
+                    ];
+                    ev.extend([
+                        json!({"type":"content_block_start","index":2,"content_block":{"type":"server_tool_use","id":"srv_real_1","name":"web_search","input":{}}}),
+                        json!({"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"query\":\"codex release\"}"}}),
+                        json!({"type":"content_block_stop","index":2}),
+                        json!({"type":"content_block_start","index":3,"content_block":{"type":"web_search_tool_result","tool_use_id":"srv_real_1","content":[{"type":"web_search_result","title":"Codex","url":"https://openai.com/codex"}]}}),
+                        json!({"type":"content_block_stop","index":3}),
+                        json!({"type":"message_stop"}),
+                    ]);
+                    ev
+                }
+                "interleaved-two-searches" => vec![
+                    message_start_event(),
+                    json!({"type":"content_block_start","index":1,"content_block":{"type":"server_tool_use","id":"srv_a","name":"web_search","input":{"query":"q1"}}}),
+                    json!({"type":"content_block_stop","index":1}),
+                    json!({"type":"content_block_start","index":2,"content_block":{"type":"server_tool_use","id":"srv_b","name":"web_search","input":{"query":"q2"}}}),
+                    json!({"type":"content_block_stop","index":2}),
+                    json!({"type":"content_block_start","index":3,"content_block":{"type":"web_search_tool_result","tool_use_id":"srv_b","content":[{"type":"web_search_result","title":"B","url":"https://example.com/b"}]}}),
+                    json!({"type":"content_block_stop","index":3}),
+                    json!({"type":"content_block_start","index":4,"content_block":{"type":"web_search_tool_result","tool_use_id":"srv_a","content":[{"type":"web_search_result","title":"A","url":"https://example.com/a"}]}}),
+                    json!({"type":"content_block_stop","index":4}),
+                    json!({"type":"message_stop"}),
+                ],
+                _ => vec![
+                    message_start_event(),
+                    json!({"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","name":"web_search","input":{}}}),
+                    json!({"type":"content_block_stop","index":0}),
+                    json!({"type":"content_block_start","index":1,"content_block":{"type":"web_search_tool_result","content":[]}}),
+                    json!({"type":"content_block_stop","index":1}),
+                    json!({"type":"content_block_start","index":2,"content_block":{"type":"text","text":"no search needed"}}),
+                    json!({"type":"content_block_stop","index":2}),
+                    json!({"type":"message_stop"}),
+                ],
+            };
+            (
+                [(header::CONTENT_TYPE, "text/event-stream")],
+                sse_lines(&events),
+            )
+                .into_response()
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut provider = ProviderPreset::Custom.create("custom", "fixture-key");
+    provider.protocol = ProviderProtocol::AnthropicMessages;
+    provider.api_path = "/v1/messages".into();
+    provider.base_url = format!("http://{address}");
+    provider.cached_models = [
+        "idless-skip-then-real",
+        "interleaved-two-searches",
+        "only-skipped-empty",
+    ]
+    .into_iter()
+    .map(|id| ProviderModel {
+        id: id.into(),
+        supports_web_search: None,
+        ..Default::default()
+    })
+    .collect();
+    provider.selected_models = provider
+        .cached_models
+        .iter()
+        .map(|m| m.id.clone())
+        .collect();
+    let config_path = root.join("config.json");
+    save_stored_config_to_path(
+        &config_path,
+        &StoredGatewayConfig {
+            config_version: CONFIG_VERSION,
+            providers: vec![provider],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let mut probe = common::tokio_cli(root);
+    probe
+        .arg("--no-tui")
+        .args(["probe-web-search", "--force", "--json"])
+        .env("CODEX_GATEWAY_CONFIG", &config_path);
+    let out = probe.output().await.unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let summary: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+
+    let mut ls = common::tokio_cli(root);
+    ls.arg("--no-tui")
+        .args(["models", "--json"])
+        .env("CODEX_GATEWAY_CONFIG", &config_path);
+    let out = ls.output().await.unwrap();
+    assert!(out.status.success());
+    let models: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap();
+    let flag_of = |id: &str| {
+        models
+            .iter()
+            .find(|m| m["id"] == json!(format!("{id}-custom")))
+            .unwrap()["supports_web_search"]
+            .clone()
+    };
+    assert_eq!(
+        flag_of("idless-skip-then-real"),
+        json!(true),
+        "mapper skips the id-less aborted empty search and completes the real search: {summary}"
+    );
+    assert_eq!(
+        flag_of("interleaved-two-searches"),
+        json!(true),
+        "both interleaved searches complete in mapper output: {summary}"
+    );
+    assert_ne!(
+        flag_of("only-skipped-empty"),
+        json!(true),
+        "a skipped empty search with no completed web_search_call is not positive evidence: {summary}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn kiro_native_protocol_is_never_probed_by_web_search_probe() {
+    use axum::http::StatusCode;
+
+    let posts = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&posts);
+    let app = Router::new().fallback(post(move || {
+        let counted = Arc::clone(&counted);
+        async move {
+            counted.fetch_add(1, Ordering::SeqCst);
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "kiro expects native protocol",
+            )
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut provider = ProviderPreset::Kiro.create("kiro", "fixture-key");
+    provider.base_url = format!("http://{address}");
+    provider.api_path = "/".to_owned();
+    provider.models_refreshed_at_ms = Some(1);
+    provider.cached_models = vec![ProviderModel {
+        id: "kiro-model".to_owned(),
+        supports_web_search: None,
+        ..Default::default()
+    }];
+    provider.selected_models = vec!["kiro-model".to_owned()];
+    let config_path = root.join("config.json");
+    save_stored_config_to_path(
+        &config_path,
+        &StoredGatewayConfig {
+            config_version: CONFIG_VERSION,
+            providers: vec![provider],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    for args in [
+        &["probe-web-search", "--json"][..],
+        &["probe-web-search", "--force", "--json"][..],
+    ] {
+        let mut cmd = common::tokio_cli(root);
+        cmd.arg("--no-tui")
+            .args(args)
+            .env("CODEX_GATEWAY_CONFIG", &config_path);
+        let out = cmd.output().await.unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let summary: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            summary["attempted"],
+            json!(0),
+            "Kiro's logical Anthropic protocol runs over Kiro's native adapter, not Messages HTTP: {summary}"
+        );
+        assert_eq!(
+            posts.load(Ordering::SeqCst),
+            0,
+            "no probe request may reach a Kiro native upstream"
+        );
+    }
+}
