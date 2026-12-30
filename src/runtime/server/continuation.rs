@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
 pub(super) struct Anchor {
     pub owner: String,
     pub scope: String,
-    pub request_id: String,
+    // A native WebSocket frame has no HTTP snapshot to point at.
+    pub request_id: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -51,8 +52,7 @@ fn expired() -> GatewayError {
 }
 
 impl Anchor {
-    pub(super) async fn prepare(self, body: &mut Value, model: &str) -> Result<Turn, GatewayError> {
-        let mut source = Source::Snapshot(self.request_id.clone());
+    pub(super) async fn restore(&self, body: &mut Value, model: &str) -> Result<(), GatewayError> {
         if !body["previous_response_id"].is_null() {
             let previous = body["previous_response_id"]
                 .as_str()
@@ -87,21 +87,56 @@ impl Anchor {
             prior.extend(items(body["input"].take())?);
             // Instructions, tool definitions and other request settings belong
             // to the new turn. Only the ordered input/output chain is inherited.
-            source = Source::Expanded(prior.clone());
             body["input"] = Value::Array(prior);
             if let Some(fields) = body.as_object_mut() {
                 fields.remove("previous_response_id");
             }
         }
+        Ok(())
+    }
+
+    pub(super) async fn prepare(self, body: &mut Value, model: &str) -> Result<Turn, GatewayError> {
+        let chained = !body["previous_response_id"].is_null();
+        self.restore(body, model).await?;
+        let source = match &self.request_id {
+            Some(id) if !chained => Source::Snapshot(id.clone()),
+            _ => Source::Expanded(items(body["input"].clone())?),
+        };
         Ok(Turn {
             anchor: self,
             model: model.to_owned(),
             source,
         })
     }
+
+    pub(super) fn socket_turn(&self, model: &str, input: &[Value]) -> Turn {
+        Turn {
+            anchor: self.clone(),
+            model: model.to_owned(),
+            source: Source::Expanded(input.to_owned()),
+        }
+    }
 }
 
 impl Turn {
+    pub(super) async fn record_socket(
+        turn: Option<Self>,
+        response: Option<&Value>,
+        streamed: &[Value],
+    ) {
+        let (Some(turn), Some(response)) = (turn, response) else {
+            return;
+        };
+        // Some native sockets send the output only in output_item.done events.
+        if response["output"].as_array().is_none_or(Vec::is_empty) && !streamed.is_empty() {
+            let mut complete = response.clone();
+            complete["output"] = Value::Array(streamed.to_owned());
+            turn.record(&complete).await;
+        } else {
+            turn.record(response).await;
+        }
+    }
+
     pub(super) async fn checkpoint(mut self, response: &Value) {
         // A compaction replaces the prefix instead of appending to it.
         self.source = Source::Expanded(Vec::new());
@@ -115,10 +150,8 @@ impl Turn {
         else {
             return;
         };
-        let Some(output) = response["output"]
-            .as_array()
-            .filter(|items| !items.is_empty())
-        else {
+        // A completed empty output still anchors the entire request input.
+        let Some(output) = response["output"].as_array() else {
             return;
         };
         if response["status"]

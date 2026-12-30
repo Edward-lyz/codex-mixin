@@ -183,7 +183,7 @@ impl PendingHistory {
         let snapshot = codec::decode(
             request,
             owner,
-            super::request_body::MAX_REQUEST_BYTES,
+            super::request_body::MEMORY_REQUEST_BYTES,
             move |scope, id| devices::history::get(&device, scope, id),
         )
         .await?;
@@ -195,7 +195,7 @@ impl PendingHistory {
                 .map(|snapshot| super::continuation::Anchor {
                     owner: owner.to_owned(),
                     scope: snapshot.scope.clone(),
-                    request_id: String::from_utf8_lossy(snapshot.id.as_bytes()).into_owned(),
+                    request_id: Some(String::from_utf8_lossy(snapshot.id.as_bytes()).into_owned()),
                 });
             request.extensions_mut().insert(anchor);
         }
@@ -315,14 +315,20 @@ pub(super) async fn authorize(
         {
             // Only a recognized saved key gets storage. In particular,
             // anonymous LAN and managed local clients never share a ledger.
-            if request.method() == axum::http::Method::POST
+            // Embedded routers have their own authentication and archives.
+            // They must never consult the installation's sharing database.
+            let websocket = request.method() == axum::http::Method::GET
+                && request.uri().path() == "/v1/responses";
+            let inference = request.method() == axum::http::Method::POST
                 && matches!(
                     request.uri().path(),
                     "/v1/responses"
                         | "/v1/responses/compact"
                         | "/v1/messages"
                         | "/v1/chat/completions"
-                )
+                );
+            if matches!(api, RemoteApi::Shared(_))
+                && (inference || websocket)
                 && let Some(key) = bearer_token(request.headers())
                 && state.config.gateway_key_identity(key).is_some()
             {
@@ -330,6 +336,18 @@ pub(super) async fn authorize(
                 let owner = tokio::task::spawn_blocking(move || devices::history::key_owner(&key))
                     .await
                     .map_err(anyhow::Error::from)??;
+                if websocket {
+                    let scope =
+                        codec::dictionary_scope(&owner, request.uri().path(), request.headers());
+                    request
+                        .extensions_mut()
+                        .insert(super::continuation::Anchor {
+                            owner,
+                            scope,
+                            request_id: None,
+                        });
+                    return Ok(next.run(request).await);
+                }
                 let history = match PendingHistory::prepare(&mut request, &owner, false).await {
                     Ok(history) => history,
                     Err(status) => return Ok(history_error(&request, status)),

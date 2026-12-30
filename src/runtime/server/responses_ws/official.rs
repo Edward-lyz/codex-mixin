@@ -25,7 +25,7 @@ struct OfficialWebSocketRequestError {
 pub(super) struct OfficialWebSocketState {
     pub(super) endpoint: BoundResponsesEndpoint,
     pub(super) session: Option<String>,
-    response_id: String,
+    pub(super) response_id: String,
     model: String,
     pub(super) history: Vec<Value>,
     plaintext_collaboration: bool,
@@ -282,6 +282,28 @@ async fn connect_official_responses_ws(
     Ok(official_socket)
 }
 
+fn official_client_message(
+    message: TungsteniteMessage,
+    error: Option<Value>,
+    response_id: &Option<String>,
+    downstream_model: &str,
+) -> Result<AxumWsMessage, std::str::Utf8Error> {
+    if let Some(error) = error {
+        let failure = crate::protocol::sse::response_failed_payload_with_error(
+            response_id.clone(),
+            Some(downstream_model),
+            error,
+        );
+        return Ok(AxumWsMessage::Text(failure.to_string().into()));
+    }
+    // Axum and the proxy use different UTF-8 wrappers over the same Bytes.
+    Ok(if let TungsteniteMessage::Text(text) = message {
+        AxumWsMessage::Text(Bytes::from(text).try_into()?)
+    } else {
+        AxumWsMessage::Binary(message.into_data())
+    })
+}
+
 async fn proxy_official_responses_ws(
     context: &mut ResponsesWsContext<'_>,
     retry_endpoint: Option<&BoundResponsesEndpoint>,
@@ -446,31 +468,15 @@ async fn proxy_official_responses_ws(
                 });
             }
             message @ (TungsteniteMessage::Text(_) | TungsteniteMessage::Binary(_)) => {
-                let client_message = if terminal_type.as_deref() == Some("error") {
-                    let error = official_websocket_error(event.as_ref());
-                    AxumWsMessage::Text(
-                        crate::protocol::sse::response_failed_payload_with_error(
-                            response_id.clone(),
-                            Some(downstream_model),
-                            error,
-                        )
-                        .to_string()
-                        .into(),
-                    )
-                } else if let TungsteniteMessage::Text(text) = message {
-                    // Axum and the proxy use different UTF-8 wrappers over the same Bytes.
-                    let text =
-                        Bytes::from(text)
-                            .try_into()
-                            .map_err(|err: std::str::Utf8Error| OfficialWebSocketRequestError {
-                                source: err.into(),
-                                response_started,
-                                response_id: response_id.clone(),
-                            })?;
-                    AxumWsMessage::Text(text)
-                } else {
-                    AxumWsMessage::Binary(message.into_data())
-                };
+                let error = (terminal_type.as_deref() == Some("error"))
+                    .then(|| official_websocket_error(event.as_ref()));
+                let client_message =
+                    official_client_message(message, error, &response_id, downstream_model)
+                        .map_err(|err| OfficialWebSocketRequestError {
+                            source: err.into(),
+                            response_started,
+                            response_id: response_id.clone(),
+                        })?;
                 // Only move the item once the complete wire frame owns its bytes.
                 if let Some(event) = event.as_mut()
                     && event.get("type").and_then(Value::as_str)
@@ -487,6 +493,14 @@ async fn proxy_official_responses_ws(
                                 response_id: response_id.clone(),
                             })?;
                     items_added.push(item.take());
+                }
+                if terminal_type.as_deref() == Some("response.completed") {
+                    super::Turn::record_socket(
+                        context.official_turn.take(),
+                        event.as_ref().and_then(|v| v.get("response")),
+                        &items_added,
+                    )
+                    .await;
                 }
                 response_started = true;
                 if let Err(error) = context.client_sender.send(client_message).await {
@@ -519,6 +533,13 @@ async fn proxy_official_responses_ws(
                     response_id: response_id.clone(),
                 })?
                 .to_owned();
+            // A terminal-only upstream must leave the same prefix on this
+            // socket that a fresh HTTP or WS continuation will restore.
+            let items_added = response["output"]
+                .as_array()
+                .filter(|_| items_added.is_empty())
+                .cloned()
+                .unwrap_or(items_added);
             return Ok(OfficialWebSocketResponse::Completed {
                 response_id: completed_response_id,
                 items_added,

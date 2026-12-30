@@ -6,7 +6,7 @@ use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use crate::error::GatewayError;
 
 pub(super) const MAX_REQUEST_BYTES: usize = 256 * 1024 * 1024;
-const MEMORY_REQUEST_BYTES: usize = 8 * 1024 * 1024;
+pub(super) const MEMORY_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 const INITIAL_BUFFER_CAP: usize = 64 * 1024;
 
 pub(super) async fn parse_json(body: Body) -> Result<Value, GatewayError> {

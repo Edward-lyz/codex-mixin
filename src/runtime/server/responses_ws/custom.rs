@@ -19,7 +19,7 @@ use crate::provider::ProviderPreset;
 
 #[derive(Debug)]
 pub(super) struct CustomWebSocketState {
-    response_id: String,
+    pub(super) response_id: String,
     model: String,
     route: ResolvedModelRoute,
     history: Vec<Value>,
@@ -106,6 +106,12 @@ pub(super) async fn run_custom_ws_request(
         };
         if let Some(response) = response {
             let collaboration_tool = local_account_collaboration_tool(context.state, &route, body)?;
+            if let Some(anchor) = context.anchor {
+                anchor
+                    .socket_turn(&requested_model, &[])
+                    .checkpoint(&response)
+                    .await;
+            }
             return complete_custom_compaction(
                 context.client_sender,
                 response,
@@ -118,12 +124,25 @@ pub(super) async fn run_custom_ws_request(
         }
     }
     if is_noop_responses_ws_request(body) {
-        return complete_custom_noop(context.state, &headers, context.client_sender, body.take())
-            .await
-            .map(Some);
+        return complete_custom_noop(
+            context.state,
+            &headers,
+            context.client_sender,
+            body.take(),
+            context.anchor,
+        )
+        .await
+        .map(Some);
     }
     strip_custom_websocket_envelope(body, keep_chained_id);
-    proxy_custom_responses_ws(context.state, &headers, context.client_sender, body.take()).await
+    proxy_custom_responses_ws(
+        context.state,
+        &headers,
+        context.client_sender,
+        body.take(),
+        context.anchor,
+    )
+    .await
 }
 
 async fn complete_custom_compaction(
@@ -177,11 +196,33 @@ fn strip_custom_websocket_envelope(body: &mut Value, keep_chained_id: bool) {
     }
 }
 
+fn custom_event(
+    mut kind: Option<String>,
+    data: &str,
+) -> anyhow::Result<(Option<String>, Option<Value>)> {
+    let payload = match kind.as_deref() {
+        Some("response.completed") => Some(serde_json::from_str::<Value>(data)?),
+        None | Some("message" | "response.output_item.done") => {
+            serde_json::from_str::<Value>(data).ok()
+        }
+        _ => None,
+    };
+    if matches!(kind.as_deref(), None | Some("message"))
+        && let Some(payload_kind) = payload
+            .as_ref()
+            .and_then(|payload| payload["type"].as_str())
+    {
+        kind = Some(payload_kind.to_owned());
+    }
+    Ok((kind, payload))
+}
+
 async fn proxy_custom_responses_ws(
     state: &AppState,
     headers: &HeaderMap,
     client_sender: &mut SplitSink<WebSocket, AxumWsMessage>,
     mut body: Value,
+    anchor: Option<&super::Anchor>,
 ) -> anyhow::Result<Option<CustomWebSocketState>> {
     let requested_model = body
         .get("model")
@@ -212,9 +253,10 @@ async fn proxy_custom_responses_ws(
         &body,
         context_session.is_some() && crate::upstream::uses_responses_lite(headers),
     );
-    if !body.get("input").is_some_and(Value::is_array) {
-        anyhow::bail!("custom request input must be an array");
-    }
+    let input = body["input"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("custom request input must be an array"))?;
+    let mut turn = anchor.map(|a| a.socket_turn(&model, input));
     let provider_routing = stable_session_routing(headers, &body)?;
     let mut preserved_history = None;
     let (stream, returned_body) = match &route {
@@ -322,21 +364,7 @@ async fn proxy_custom_responses_ws(
             Err(never) => match never {},
         };
         for event in decoder.push(&bytes) {
-            let mut kind = event.event;
-            let mut payload = match kind.as_deref() {
-                Some("response.completed") => Some(serde_json::from_str::<Value>(&event.data)?),
-                None | Some("message" | "response.output_item.done") => {
-                    serde_json::from_str::<Value>(&event.data).ok()
-                }
-                _ => None,
-            };
-            if matches!(kind.as_deref(), None | Some("message"))
-                && let Some(payload_kind) = payload
-                    .as_ref()
-                    .and_then(|payload| payload["type"].as_str())
-            {
-                kind = Some(payload_kind.to_owned());
-            }
+            let (kind, mut payload) = custom_event(event.event, &event.data)?;
             if kind.as_deref() == Some("response.completed") && completed_response.is_none() {
                 let mut response = payload
                     .as_mut()
@@ -345,6 +373,7 @@ async fn proxy_custom_responses_ws(
                     .ok_or_else(|| anyhow::anyhow!("custom completion is missing its response"))?;
                 // Fail before emitting completion if this response cannot be replayed.
                 std::mem::take(&mut observed_output).fill(&mut response)?;
+                super::Turn::record_socket(turn.take(), Some(&response), &[]).await;
                 completed_response = Some(response);
             }
             let event_bytes = event.data.len();
@@ -521,6 +550,7 @@ async fn complete_custom_noop(
     headers: &HeaderMap,
     client_sender: &mut SplitSink<WebSocket, AxumWsMessage>,
     mut body: Value,
+    anchor: Option<&super::Anchor>,
 ) -> anyhow::Result<CustomWebSocketState> {
     let model = body
         .get("model")
@@ -535,6 +565,12 @@ async fn complete_custom_noop(
     let collaboration_tool = local_account_collaboration_tool(state, &route, &mut body)?;
     let history = take_custom_request_input(&mut body)?;
     let response_id = format!("resp_{}", Uuid::new_v4().simple());
+    if let Some(anchor) = anchor {
+        anchor
+            .socket_turn(&model, &history)
+            .record(&json!({"id": response_id, "status": "completed", "output": []}))
+            .await;
+    }
     for status in ["in_progress", "completed"] {
         client_sender
             .send(AxumWsMessage::Text(

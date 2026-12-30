@@ -410,30 +410,98 @@ test("shard denials are scoped and reset lazily at UTC midnight", { timeout }, a
   assert.deepEqual(rows.map((row) => row.pin), [d]);
 });
 
-test("a busy shard stops borrowing at 85% and preserves a small room's budget", { timeout }, async (t) => {
-  // Two pairs spend 80/100. Five extra frames borrow above soft until 85/100.
-  const { socket } = await start(t, {
-    SHARD_CREDITS: 100, ROOM_SOFT_CREDITS: 41, REBALANCE_CREDITS: 0,
+test("a lone room borrows past 85% while leaving space for a new pair", { timeout }, async (t) => {
+  const { socket, status } = await start(t, {
+    SHARD_CREDITS: 600, ROOM_SOFT_CREDITS: 80, REBALANCE_CREDITS: 0,
+  });
+  const { host } = await publish(socket, a);
+  const client = await connect(socket, host, a, 1);
+  // Two opens plus 499 messages spend 539/600. Then exercise the actual
+  // cutoff and one automatic host retry before connecting a new pair.
+  for (let i = 0; i < 499; i++) {
+    const data = message(host);
+    client.send(Uint8Array.of(42));
+    await data;
+  }
+  const ended = once(host, "close"), stopped = once(client, "close");
+  client.send(Uint8Array.of(42));
+  assert.equal((await ended)[0].code, 1013);
+  assert.equal((await stopped)[0].code, 1013);
+  assert.equal((await status("v2/host/" + a)).code, 503);
+  const newcomer = await publish(socket, b);
+  await connect(socket, newcomer.host, b, 1);
+});
+
+test("busy-room denials protect other rooms and lift as peers leave", { timeout }, async (t) => {
+  const { socket, status } = await start(t, {
+    SHARD_CREDITS: 2_400, ROOM_SOFT_CREDITS: 160, REBALANCE_CREDITS: 0,
   });
   const { host } = await publish(socket, a);
   const client = await connect(socket, host, a, 1);
   const other = await publish(socket, b);
   const peer = await connect(socket, other.host, b, 1);
-  for (let i = 0; i < 4; i++) {
-    const data = message(host);
-    client.send(Uint8Array.of(i));
-    assert.deepEqual(await data, Buffer.from([0, 0, 1, i]));
+  const third = await publish(socket, c);
+  // 100 credits for opens plus 2,120 messages. At 2,220, the 180
+  // credits left exactly cover half of the 360-credit target (2×160 + 40).
+  // After the denied frame and retry, peer traffic and a new pair, the
+  // recovered room still has room to reconnect above the 61-credit floor.
+  const upstream = message(host);
+  client.send(Uint8Array.of(42));
+  await upstream;
+  for (let i = 0; i < 2_119; i++) {
+    const data = message(client);
+    host.send(Uint8Array.of(0, 0, 1, 42));
+    await data;
   }
-  const reply = message(client);
-  host.send(Uint8Array.of(0, 0, 1, 9));
-  assert.deepEqual(await reply, Buffer.from([9]));
   const ended = once(host, "close"), stopped = once(client, "close");
   client.send(Uint8Array.of(42));
   assert.equal((await ended)[0].code, 1013);
   assert.equal((await stopped)[0].code, 1013);
-  const good = message(peer);
-  other.host.send(Uint8Array.of(0, 0, 1, 42));
-  assert.deepEqual(await good, Buffer.from([42]));
+  const busy = await status("v2/host/" + a);
+  assert.equal(busy.code, 503);
+  assert.equal(busy.after, 5);
+  const good = message(other.host);
+  peer.send(Uint8Array.of(42));
+  assert.deepEqual(await good, Buffer.from([0, 0, 1, 42]));
+  const newcomer = await publish(socket, d);
+  const newPeer = await connect(socket, newcomer.host, d, 1);
+  const received = message(newcomer.host);
+  newPeer.send(Uint8Array.of(42));
+  assert.deepEqual(await received, Buffer.from([0, 0, 1, 42]));
+  for (const [publisher, receiver] of [
+    [other.host, peer], [newcomer.host, newPeer], [third.host, third.host],
+  ]) {
+    const retired = once(receiver, "close");
+    publisher.close();
+    await retired;
+  }
+  // All of these operations stay on the same UTC day with no reserve grant.
+  const recovered = await publish(socket, a);
+  const resumed = await connect(socket, recovered.host, a, 1);
+  const reply = message(resumed);
+  recovered.host.send(Uint8Array.of(0, 0, 1, 43));
+  assert.deepEqual(await reply, Buffer.from([43]));
+});
+
+test("a busy room can refill from the reserve before the usual watermark", { timeout }, async (t) => {
+  const { socket, json } = await start(t, {
+    SHARD_CREDITS: 200, ROOM_SOFT_CREDITS: 80,
+    REBALANCE_CREDITS: 60, REBALANCE_CHUNK_CREDITS: 40,
+  });
+  const { host } = await publish(socket, a);
+  const client = await connect(socket, host, a, 1);
+  await publish(socket, b);
+  await publish(socket, c);
+  // 80 used by opens. By 175, a message would invade the fair reserve
+  // while the shard is still below the 90% refill watermark.
+  for (let i = 0; i < 95; i++) {
+    const data = message(client);
+    host.send(Uint8Array.of(0, 0, 1, 42));
+    await data;
+  }
+  const shard = await json("inspect/shard-00");
+  assert.equal(shard.daily.seq, 1);
+  assert.equal(shard.cap, 240);
 });
 
 test("host close settles actual usage and a live epoch survives midnight", { timeout }, async (t) => {
