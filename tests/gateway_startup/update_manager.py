@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Linux boundary fixture: only systemctl is mocked; clients and gateways are real."""
 
-import base64, fcntl, json, math, os, pathlib, shlex, signal, socket, struct, subprocess, sys, time
+import json, os, pathlib, shlex, signal, socket, subprocess, sys, time
 import urllib.error, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
@@ -38,6 +38,9 @@ def systemctl(args):
         except FileNotFoundError:
             return False
 
+    if op == "show":
+        print(json.loads(job.read_text())[0] if active() else 0)
+        return
     if op in ("is-enabled", "is-active"):
         print("enabled" if op == "is-enabled" else ("active" if active() else "inactive"))
         return
@@ -49,8 +52,12 @@ def systemctl(args):
     if op == "stop" and active():
         pid, runtime = json.loads(job.read_text())
         job.unlink()
-        os.kill(pid, signal.SIGTERM)
-        until(lambda: not P(runtime).exists())
+        if (root / "force-stop").exists():
+            os.kill(pid, signal.SIGKILL)
+            until(lambda: P(f"/proc/{pid}/stat").read_text().split(") ", 1)[1][0] == "Z")
+        else:
+            os.kill(pid, signal.SIGTERM)
+            until(lambda: not P(runtime).exists())
     if op == "start":
         if (root / "fail-start").exists():
             (root / "start-refused").touch()
@@ -182,7 +189,7 @@ def run(cli, root):
         return json.loads(output(command(path, "service", "status", "--json")))
 
     def handoff(path):
-        return command(path, "service", "ensure", "--if-idle", "--json")
+        return command(path, "service", "ensure", "--after-update", "--json")
 
     def stop(path):
         return command(path, "service", "stop", "--allow-codex-disconnect")
@@ -219,29 +226,6 @@ def run(cli, root):
         except urllib.error.HTTPError as e:
             return e.code, e.read(), e.headers.get("Retry-After")
 
-    def websocket(bind):
-        host, port = bind.split(":")
-        sock = socket.create_connection((host, int(port)), timeout=8)
-        key = base64.b64encode(os.urandom(16)).decode()
-        sock.sendall(
-            f"GET /v1/responses HTTP/1.1\r\nHost: {bind}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n".encode()
-        )
-        incoming = sock.makefile("rb")
-        assert b" 101 " in incoming.readline()
-        while incoming.readline().strip():
-            pass
-        return sock, incoming
-
-    def new_ws_turn(sock, incoming):
-        data = b'{"type":"response.create","model":"test-local","input":"hello"}'
-        mask = os.urandom(4)
-        sock.sendall(
-            bytes([0x81, 0x80 | len(data)]) + mask + bytes(v ^ mask[i % 4] for i, v in enumerate(data))
-        )
-        assert incoming.read(1) == b"\x88"
-        size = incoming.read(1)[0]
-        assert struct.unpack(">H", incoming.read(size)[:2])[0] == 1013
-
     foreground = None
     try:
         output(command(b, "service", "autostart", "enable"))
@@ -256,6 +240,15 @@ def run(cli, root):
         assert (root / "operations").read_text() == operations and req(bind)[0] == req(old_a["bind"])[
             0
         ] == 200
+        unit = next((home / "config/systemd/user").glob("*.service"))
+        original = unit.read_text()
+        # Simulate an externally edited on-disk definition while the actual
+        # loaded manager still owns B. MainPID must disprove ownership of A.
+        unit.write_text(original.replace(str(b), str(a)))
+        output(handoff(a))
+        assert runtime(a)["pid"] == old_a["pid"] and runtime(b)["pid"] == old_b["pid"]
+        assert (root / "operations").read_text() == operations
+        unit.write_text(original)
         # An edited address has not been applied to this running listener.
         # Never retire B to probe or start on the other real gateway A.
         saved_bind(b, old_a["bind"])
@@ -267,79 +260,48 @@ def run(cli, root):
         saved_bind(b, bind)
         old_b = older(b)
 
-        # A 202 receipt ends the HTTP request, not the user's running benchmark.
-        bench = "/v1/model-benchmarks"
+        # The legacy service definition has no supervisor marker. Recognize
+        # it by exact profile and MainPID, then install the current definition.
+        unit = next((home / "config/systemd/user").glob("*.service"))
+        unit.write_text(unit.read_text().replace('Environment="CODEX_MIXIN_SUPERVISED_GATEWAY=1"\n', ''))
+        # Trigger normal stop/start even with an admitted HTTP request.
         (root / "hold-upstream").touch()
-        code, body, _ = req(
-            bind,
-            bench,
-            {
-                "timeout_seconds": 60,
-                "target_output_tokens": 10,
-                "providers": ["local"],
-                "models": ["test-local"],
-            },
-        )
-        assert code == 202 and json.loads(body)["snapshot"]["status"] == "running", (code, body)
+        result = []
+        def blocked_request():
+            try:
+                result.append(req(bind)[1])
+            except OSError:
+                result.append(b"")
+        thread = Thread(target=blocked_request)
+        thread.start()
         until(lambda: (root / "upstream-entered").exists())
-        assert json.loads(req(bind, "/healthz")[1])["activity"]["active_requests"] >= 1
-        output(handoff(b))
-        assert runtime(b)["pid"] == old_b["pid"] and (root / "operations").read_text() == operations
+        assert json.loads(req(bind, "/healthz")[1])["activity"]["active_requests"] == 1
+        upgraded = json.loads(output(handoff(b)))
+        assert upgraded["gateway_version"] != "0.0.0" and runtime(b)["pid"] != old_b["pid"]
         (root / "hold-upstream").unlink()
+        thread.join(10)
+        assert len(result) == 1 and b"response.completed" not in result[0], result
+        assert req(bind)[0] == req(old_a["bind"])[0] == 200
+        assert runtime(a)["pid"] == old_a["pid"]
+        changes = (root / "operations").read_text().splitlines()[len(operations.splitlines()):]
+        assert changes.count("stop") == changes.count("start") == 1, changes
+        operations = (root / "operations").read_text()
+        output(handoff(b))
+        assert (root / "operations").read_text() == operations
 
-        def result():
-            return json.loads(req(bind, bench)[1])["snapshot"]
-
-        finished = until(lambda: (r if (r := result())["status"] != "running" else None))
-        assert finished["status"] == "completed" and finished["results"][0]["status"] == "completed", (
-            finished
-        )
-
-        # New HTTP and turns on an established WS are retryable while exclusive;
-        # health requests never need the lease, no late work reaches the upstream.
-        gate = b / ("config.json.admission-" + str(old_b["pid"]))
-        ws, reader = websocket(bind)
-        before = len(calls)
-        with gate.open("r+b") as file:
-            fcntl.flock(file, fcntl.LOCK_EX)
-            assert req(bind, "/healthz")[0] == 200
-            assert req(bind)[::2] == (503, "1")
-            new_ws_turn(ws, reader)
-            reader.close()
-            ws.close()
-        assert len(calls) == before
-
-        # Kill only the fixture's new control process after it durably revoked
-        # admission, and the old gateway before orderly metadata cleanup.
-        # A surviving standby must never issue a global stop or lose the intent.
-        older(b)
+        # A manager may kill the old gateway leaving stale records. A transient
+        # start failure is retried without a second stop or choosing a new endpoint.
+        old_b = older(b)
+        (root / "force-stop").touch()
         (root / "fail-start").touch()
-        upgrade = handoff(b)
-        until(lambda: gate.read_bytes()[:1] == b"!")
-        upgrade.kill()
-        upgrade.communicate(timeout=10)
-        try:
-            assert req(bind)[::2] == (503, "1")
-        except (OSError, urllib.error.URLError):
-            pass  # The committed listener may already have gone away.
-        assert len(calls) == before
-        assert runtime(b)["update_nonce"] == old_b["update_nonce"]
-        os.kill(old_b["pid"], signal.SIGKILL)
-        until(lambda: (root / "start-refused").exists())
-        assert "stop" not in (root / "operations").read_text().splitlines()[len(operations.splitlines()) :]
+        output(handoff(b), False)
         assert status(b)["gateway"] == "stopped" and status(b)["gateway_update_pending"]
+        (root / "force-stop").unlink()
         (root / "fail-start").unlink()
         output(handoff(b))
         assert req(bind)[0] == 200 and runtime(b)["pid"] != old_b["pid"]
-        restored = result()
-        for after, before in zip(restored["results"], finished["results"], strict=True):
-            # A cached f64 and its persisted JSON round-trip may differ by one ULP.
-            actual, expected = after.pop("tps"), before.pop("tps")
-            assert actual == expected or (
-                actual is not None and expected is not None and abs(actual - expected) <= math.ulp(expected)
-            ), (actual, expected)
-        assert restored == finished, (restored, finished)
         assert not status(b)["gateway_update_pending"]
+        assert (root / "operations").read_text().splitlines()[len(operations.splitlines()):].count("stop") == 1
 
         # A user stop cancels the failed handoff even if the manager recovers.
         older(b)
@@ -408,7 +370,7 @@ def run(cli, root):
         assert req(address)[0] == req(old_a["bind"])[0] == 200
         assert runtime(a)["pid"] == old_a["pid"]
     finally:
-        for which in ("hold-upstream", "fail-start", "pause-start"):
+        for which in ("hold-upstream", "fail-start", "pause-start", "force-stop"):
             (root / which).unlink(missing_ok=True)
         if foreground and foreground.poll() is None:
             foreground.terminate()

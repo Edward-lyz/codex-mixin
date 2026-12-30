@@ -5,7 +5,8 @@ use std::process::{Command, Output};
 use anyhow::{Context, bail};
 
 use super::definition::{
-    WindowsTaskInfo, windows_task_arguments, windows_task_is_current, windows_task_is_running,
+    WindowsTaskInfo, windows_task_arguments, windows_task_arguments_with_marker,
+    windows_task_is_current, windows_task_is_running, windows_task_matches_arguments,
     windows_task_name,
 };
 use super::{StartupServiceSpec, StartupServiceStatus};
@@ -188,6 +189,66 @@ pub(super) fn status(spec: &StartupServiceSpec<'_>) -> anyhow::Result<StartupSer
         current: task.enabled && windows_task_is_current(&task, &console_host()?, spec)?,
         loaded: windows_task_is_running(&task),
     })
+}
+
+pub(super) fn matches_gateway(
+    spec: &StartupServiceSpec<'_>,
+    pid: Option<u32>,
+) -> anyhow::Result<bool> {
+    let Some(task) = query()? else {
+        return Ok(false);
+    };
+    let host = console_host()?;
+    if !task.enabled
+        || !(windows_task_matches_arguments(&task, &host, &windows_task_arguments(spec)?)?
+            || windows_task_matches_arguments(
+                &task,
+                &host,
+                &windows_task_arguments_with_marker(spec, false)?,
+            )?)
+    {
+        return Ok(false);
+    }
+    let Some(pid) = pid else {
+        return Ok(true);
+    };
+    if !windows_task_is_running(&task) {
+        return Ok(false);
+    }
+
+    // A task may be running while an independent foreground process holds
+    // the profile's runtime record. Prove its parent action has our exact
+    // encoded command, not merely that a task bearing the same name exists.
+    let script = r#"
+$ErrorActionPreference = 'Stop'
+$gateway = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $env:CODEX_MIXIN_EXPECTED_PID)
+if ($null -eq $gateway) { exit 1 }
+$parent = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $gateway.ParentProcessId)
+$expected = ($env:CODEX_MIXIN_EXPECTED_ARGUMENTS -split ' ')[-1]
+if ($null -eq $parent -or $parent.CreationDate -gt $gateway.CreationDate -or
+    $parent.Name -ine 'powershell.exe' -or
+    ($parent.CommandLine -split '[\s"]+') -cnotcontains $expected) { exit 1 }
+$scheduler = New-Object -ComObject Schedule.Service
+$scheduler.Connect()
+$instances = $scheduler.GetFolder('\').GetTask($env:CODEX_MIXIN_TASK_NAME).GetInstances(0)
+$engines = @($instances | ForEach-Object { $_.EnginePID })
+$child = $parent
+for ($i = 0; $i -lt 8; $i++) {
+  if ($engines -contains $child.ProcessId) { exit 0 }
+  $ancestor = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $child.ParentProcessId)
+  if ($null -eq $ancestor -or $ancestor.CreationDate -gt $child.CreationDate) { break }
+  $child = $ancestor
+}
+exit 1
+"#;
+    let output = powershell(
+        script,
+        &[
+            ("CODEX_MIXIN_EXPECTED_PID", &pid.to_string()),
+            ("CODEX_MIXIN_EXPECTED_ARGUMENTS", &task.arguments),
+        ],
+    )?;
+    Ok(output.status.success())
 }
 
 pub(super) fn install(spec: &StartupServiceSpec<'_>) -> anyhow::Result<()> {

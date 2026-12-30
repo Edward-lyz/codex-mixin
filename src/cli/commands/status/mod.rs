@@ -384,6 +384,7 @@ fn print_gateway_unavailable(
                 "pid": metadata.map(|metadata| metadata.pid),
                 "log": metadata.map(|metadata| metadata.log_file.clone()),
                 "gateway": if process_alive { "unresponsive" } else { "stopped" },
+                "gateway_version": snapshot.running_version,
                 "config_revision": config_fingerprint()?,
                 "healthz": healthz,
                 "providers": {

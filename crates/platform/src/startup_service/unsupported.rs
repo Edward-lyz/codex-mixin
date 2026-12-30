@@ -8,6 +8,13 @@ pub(super) fn status(_spec: &StartupServiceSpec<'_>) -> anyhow::Result<StartupSe
     Ok(StartupServiceStatus::default())
 }
 
+pub(super) fn matches_gateway(
+    _spec: &StartupServiceSpec<'_>,
+    _pid: Option<u32>,
+) -> anyhow::Result<bool> {
+    Ok(false)
+}
+
 pub(super) fn install(_spec: &StartupServiceSpec<'_>) -> anyhow::Result<()> {
     unsupported()
 }

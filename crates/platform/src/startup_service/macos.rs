@@ -6,7 +6,9 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use wait_timeout::ChildExt;
 
-use super::definition::{launchd_label, launchd_program, render_launchd_plist};
+use super::definition::{
+    launchd_label, launchd_matching_program, launchd_program, render_launchd_plist,
+};
 use super::{StartupServiceSpec, StartupServiceStatus};
 
 pub(super) const SUPPORTED: bool = true;
@@ -123,6 +125,32 @@ pub(super) fn status(spec: &StartupServiceSpec<'_>) -> anyhow::Result<StartupSer
         current,
         loaded,
     })
+}
+
+pub(super) fn matches_gateway(
+    spec: &StartupServiceSpec<'_>,
+    pid: Option<u32>,
+) -> anyhow::Result<bool> {
+    let path = agent_path()?;
+    if !path.try_exists()?
+        || launchd_matching_program(&read_plist_json(&path)?, spec, true)?.is_none()
+    {
+        return Ok(false);
+    }
+    let Some(pid) = pid else {
+        return Ok(true);
+    };
+    let output = launchctl(&["print", &format!("{}/{}", domain()?, launchd_label()?)])?;
+    if !output.status.success() {
+        return Ok(false);
+    }
+    // The top-level job PID is one tab deep; do not match an unrelated nested
+    // process or depend on the executable's old on-disk location.
+    Ok(String::from_utf8_lossy(&output.stdout).lines().any(|line| {
+        line.strip_prefix("\tpid = ")
+            .and_then(|value| value.trim().parse::<u32>().ok())
+            == Some(pid)
+    }))
 }
 
 pub(super) fn install(spec: &StartupServiceSpec<'_>) -> anyhow::Result<()> {

@@ -25,9 +25,6 @@ pub(super) async fn proxy_realtime_ws(
     call_id: Option<String>,
 ) -> Result<Response, GatewayError> {
     check_gateway_auth(&state, &headers).await?;
-    let Some(activity) = state.activity.begin() else {
-        return Ok(crate::runtime::server::activity::upgrading());
-    };
     let query_call_id = query_value(&uri, "call_id");
     let requested_call_id = call_id.as_deref().or(query_call_id.as_deref());
     let requested_model = query_value(&uri, "model");
@@ -106,6 +103,7 @@ pub(super) async fn proxy_realtime_ws(
     let upstream = connect_realtime_ws(&state, &headers, &uri, route, upstream_call_id.as_deref())
         .await
         .map_err(GatewayError::Other)?;
+    let activity = state.activity.begin();
     Ok(ws
         .on_upgrade(move |client| async move {
             let _activity = activity;
