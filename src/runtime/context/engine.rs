@@ -95,6 +95,10 @@ impl ContextEngine {
         self.settings.enabled
     }
 
+    pub(crate) fn legacy_input(&self, grant: &str, session: &str, id: &str) -> Result<Vec<Value>> {
+        self.lock()?.legacy_input(grant, session, id)
+    }
+
     pub fn tool_definitions(&self) -> Vec<Value> {
         // Only the built-in schemas are invariant. Each round still owns its
         // tools so provider-specific rewrites cannot affect later requests.

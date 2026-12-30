@@ -954,6 +954,10 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 }
                 let listener = tokio::net::TcpListener::bind(config.bind).await?;
                 config.bind = listener.local_addr()?;
+                if !remote_only {
+                    tokio::task::spawn_blocking(codex_mixin::context::upgrade_gateway_archive)
+                        .await??;
+                }
                 codex_mixin::server::serve_with_remote(
                     config.clone(),
                     listener,

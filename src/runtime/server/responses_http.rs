@@ -19,7 +19,11 @@ pub(super) async fn responses(
         .extensions
         .remove::<Option<super::continuation::Anchor>>()
     {
-        Some(Some(anchor)) => Some(anchor.prepare(&mut body, &requested_model).await?),
+        Some(Some(anchor)) => Some(
+            anchor
+                .prepare(&state, headers, &mut body, &requested_model)
+                .await?,
+        ),
         Some(None) if !body["previous_response_id"].is_null() => {
             return Err(GatewayError::BadRequest(
                 "oversized continuation requires the full input".into(),

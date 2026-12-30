@@ -1179,6 +1179,7 @@ pub(in crate::cli) async fn start(
         return start_daemon(bind, log_file, &config, false);
     };
     let listener = bind_gateway_listener(config.bind, automatic_bind).await?;
+    blocking(codex_mixin::context::upgrade_gateway_archive).await?;
     let actual_bind = listener.local_addr()?;
     config.bind = actual_bind;
     // Persist explicit binds too, so a wider `--bind` survives service restarts.
