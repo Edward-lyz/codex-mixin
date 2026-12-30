@@ -65,6 +65,80 @@ pub fn startup_service_matches_gateway(
     implementation::matches_gateway(spec, pid)
 }
 
+/// Lock the native, per-user service identity across configurations and
+/// processes. Keep this guard around the entire observed stop/install/start
+/// transaction, not just individual commands: the job name can be reassigned.
+pub fn lock_startup_service() -> anyhow::Result<std::fs::File> {
+    use std::fs::OpenOptions;
+    let id = definition::service_id()?;
+    let id = id.map(|id| {
+        if cfg!(windows) {
+            id.to_ascii_lowercase()
+        } else {
+            id
+        }
+    });
+    let name = id.map_or_else(
+        || "default.lock".to_owned(),
+        |id| format!("service-{id}.lock"),
+    );
+    let dir = startup_lock_directory()?;
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.join(name))?;
+    crate::lock_exclusive(&lock)?;
+    Ok(lock)
+}
+
+#[cfg(unix)]
+fn startup_lock_directory() -> anyhow::Result<std::path::PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    let uid = rustix::process::geteuid().as_raw();
+    // Unlike HOME, TMPDIR or the selected config path, /tmp is shared by the
+    // OS user's native service controls. A private, owner-verified directory
+    // prevents another user supplying or replacing this stable lock file.
+    let dir = std::path::PathBuf::from(format!("/tmp/.codex-mixin-startup-{uid}"));
+    match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error.into()),
+    }
+    let meta = std::fs::symlink_metadata(&dir)?;
+    anyhow::ensure!(
+        meta.is_dir() && meta.uid() == uid && meta.mode() & 0o077 == 0,
+        "startup service lock directory is not private to the current user"
+    );
+    Ok(dir)
+}
+
+#[cfg(windows)]
+fn startup_lock_directory() -> anyhow::Result<std::path::PathBuf> {
+    use anyhow::Context;
+    // Use the OS user's known Local AppData, not a Mixin profile override.
+    let local = windows_registry::CURRENT_USER
+        .open(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders")
+        .ok()
+        .and_then(|key| key.get_string("Local AppData").ok())
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from))
+        .context("resolve the startup service lock directory")?;
+    anyhow::ensure!(local.is_absolute(), "Local AppData is not an absolute path");
+    let dir = local.join("Codex Mixin/startup-locks");
+    std::fs::create_dir_all(&dir)?;
+    crate::restrict_owner_only_dir(&dir)?;
+    Ok(dir)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn startup_lock_directory() -> anyhow::Result<std::path::PathBuf> {
+    let dir = crate::home_dir_required()?.join(".codex-mixin/startup-locks");
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
 /// Write or replace the definition and register it for startup at login.
 /// Does not start the gateway.
 pub fn install_startup_service(spec: &StartupServiceSpec<'_>) -> anyhow::Result<()> {
