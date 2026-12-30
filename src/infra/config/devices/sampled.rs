@@ -208,7 +208,11 @@ impl Sample {
         self.baseline(r, baseline);
         if start.is_none() {
             self.through = end;
-            self.unassigned = self.unassigned.saturating_add(r.normalized(baseline));
+            // Only a proven new window has an opening balance. Learning the
+            // current cutoff is not new spending (including a legacy upgrade).
+            if renewed {
+                self.unassigned = r.normalized(baseline);
+            }
         } else if r.used == 0. {
             // A completed turn in the known new generation can already be
             // in the ledger while the provider's first poll still reads zero.
