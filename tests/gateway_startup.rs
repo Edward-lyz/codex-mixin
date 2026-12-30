@@ -3742,6 +3742,7 @@ async fn remote_mixin_pairs_once_and_revokes_live_model_and_quota_access() {
         client
             .post(format!("{root}/mixin/v1/responses"))
             .bearer_auth(&remote.auth.api_key)
+            .header("originator", "codex_cli_rs")
             .header(
                 "session_id",
                 uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, b"thread-id\0laptop-thread")
@@ -3786,6 +3787,7 @@ async fn remote_mixin_pairs_once_and_revokes_live_model_and_quota_access() {
     let reply = client
         .post(format!("http://{}/v1/responses", listening.bind))
         .header("thread-id", "laptop-thread")
+        .header(header::USER_AGENT, "codex_cli_rs/1.0")
         .json(&json!({"model":"vps/auto/work","stream":true,"input":"from laptop"}))
         .send()
         .await
@@ -3826,6 +3828,20 @@ async fn remote_mixin_pairs_once_and_revokes_live_model_and_quota_access() {
     assert_eq!(turns[0]["catalog_slug"], "vps/auto/work");
     assert_eq!(turns[0]["upstream_model_id"], "m1");
     assert_eq!(turns[0]["estimated_cost_usd"], 0.000036);
+    assert_eq!(turns[0]["client"], "Codex");
+    let host_turns: Vec<Value> = client
+        .get(format!("{root}/v1/usage/turns"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(host_turns[0]["client"], "Codex");
+    // The earlier direct request had only an originator, which stays filtered.
+    assert_eq!(host_turns.last().unwrap()["client"], "gateway");
     let cloud = common::tokio_cli(laptop.path())
         .args([
             "--no-tui", "remote", "usage", "vps", "--days", "1", "--json",

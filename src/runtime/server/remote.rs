@@ -309,6 +309,7 @@ pub(super) async fn authorize(
     for name in [
         "accept",
         "content-type",
+        header::USER_AGENT.as_str(),
         "anthropic-version",
         "anthropic-beta",
         "openai-beta",
