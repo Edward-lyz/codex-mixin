@@ -1,5 +1,9 @@
 //! Apportion the *change* of a named upstream window across completed turns.
 //! Only the owner sees the reconciliation details. Recipients see their meter.
+#[path = "../../../../shared/quota_sample.rs"]
+mod quota_sample;
+use quota_sample::UNSTARTED;
+
 use super::{BudgetSource, BudgetUnit, Meter, ProviderBudget, load, stored_config_path};
 use crate::usage::{self, PricedTurn};
 use anyhow::{Context, ensure};
@@ -20,18 +24,21 @@ const IDLE_SECS: i64 = 120;
 const SCALE: u64 = 1_000_000; // millionths of a percentage point
 const FULL: u64 = 100 * SCALE;
 const RECEIPTS: usize = 12; // bounded owner-only drill-down, newest window
-const UNSTARTED: i64 = i64::MAX;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Sample {
     quota_id: String,
     label: String,
     prefixes: Option<Vec<String>>,
+    // Live availability and settled spend have independent cursors. A refund
+    // can make the account usable without making past spend billable again.
     observed: u64,
     #[serde(default)]
     observed_raw: Option<f64>,
     #[serde(default)]
     observed_limit: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dimension: Option<Dimension>,
     checked_at: i64,
     #[serde(default)]
     attempted_at: i64,
@@ -91,12 +98,28 @@ impl Sample {
         now.saturating_sub(self.activity_at) >= IDLE_SECS
     }
     pub(crate) fn unavailable(&self, now: i64) -> bool {
-        self.issue.is_some()
+        self.dimension.is_none()
+            || self.issue.is_some()
             || now < self.checked_at
             || now.saturating_sub(self.checked_at) >= STALE_SECS
     }
     pub(super) fn blocked(&self, now: i64) -> bool {
         self.observed >= FULL || self.unavailable(now)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct Dimension {
+    unit: Option<String>,
+    currency: Option<String>,
+}
+
+impl Dimension {
+    fn of(row: &Value) -> Self {
+        Self {
+            unit: row["unit"].as_str().map(str::to_owned),
+            currency: row["currency"].as_str().map(str::to_owned),
+        }
     }
 }
 
@@ -108,14 +131,44 @@ struct Reading<'a> {
 }
 
 impl Reading<'_> {
-    /// The reading in millionths of a percentage point. Keeping the raw
-    /// amount and limit lets a quota adjustment rebase without charging it.
-    fn normalized(&self) -> u64 {
-        ((self.used / self.limit) * FULL as f64)
+    fn needs_new_baseline(&self, previous_reset: i64, sample: &Sample, now: i64) -> bool {
+        previous_reset <= now
+            || (previous_reset == UNSTARTED && self.reset != UNSTARTED && sample.high_water() > 0.)
+    }
+
+    fn normalized(&self, amount: f64) -> u64 {
+        ((amount / self.limit) * FULL as f64)
             .round()
             .clamp(0.0, FULL as f64) as u64
     }
+
+    // Compare amounts in the same physical unit, at one denominator. Taking
+    // the difference of rounded endpoints also preserves sub-point rounding.
+    fn delta(&self, sample: &Sample) -> u64 {
+        self.normalized(self.used)
+            .saturating_sub(self.normalized(sample.high_water()))
+    }
 }
+
+impl Sample {
+    fn high_water(&self) -> f64 {
+        if self.dimension.is_some()
+            && let Some(raw) = self.observed_raw
+        {
+            return raw;
+        }
+        // Before raw cursors, only 0..100 percent was supported. In #397
+        // observed_raw could move backwards on a refund but observed did not.
+        let limit = self.observed_limit.unwrap_or(100.0);
+        let raw = self.observed_raw.unwrap_or_default();
+        if ((raw / limit) * FULL as f64).round() as u64 == self.observed {
+            raw
+        } else {
+            self.observed as f64 / FULL as f64 * limit
+        }
+    }
+}
+
 fn reading<'a>(
     rows: &'a [Value],
     provider: &str,
@@ -130,46 +183,28 @@ fn reading<'a>(
         matches.next().is_none() && row["error"].is_null(),
         "expected a single readable quota window"
     );
-    let limit = row["limit"]
-        .as_f64()
-        .filter(|n| n.is_finite() && *n > 0.0)
-        .context("invalid quota limit")?;
-    let used = row["used"]
-        .as_f64()
-        .filter(|n| n.is_finite() && (0.0..=limit).contains(n))
-        .context("invalid quota measurement")?;
-    let reset = if !row["reset_at"].is_null() {
-        chrono::DateTime::parse_from_rfc3339(
-            row["reset_at"]
-                .as_str()
-                .context("quota reset is not available")?,
-        )?
-        .timestamp()
-    } else if row["window_seconds"].as_u64().is_some_and(|n| n > 0) {
-        ensure!(used == 0.0, "quota reset is not available");
-        // Some vendors only start the window on the first billable call.
-        UNSTARTED
-    } else if lifetime_total(row) {
-        // Only explicitly non-renewing totals may skip a measured reset.
-        UNSTARTED
-    } else {
-        anyhow::bail!("quota reset is not available");
-    };
-    ensure!(reset > now, "quota window has expired");
+    ensure!(
+        row["reset_at"].is_null() || row["reset_at"].is_string(),
+        "invalid quota reset"
+    );
+    ensure!(
+        row["window_seconds"].is_null() || row["window_seconds"].is_u64(),
+        "invalid quota span"
+    );
+    let (used, limit, reset) = quota_sample::measurement(
+        row["used"].as_f64(),
+        row["limit"].as_f64(),
+        row["reset_at"].as_str(),
+        row["window_seconds"].as_u64(),
+        row["kind"].as_str(),
+        now,
+    )?;
     Ok(Reading {
         row,
         used,
         limit,
         reset,
     })
-}
-
-/// A wallet balance or a purchased credit total never renews. A periodic
-/// plan or an unlabelled quota without reset information cannot be sampled.
-fn lifetime_total(row: &Value) -> bool {
-    row["kind"] == "balance"
-        || (row["kind"].is_null()
-            && (row["credits"] == true || row["unit"].as_str() == Some("credits")))
 }
 
 pub(super) fn open(rule: &ProviderBudget, rows: &[Value], now: i64) -> anyhow::Result<Meter> {
@@ -218,6 +253,7 @@ pub(super) fn open(rule: &ProviderBudget, rows: &[Value], now: i64) -> anyhow::R
             observed: ((used / limit) * FULL as f64).round() as u64,
             observed_raw: Some(used),
             observed_limit: Some(limit),
+            dimension: Some(Dimension::of(row)),
             checked_at: now,
             attempted_at: 0,
             through: 0,
@@ -261,7 +297,12 @@ pub(super) fn align(meters: &mut [Meter], grants: &[super::Grant]) {
             .filter(|m| m.provider_id == meter.provider_id && m.reset_at == meter.reset_at)
             .filter_map(|m| m.sample.as_ref())
             .find(|s| {
-                s.quota_id == new.quota_id && s.prefixes == new.prefixes && !s.idle(new.checked_at)
+                s.quota_id == new.quota_id
+                    && s.prefixes == new.prefixes
+                    && s.dimension
+                        .as_ref()
+                        .is_none_or(|d| Some(d) == new.dimension.as_ref())
+                    && !s.idle(new.checked_at)
             })
         {
             new.through = old.through;
@@ -269,6 +310,7 @@ pub(super) fn align(meters: &mut [Meter], grants: &[super::Grant]) {
             new.observed = old.observed;
             new.observed_raw = old.observed_raw;
             new.observed_limit = old.observed_limit;
+            new.dimension.clone_from(&old.dimension);
             new.window_start_ms = old.window_start_ms;
         }
     }
@@ -318,7 +360,11 @@ pub(crate) fn plan(wake: Option<&str>) -> anyhow::Result<Poll> {
             };
             // Avoid a request storm from stale credentials, a second listener
             // on this machine or an immediate post-reload tick.
-            if (0..INTERVAL.as_secs() as i64).contains(&(started - s.attempted_at)) {
+            // A pre-upgrade sample has not proved that its window is eligible.
+            // Check it on first use, then rate limit failed checks as usual.
+            if (s.dimension.is_some() || s.issue.is_some())
+                && (0..INTERVAL.as_secs() as i64).contains(&(started - s.attempted_at))
+            {
                 recent.insert(provider.clone());
             }
             let due = match wake {
@@ -372,8 +418,9 @@ impl Plan {
                     .as_ref()
                     .zip(meter.provider_id.as_deref())
                     .is_some_and(|(s, id)| {
-                        reading(rows, id, &s.quota_id, now)
-                            .is_ok_and(|r| r.normalized() > s.observed)
+                        reading(rows, id, &s.quota_id, now).is_ok_and(|r| {
+                            r.needs_new_baseline(meter.reset_at, s, now) || r.delta(s) > 0
+                        })
                     })
         });
         let (end, turns) = turns(changed.then_some(self.after))?;
@@ -419,33 +466,54 @@ impl Meter {
             s.issue = Some("quota_unavailable".into());
             return;
         };
-        if self.reset_at <= now {
-            // A sleeping machine may have missed several vendor resets.
-            // Without a measured span, the previous reset is the only known
-            // boundary of the new window.
-            let start = r.row["window_seconds"]
+        if s.dimension.as_ref().is_some_and(|d| {
+            d.unit.as_deref() != r.row["unit"].as_str()
+                || d.currency.as_deref() != r.row["currency"].as_str()
+        }) || (s.observed_limit.is_none() && (r.row["unit"] != "percent" || r.limit != 100.))
+        {
+            // A meter cannot subtract CNY from USD, or tokens from requests.
+            s.issue = Some("quota_unavailable".into());
+            return;
+        }
+        if r.needs_new_baseline(self.reset_at, s, now) {
+            let known_start = r.row["window_seconds"]
                 .as_i64()
                 .filter(|n| *n > 0)
                 .and_then(|span| r.reset.checked_sub(span))
-                .filter(|at| *at <= now)
-                .or_else(|| (self.reset_at > 0).then_some(self.reset_at));
-            if r.used > 0.0 && start.is_none() {
-                s.issue = Some("unknown_boundary".into());
-                return;
+                .filter(|at| *at <= now);
+            let expired = self.reset_at <= now;
+            if expired || known_start.is_some_and(|at| at >= s.checked_at) {
+                self.used = 0;
+                s.unassigned = 0;
+                s.last = None;
+                s.issue = None;
             }
-            s.window_start_ms = start.unwrap_or(now).max(self.reset_at).saturating_mul(1000);
-            self.used = 0;
-            s.unassigned = 0;
-            s.observed = 0;
-            s.observed_raw = None;
-            s.observed_limit = None;
-            s.last = None;
-            s.issue = None;
-            if r.used == 0.0 {
+            // A reset timestamp alone identifies the end, not the start. If
+            // one or more resets were missed, never assign the opening balance
+            // to turns from an unknown generation. Resume from this observation.
+            let start = if !expired && known_start.is_none_or(|at| at < s.checked_at) {
+                None
+            } else {
+                known_start
+            };
+            s.window_start_ms = start
+                .unwrap_or(now)
+                .max(if expired { self.reset_at } else { 0 })
+                .saturating_mul(1000);
+            let baseline = if start.is_none() { r.used } else { 0. };
+            s.observed_raw = Some(baseline);
+            s.observed_limit = Some(r.limit);
+            s.observed = r.normalized(baseline);
+            s.dimension.get_or_insert_with(|| Dimension::of(r.row));
+            if r.used == 0. || start.is_none() {
                 s.through = end;
+                s.unassigned = s.unassigned.saturating_add(r.normalized(baseline));
             }
         }
-        self.reset_at = r.reset;
+        // A dormant (no reset yet) reading must not extend a known future reset.
+        if r.reset != UNSTARTED || self.reset_at <= now {
+            self.reset_at = r.reset;
+        }
         s.checked_at = now;
         if end < s.through
             || end.saturating_sub(s.through) > usage::MAX_TRACKED_TURNS as i64
@@ -455,24 +523,14 @@ impl Meter {
             return;
         }
         s.issue = None;
-        let current = r.normalized();
-        // A changed limit is a quota adjustment, not consumption. Rebase the
-        // normalized cursor instead of charging the denominator change.
-        if s.observed_limit
-            .is_some_and(|limit| (limit - r.limit).abs() > f64::EPSILON)
-        {
-            s.observed = current;
-            s.observed_raw = Some(r.used);
-            s.observed_limit = Some(r.limit);
-            return;
-        }
-        // In-window refunds or jitter must never turn into a second charge.
-        let delta = current.saturating_sub(s.observed);
-        // An unchanged reading is not proof that a request was free. The
-        // ledger remains the pending queue until there is a measured debit.
+        let high_water = s.high_water();
+        let delta = r.delta(s);
+        s.observed = r.normalized(r.used);
+        s.observed_raw = Some(high_water);
+        s.observed_limit = Some(r.limit);
+        s.dimension.get_or_insert_with(|| Dimension::of(r.row));
+        // Keep pending turns on a zero delta: the provider may bill them later.
         if delta == 0 {
-            s.observed_raw = Some(r.used);
-            s.observed_limit = Some(r.limit);
             return;
         }
         let eligible = turns
@@ -488,9 +546,7 @@ impl Meter {
         if let Some(charge) = s.allocate(&eligible, id, delta) {
             self.used = self.used.saturating_add(charge);
             s.through = end;
-            s.observed = current;
             s.observed_raw = Some(r.used);
-            s.observed_limit = Some(r.limit);
         } else {
             s.issue = Some("unpriced".into());
         }

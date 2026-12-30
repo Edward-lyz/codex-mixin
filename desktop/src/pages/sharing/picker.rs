@@ -140,21 +140,12 @@ impl ProviderDraft {
     fn windows(&self, cx: &App) -> Vec<(Limit, SharedString)> {
         let store = Store::global(cx).read(cx);
         let rows = store.quotas.get(&self.id).and_then(|s| s.value.as_ref());
+        let now = chrono::Utc::now().timestamp();
         rows.into_iter()
             .flatten()
             .filter_map(|row| {
                 let id = row.quota_id.as_ref()?;
-                if row.error.is_some() {
-                    return None;
-                }
-                let limit = row
-                    .limit
-                    .filter(|limit| limit.is_finite() && *limit > 0.0)?;
-                let used = row.used.filter(|used| (0.0..=limit).contains(used))?;
-                let resettable =
-                    row.reset_at.is_some() || (used == 0.0 && row.window_seconds.is_some());
-                // Only an explicit non-renewing wallet may skip a reset time.
-                if !resettable && !row.is_lifetime_total() {
+                if !row.can_sample(now) {
                     return None;
                 }
                 let window = Limit::Window {
