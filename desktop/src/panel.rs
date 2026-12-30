@@ -416,6 +416,13 @@ pub(crate) fn gateway_summary(
         );
     }
     let running = status.is_running();
+    if let Some(address) = &status.gateway_bind_pending {
+        return (
+            tr!("panel.saved_bind"),
+            t!("panel.saved_bind_detail", address = address).into(),
+            running,
+        );
+    }
     if status.legacy_update() {
         return (
             tr!("panel.legacy_update"),

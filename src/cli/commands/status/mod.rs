@@ -79,29 +79,29 @@ pub(in crate::cli) async fn status(json_output: bool) -> anyhow::Result<()> {
         print_configuration_status(json_output, account.is_some(), &message, &next);
         return Ok(());
     }
-    let snapshot = gateway_snapshot(&config).await?;
+    let committed = super::service::update_endpoint();
+    let snapshot = gateway_snapshot_at(committed.unwrap_or(config.bind)).await?;
+    let pending_bind = snapshot
+        .records
+        .runtime
+        .as_ref()
+        .map(|r| r.bind)
+        .or(committed)
+        .filter(|active| *active != config.bind)
+        .map(|_| config.bind);
+    if snapshot.health_error.is_some() {
+        return print_gateway_unavailable(json_output, &snapshot, &config, committed, pending_bind);
+    }
     let GatewaySnapshot {
         records,
         daemon_status,
         running_version,
         bind,
         healthz: url,
-        health_error,
         activity,
-        process_alive,
+        ..
     } = snapshot;
     let metadata = records.daemon;
-    if let Some(error) = health_error {
-        return print_gateway_unavailable(
-            json_output,
-            daemon_status,
-            metadata.as_ref(),
-            &url,
-            &config,
-            Some(error),
-            process_alive,
-        );
-    }
     let gateway_version = running_version.as_deref().unwrap_or("unknown");
     let endpoint = format!("http://{}/v1", codex_mixin::config::client_address(bind));
     let readiness = provider_readiness_summary(&config.providers);
@@ -110,7 +110,8 @@ pub(in crate::cli) async fn status(json_output: bool) -> anyhow::Result<()> {
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
                 "configured": true,
-                "gateway_update_pending": super::service::update_pending(),
+                "gateway_update_pending": committed.is_some(),
+                "gateway_bind_pending": pending_bind,
                 "daemon": daemon_status,
                 "pid": metadata.as_ref().map(|metadata| metadata.pid),
                 "log": metadata.as_ref().map(|metadata| metadata.log_file.clone()),
@@ -227,6 +228,14 @@ fn inspect_gateway_processes() -> anyhow::Result<(GatewayRecords, &'static str, 
 pub(in crate::cli) async fn gateway_snapshot(
     config: &GatewayConfig,
 ) -> anyhow::Result<GatewaySnapshot> {
+    gateway_snapshot_at(config.bind).await
+}
+
+/// When ownership records have already been cleared, an update must still
+/// probe the endpoint its receipt identified rather than another saved address.
+pub(in crate::cli) async fn gateway_snapshot_at(
+    fallback: std::net::SocketAddr,
+) -> anyhow::Result<GatewaySnapshot> {
     let (records, daemon_status, runtime_alive) =
         tokio::task::spawn_blocking(inspect_gateway_processes).await??;
     let live_runtime = records.runtime.as_ref().filter(|_| runtime_alive);
@@ -234,7 +243,7 @@ pub(in crate::cli) async fn gateway_snapshot(
     let bind = match (live_runtime, &records.daemon) {
         (Some(runtime), _) => runtime.bind,
         (None, Some(metadata)) => metadata.bind,
-        (None, None) => config.bind,
+        (None, None) => fallback,
     };
     let healthz = format!(
         "http://{}/healthz",
@@ -352,13 +361,16 @@ async fn probe_gateway_health(
 
 fn print_gateway_unavailable(
     json_output: bool,
-    daemon_status: &str,
-    metadata: Option<&DaemonMetadata>,
-    healthz: &str,
+    snapshot: &GatewaySnapshot,
     config: &GatewayConfig,
-    error: Option<String>,
-    process_alive: bool,
+    committed: Option<std::net::SocketAddr>,
+    pending_bind: Option<std::net::SocketAddr>,
 ) -> anyhow::Result<()> {
+    let daemon_status = snapshot.daemon_status;
+    let metadata = snapshot.records.daemon.as_ref();
+    let healthz = &snapshot.healthz;
+    let error = &snapshot.health_error;
+    let process_alive = snapshot.process_alive();
     let readiness = provider_readiness_summary(&config.providers);
     let total = config.providers.len();
     if json_output {
@@ -366,7 +378,8 @@ fn print_gateway_unavailable(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
                 "configured": true,
-                "gateway_update_pending": super::service::update_pending(),
+                "gateway_update_pending": committed.is_some(),
+                "gateway_bind_pending": pending_bind,
                 "daemon": daemon_status,
                 "pid": metadata.map(|metadata| metadata.pid),
                 "log": metadata.map(|metadata| metadata.log_file.clone()),

@@ -26,7 +26,7 @@ use crate::cli::commands::connect::codex::{
     refresh_managed_codex_catalog_with_capabilities, refresh_managed_official_codex_catalog,
     resolve_codex_config_path, sync_managed_codex_gateway_base_url,
 };
-use crate::cli::commands::status::gateway_snapshot;
+use crate::cli::commands::status::{gateway_snapshot, gateway_snapshot_at};
 use crate::cli::runtime::{
     GatewayRecords, RuntimeMetadata, RuntimeMetadataGuard, config_fingerprint,
     default_log_file_path, pid_is_running, read_records, remember_log_file,
@@ -34,7 +34,7 @@ use crate::cli::runtime::{
 
 mod daemon;
 mod handoff;
-pub(in crate::cli) use handoff::pending as update_pending;
+pub(in crate::cli) use handoff::pending_endpoint as update_endpoint;
 pub(crate) mod listener;
 mod logging;
 
@@ -215,6 +215,8 @@ pub(in crate::cli) async fn wait_for_provider() -> anyhow::Result<()> {
 /// service manager when startup at login is enabled, otherwise as a daemon.
 /// Never changes the autostart choice.
 pub(crate) async fn start_managed() -> anyhow::Result<()> {
+    let _control = blocking(handoff::controller).await?;
+    handoff::cancel()?;
     ensure_ready().await
 }
 
@@ -230,6 +232,8 @@ pub(crate) async fn stop_managed(allow_codex_disconnect: bool) -> anyhow::Result
 /// Restart under the service manager when autostart is enabled, otherwise as
 /// a daemon, then wait for readiness.
 pub(crate) async fn restart_managed() -> anyhow::Result<()> {
+    let _control = blocking(handoff::controller).await?;
+    handoff::cancel()?;
     adopt_local_logins_or_log();
     let config = GatewayConfig::from_stored_config().context("load gateway configuration")?;
     let command = ServiceCommandLine::current()?;
@@ -402,9 +406,28 @@ async fn initialize_provider_models(config: &GatewayConfig) {
 }
 
 async fn wait_for_gateway_ready(config: &GatewayConfig) -> anyhow::Result<()> {
+    wait_for_gateway_replacement(config.bind, None).await
+}
+
+async fn wait_for_gateway_replacement(
+    bind: SocketAddr,
+    previous: Option<&str>,
+) -> anyhow::Result<()> {
     let mut last_failure = "gateway has not reported a healthy status".to_owned();
     for attempt in 0..GATEWAY_READINESS_ATTEMPTS {
-        match gateway_snapshot(config).await {
+        if previous.is_some() {
+            handoff::check_saved(bind, GatewayConfig::from_stored_config()?.bind)?;
+        }
+        match gateway_snapshot_at(bind).await {
+            Ok(snapshot)
+                if previous.is_some_and(|old| {
+                    !snapshot.records.runtime.as_ref().is_some_and(|r| {
+                        r.bind == bind && r.update_nonce.as_deref().is_some_and(|new| old != new)
+                    })
+                }) =>
+            {
+                last_failure = format!("waiting for the replacement listener at {}", bind);
+            }
             Ok(snapshot) => match snapshot.health_error {
                 None if snapshot.running_version.as_deref() == Some(env!("CARGO_PKG_VERSION")) => {
                     return Ok(());
@@ -1115,8 +1138,13 @@ pub(in crate::cli) async fn start(
             "warning: Codex Mixin skill guardian could not reconcile managed skills: {error:#}"
         );
     }
-    let automatic_bind = bind.is_none();
-    if let Some(bind) = bind {
+    let restore = if runtime_guard.is_some() {
+        handoff::restoring_endpoint(config.bind)?
+    } else {
+        None
+    };
+    let automatic_bind = bind.is_none() && restore.is_none();
+    if let Some(bind) = restore.or(bind) {
         config.bind = bind;
     }
     if !config.bind.ip().to_canonical().is_loopback()
@@ -1138,7 +1166,9 @@ pub(in crate::cli) async fn start(
     let actual_bind = listener.local_addr()?;
     config.bind = actual_bind;
     // Persist explicit binds too, so a wider `--bind` survives service restarts.
-    persist_gateway_bind(actual_bind)?;
+    if restore.is_none() {
+        persist_gateway_bind(actual_bind)?;
+    }
     if codex_config_is_managed(&config_path)
         && let Err(error) = sync_managed_codex_gateway_base_url(&config_path, actual_bind)
     {

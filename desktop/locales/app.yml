@@ -1964,6 +1964,12 @@ settings.spin_logo:
 settings.restart:
   en: "Restart"
   zh-CN: "重启"
+panel.saved_bind:
+  en: "Gateway address change pending"
+  zh-CN: "网关地址待应用"
+panel.saved_bind_detail:
+  en: "Saved address: %{address}. Restart from the app or service that manages this gateway when that address is available, or restore the previous address to continue the update."
+  zh-CN: "已保存 %{address}。确认地址可用后，在管理本网关的应用或服务中重启；也可恢复原地址，继续更新。"
 panel.legacy_update:
   en: "Gateway update needs one restart"
   zh-CN: "网关需重启一次"

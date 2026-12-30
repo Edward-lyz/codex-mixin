@@ -335,6 +335,12 @@ impl Store {
         let Some(status) = &self.service.value else {
             return;
         };
+        if status.gateway_bind_pending.is_some() {
+            // Keep the transaction eligible if the owner restores the old address.
+            self.gateway_update_after.get_or_insert_with(Instant::now);
+            self.gateway_launch_pending = false;
+            return;
+        }
         if status.gateway_update_pending {
             self.gateway_update_after.get_or_insert_with(Instant::now);
         }
