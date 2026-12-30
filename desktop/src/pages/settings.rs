@@ -252,7 +252,13 @@ impl SettingsPage {
             .and_then(|status| status.gateway_version.clone());
         let busy = is_busy(cx);
         let detail: SharedString = match (running, endpoint.as_deref(), version) {
-            (true, _, _) if status.as_ref().is_some_and(|v| v.legacy_update()) => status_detail,
+            (true, _, _)
+                if status
+                    .as_ref()
+                    .is_some_and(|v| v.legacy_update() || v.gateway_bind_pending.is_some()) =>
+            {
+                status_detail
+            }
             (true, Some(endpoint), Some(version)) => format!("{endpoint} · v{version}").into(),
             (true, Some(endpoint), None) => endpoint.to_owned().into(),
             _ => status_detail,

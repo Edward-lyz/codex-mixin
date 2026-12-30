@@ -94,6 +94,7 @@ pub struct ServiceStatus {
     pub activity: Option<GatewayActivity>,
     #[serde(default)]
     pub gateway_update_pending: bool,
+    pub gateway_bind_pending: Option<String>,
     pub provider_readiness: Option<String>,
     pub error: Option<String>,
     pub official_ech: Option<EchStatus>,

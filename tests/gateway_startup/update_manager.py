@@ -133,6 +133,15 @@ def run(cli, root):
                 }
             )
         )
+    templates = {path: json.loads((path / "config.json").read_text()) for path in (a, b)}
+
+    def saved_bind(path, bind):
+        # Write a valid full fixture config, including when a previous start
+        # has persisted an encrypted envelope.
+        tmp = path / "saved.tmp"
+        tmp.write_text(json.dumps(dict(templates[path], gateway_bind=bind)))
+        tmp.replace(path / "config.json")
+
     service_id = os.environ["CODEX_GATEWAY_SERVICE_ID"]
     assert service_id.startswith("test-")
 
@@ -247,6 +256,17 @@ def run(cli, root):
         assert (root / "operations").read_text() == operations and req(bind)[0] == req(old_a["bind"])[
             0
         ] == 200
+        # An edited address has not been applied to this running listener.
+        # Never retire B to probe or start on the other real gateway A.
+        saved_bind(b, old_a["bind"])
+        old_b = older(b)
+        deferred = json.loads(output(handoff(b)))
+        assert deferred["gateway_bind_pending"] == old_a["bind"] and not deferred["gateway_update_pending"]
+        assert runtime(b)["pid"] == old_b["pid"] and req(bind)[0] == req(old_a["bind"])[0] == 200
+        assert json.loads((b / "config.json").read_text())["gateway_bind"] == old_a["bind"]
+        saved_bind(b, bind)
+        old_b = older(b)
+
         # A 202 receipt ends the HTTP request, not the user's running benchmark.
         bench = "/v1/model-benchmarks"
         (root / "hold-upstream").touch()
@@ -342,6 +362,51 @@ def run(cli, root):
         output(stopper)
         output(handoff(b))
         assert status(b)["gateway"] == "stopped" and foreground.poll() is None
+
+        # Change the saved address after retirement and after manager start was
+        # dispatched. The child must refuse B's new address without touching A.
+        output(command(b, "service", "ensure", "--json"))
+        older(b)
+        (root / "entered-start").unlink(missing_ok=True)
+        (root / "pause-start").touch()
+        upgrade = handoff(b)
+        until(lambda: (root / "entered-start").exists())
+        saved_bind(b, old_a["bind"])
+        s = status(b)
+        assert (
+            s["gateway"] == "stopped"
+            and s["gateway_update_pending"]
+            and s["gateway_bind_pending"] == old_a["bind"]
+        ), s
+        (root / "pause-start").unlink()
+        output(upgrade, False)
+        output(handoff(b), False)
+        assert json.loads((b / "config.json").read_text())["gateway_bind"] == old_a["bind"]
+        assert runtime(a)["pid"] == old_a["pid"] and req(old_a["bind"])[0] == 200
+        assert not (b / "runtime.json").exists()
+
+        # The owner chooses an available new address, then explicitly restarts.
+        for port in range(8000, 9001):
+            with socket.socket() as sock:
+                try:
+                    sock.bind(("127.0.0.1", port))
+                except OSError:
+                    continue
+            address = "127.0.0.1:" + str(port)
+            if address not in (bind, old_a["bind"]):
+                break
+        else:
+            raise AssertionError("no free test address")
+        saved_bind(b, address)
+        output(command(b, "service", "restart", "--managed", "--json"))
+        restored = status(b)
+        assert (
+            restored["bind"] == address
+            and not restored["gateway_update_pending"]
+            and not restored["gateway_bind_pending"]
+        ), restored
+        assert req(address)[0] == req(old_a["bind"])[0] == 200
+        assert runtime(a)["pid"] == old_a["pid"]
     finally:
         for which in ("hold-upstream", "fail-start", "pause-start"):
             (root / which).unlink(missing_ok=True)
