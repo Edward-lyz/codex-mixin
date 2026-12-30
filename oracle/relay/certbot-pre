@@ -1,0 +1,8 @@
+#!/bin/sh
+# Standalone HTTP-01 temporarily owns TCP 80. Do not start a disabled relay.
+set -eu
+rm -f /run/mixin-relay-renewing
+if systemctl is-active --quiet mixin-relay.service; then
+    touch /run/mixin-relay-renewing
+    systemctl stop mixin-relay.service
+fi

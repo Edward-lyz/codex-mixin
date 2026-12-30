@@ -1,0 +1,18 @@
+[Unit]
+Description=Meter public egress and enforce relay-only quotas
+After=network-online.target nftables.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment=RELAY_INTERFACE=enp0s6
+StateDirectory=mixin-relay-budget
+RuntimeDirectory=mixin-relay-budget
+RuntimeDirectoryPreserve=yes
+ExecStart=/bin/bash /opt/mixin-relay/budget.sh
+CapabilityBoundingSet=CAP_NET_ADMIN
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+TimeoutStartSec=8

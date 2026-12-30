@@ -1,0 +1,7 @@
+{
+  "name": "codex-mixin-community-relay",
+  "private": true,
+  "version": "2.0.0",
+  "engines": { "node": ">=22" },
+  "dependencies": { "ws": "8.23.1" }
+}

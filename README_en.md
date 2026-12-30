@@ -220,7 +220,7 @@ Mixin never sends usage statistics or crash reports. The gateway listens on `127
 
 ## Documentation and license
 
-You can deploy the [encrypted Cloudflare relay](cloudflare/relay/README.md) independently. The relay directory has its own [MIT license](cloudflare/relay/LICENSE). Review the [source code](cloudflare/relay/src/index.js), privacy notes, and [deployed version](https://mixin.edwardlyz.top/_mixin/version).
+[Remote sharing](docs/remote-mixin.md) prefers a trusted LAN. The encrypted community relay can switch between [Oracle](oracle/relay/README.md) and [Cloudflare](cloudflare/relay/README.md) with the same pairing. The Cloudflare directory has its own [MIT license](cloudflare/relay/LICENSE).
 
 - **Help**: [Release notes](RELEASE_NOTES.md) · [Backup and restore](https://github.com/Edward-lyz/codex-mixin/wiki/Configuration-Backup-and-Restore) · [FAQ](https://github.com/Edward-lyz/codex-mixin/wiki/FAQ) · [Troubleshooting skill](skills/mixin-troubleshooting/SKILL.md)
 - **Contribute**: [Architecture](docs/architecture.md) · [Contributing](CONTRIBUTING.md) · [Issues](https://github.com/Edward-lyz/codex-mixin/issues) · [Linux Do](https://linux.do/)

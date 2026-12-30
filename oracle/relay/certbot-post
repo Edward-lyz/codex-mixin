@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+if test -f /run/mixin-relay-renewing; then
+    rm -f /run/mixin-relay-renewing
+    if systemctl is-enabled --quiet mixin-relay.service; then
+        systemctl start mixin-relay.service
+    fi
+fi

@@ -1806,8 +1806,14 @@ share.method:
   en: "Share via"
   zh-CN: "分享方式"
 share.community:
-  en: "Cloudflare · End-to-end encrypted"
-  zh-CN: "Cloudflare 加密中转"
+  en: "Community encrypted relay"
+  zh-CN: "公益加密中转"
+share.community_warning:
+  en: "The community encrypted relay may be unstable and limits how many conversation messages it can carry each day."
+  zh-CN: "公益加密中转线路可能不稳定，每日可传递的会话消息数量有限。"
+share.community_continue:
+  en: "Continue pairing"
+  zh-CN: "继续配对"
 share.lan:
   en: "LAN · %{ip}"
   zh-CN: "局域网 · %{ip}"

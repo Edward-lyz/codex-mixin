@@ -36,6 +36,7 @@ use crate::store::{Change, Store};
 use crate::widgets::{help_tip, provider_logo, row_divider, section, setting_row};
 
 const BRIDGE_OPTIONS: [&str; 2] = ["disabled", "ducx_loopback"];
+const COMMUNITY_LINK_SCHEME: &str = "mixin+e2e://";
 const CACHE_WARMUP_DEFAULT_INTERVAL_SECONDS: u64 = 240;
 const CACHE_WARMUP_DEFAULT_MAX_DURATION_SECONDS: u64 = 1_200;
 
@@ -1429,6 +1430,28 @@ pub(super) fn open_add_provider(preset: Option<String>, window: &mut Window, cx:
         let cancel_open = dialog_open.clone();
         let save_open = dialog_open.clone();
         let save_submitting = submitting.clone();
+        let submit = move |window: &mut Window, cx: &mut App| {
+            if !save_open.load(Ordering::Acquire) || save_submitting.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            // The dialog stays open on failure so nothing typed is lost.
+            let saved = save_view.update(cx, |view, cx| view.save(window, cx));
+            let open = save_open.clone();
+            let submitting = save_submitting.clone();
+            window
+                .spawn(cx, async move |cx| {
+                    let ok = saved.await;
+                    submitting.store(false, Ordering::Release);
+                    if ok && open.load(Ordering::Acquire) {
+                        open.store(false, Ordering::Release);
+                        cx.update(|window, cx| window.close_dialog(cx)).ok();
+                    } else {
+                        cx.update(|window, _| window.refresh()).ok();
+                    }
+                })
+                .detach();
+        };
+        let check_view = view.clone();
         dialog
             .title(SharedString::from(t!("connection.add_title")))
             .close_button(!in_flight)
@@ -1461,23 +1484,28 @@ pub(super) fn open_add_provider(preset: Option<String>, window: &mut Window, cx:
                             .icon(IconName::Plus)
                             .label(tr!("connection.add_confirm"))
                             .on_click(move |_, window, cx| {
-                                // The dialog stays open on failure so nothing typed is lost.
-                                save_submitting.store(true, Ordering::Release);
-                                let saved = save_view.update(cx, |view, cx| view.save(window, cx));
-                                let open = save_open.clone();
-                                let submitting = save_submitting.clone();
-                                window
-                                    .spawn(cx, async move |cx| {
-                                        let ok = saved.await;
-                                        submitting.store(false, Ordering::Release);
-                                        if ok && open.load(Ordering::Acquire) {
-                                            open.store(false, Ordering::Release);
-                                            cx.update(|window, cx| window.close_dialog(cx)).ok();
-                                        } else {
-                                            cx.update(|window, _| window.refresh()).ok();
-                                        }
-                                    })
-                                    .detach();
+                                let draft = check_view.read(cx);
+                                if draft.preset != "remote-mixin"
+                                    || !ConnectionView::value(&draft.inputs.remote_link, cx)
+                                        .starts_with(COMMUNITY_LINK_SCHEME)
+                                {
+                                    submit(window, cx);
+                                    return;
+                                }
+                                let submit = submit.clone();
+                                window.open_alert_dialog(cx, move |dialog, _, _| {
+                                    let submit = submit.clone();
+                                    dialog
+                                        .title(tr!("share.community"))
+                                        .description(tr!("share.community_warning"))
+                                        .confirm()
+                                        .ok_text(tr!("share.community_continue"))
+                                        .cancel_text(tr!("common.cancel"))
+                                        .on_ok(move |_, window, cx| {
+                                            submit(window, cx);
+                                            true
+                                        })
+                                });
                             }),
                     ),
             )

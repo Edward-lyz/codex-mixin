@@ -266,8 +266,8 @@ pub(super) async fn run(
     tokio::select! { result = read => result, result = write => result }
 }
 
-pub(super) async fn register(pin: &str) -> anyhow::Result<tunnel::Socket> {
-    let mut socket = tunnel::socket(&format!("host/{pin}")).await?;
+pub(super) async fn register(relay: tunnel::Relay, pin: &str) -> anyhow::Result<tunnel::Socket> {
+    let mut socket = tunnel::socket(relay, &format!("host/{pin}")).await?;
     let Some(Message::Binary(mut bytes)) = socket.try_next().await? else {
         anyhow::bail!("relay registration failed")
     };

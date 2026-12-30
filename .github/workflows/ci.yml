@@ -36,6 +36,9 @@ jobs:
       - run: npm ci
         working-directory: cloudflare/relay
       - run: node --test tests/relay_budget.mjs
+      - run: npm ci --ignore-scripts
+        working-directory: oracle/relay
+      - run: node --test tests/oracle_relay.mjs
 
   test:
     name: Test (ubuntu-latest)
