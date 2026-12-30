@@ -9,6 +9,10 @@ use tokio::net::TcpListener;
 const FIRST_PORT: u16 = 8000;
 const LAST_PORT: u16 = 9000;
 
+pub(super) fn automatic_port(port: u16) -> bool {
+    (FIRST_PORT..=LAST_PORT).contains(&port)
+}
+
 pub(crate) async fn bind(address: SocketAddr, automatic: bool) -> anyhow::Result<TcpListener> {
     if !automatic {
         return TcpListener::bind(address)
@@ -16,7 +20,7 @@ pub(crate) async fn bind(address: SocketAddr, automatic: bool) -> anyhow::Result
             .with_context(|| format!("bind listener on {address}"));
     }
     // Prefer the saved or default in-range port so managed clients need no rewrite.
-    if (FIRST_PORT..=LAST_PORT).contains(&address.port()) {
+    if automatic_port(address.port()) {
         match TcpListener::bind(address).await {
             Ok(listener) => return Ok(listener),
             Err(error) if error.kind() == io::ErrorKind::AddrInUse => {}

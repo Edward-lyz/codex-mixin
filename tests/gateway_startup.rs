@@ -40,6 +40,8 @@ mod encrypted_share;
 mod managed_retirement;
 #[path = "gateway_startup/model_pricing.rs"]
 mod model_pricing;
+#[path = "gateway_startup/update_handoff.rs"]
+mod update_handoff;
 
 // Windows startup also runs ACL subprocesses; network independence is checked
 // by keeping the catalog connection open until the gateway serves healthz.
