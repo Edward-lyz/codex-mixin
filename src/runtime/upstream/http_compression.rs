@@ -5,6 +5,7 @@ use super::UpstreamAccess;
 use super::body::{JsonBody, JsonFile, prepare_json_body};
 use crate::error::GatewayError;
 use crate::provider::AwsSigV4AuthConfig;
+use crate::provider::tunnel::codec;
 
 // Both JSON send paths can surface transport errors to downstream clients.
 // Preserve reqwest's error classification for failover without the upstream URL.
@@ -49,6 +50,7 @@ impl UpstreamAccess {
         request: reqwest::RequestBuilder,
         value: T,
         aws: Option<&AwsSigV4AuthConfig>,
+        thread: Option<&str>,
     ) -> Result<(reqwest::Response, T), GatewayError>
     where
         T: Serialize + Send + 'static,
@@ -58,18 +60,74 @@ impl UpstreamAccess {
         let mut endpoint = base.url().clone();
         endpoint.set_query(None);
         endpoint.set_fragment(None);
-        let support = if crate::provider::tunnel::is_tunnel(endpoint.as_str()) {
-            // Tunnel v2 negotiates its own compression inside H2. Skip both gzip and OPTIONS.
+        let scope =
+            if aws.is_none() && self.budget.is_none() && !crate::ech::is_official_url(&endpoint) {
+                codec::direct_scope(&base, thread)
+            } else {
+                None
+            };
+        let has_base = scope
+            .as_deref()
+            .is_some_and(|s| self.direct_history.supports_splice(s));
+        let support = if has_base || crate::provider::tunnel::is_tunnel(endpoint.as_str()) {
             Some(false)
         } else {
             self.gzip_support.lock().await.get(&endpoint).copied()
         };
         let (prepared, value) =
             prepare_json_body(value, support != Some(false), aws.is_some()).await?;
-        let response = self
-            .send_prepared_json(client, base, endpoint, support, prepared, aws)
-            .await
-            .map_err(without_request_url)?;
+        let candidate = match (&prepared.raw.body, scope) {
+            (JsonBody::Memory(bytes), Some(scope)) => Some((scope, bytes.clone())),
+            _ => None,
+        };
+        let mut delivered = None;
+        if has_base
+            && let Some((scope, raw)) = &candidate
+            && let Some(mut attempt) = base.try_clone()
+            && let Some(bytes) = self
+                .direct_history
+                .direct_body(scope, raw.clone(), attempt.headers_mut())
+                .await?
+        {
+            let wire = JsonFile {
+                length: bytes.len() as u64,
+                body: JsonBody::Memory(bytes),
+                sha256: None,
+            };
+            let response = self
+                .send_json_file(&client, attempt, wire, false, None)
+                .await
+                .map_err(without_request_url)?;
+            if !codec::is_miss(&response) {
+                delivered = Some(response);
+            } else {
+                // Only the authenticated pre-dispatch miss marker permits a replay.
+                tracing::debug!("remote history expired; sending independent JSON once");
+            }
+        }
+        let mut response = match delivered {
+            Some(response) => response,
+            None => self
+                .send_prepared_json(client, base, endpoint, support, prepared, aws)
+                .await
+                .map_err(without_request_url)?,
+        };
+        if let Some((scope, raw)) = candidate
+            && response.status().is_success()
+        {
+            self.direct_history
+                .remember_direct(scope, raw, response.headers_mut())
+                .await?;
+            if has_base && response.headers().contains_key(codec::RESPONSE) {
+                let (parts, body) =
+                    axum::http::Response::<reqwest::Body>::from(response).into_parts();
+                response = codec::receive(
+                    parts,
+                    axum::body::Body::new(body),
+                    self.config.request_timeout,
+                )?;
+            }
+        }
         Ok((response, value))
     }
 

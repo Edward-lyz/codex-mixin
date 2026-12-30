@@ -114,6 +114,7 @@ pub(crate) struct UpstreamAccess {
     subscription_probes: Arc<tokio::sync::Mutex<HashMap<String, Arc<subscription::Probe>>>>,
     managed_auth_runtimes: Arc<tokio::sync::Mutex<HashMap<String, Arc<DucxRuntime>>>>,
     gzip_support: Arc<tokio::sync::Mutex<HashMap<reqwest::Url, bool>>>,
+    direct_history: crate::provider::tunnel::codec::History,
     responses_websockets: Arc<tokio::sync::Mutex<responses_websocket::ResponsesWebSockets>>,
     proxy_selection: crate::platform::proxy::ProxySelection,
     claude_code: Arc<claude_code::ClaudeCodeSessions>,
@@ -285,6 +286,7 @@ impl UpstreamAccess {
             subscription_probes: Arc::default(),
             managed_auth_runtimes: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             gzip_support: Arc::default(),
+            direct_history: Default::default(),
             responses_websockets: Arc::default(),
             proxy_selection,
             claude_code: Arc::default(),
@@ -493,7 +495,9 @@ impl UpstreamAccess {
                 }
             }
         }
-        let sent = self.send_json_retaining(request, body, None).await;
+        let sent = self
+            .send_json_retaining(request, body, None, metadata.context_key)
+            .await;
         if !custom_sse {
             return sent;
         }
@@ -1023,13 +1027,13 @@ impl UpstreamAccess {
                 .header(header::ACCEPT, "text/event-stream");
             let response = if let Some(body) = native_body.take() {
                 let (response, body) = self
-                    .send_json_retaining(upstream_request, body, provider.aws_sigv4())
+                    .send_json_retaining(upstream_request, body, provider.aws_sigv4(), None)
                     .await?;
                 *native_body = Some(body);
                 response
             } else {
                 let (response, retained) = self
-                    .send_json_retaining(upstream_request, request, provider.aws_sigv4())
+                    .send_json_retaining(upstream_request, request, provider.aws_sigv4(), None)
                     .await?;
                 request = retained;
                 response

@@ -121,7 +121,10 @@ pub(super) fn compact_custom_provider_for_model(
     compaction_http_response(response, stream)
 }
 
-fn compaction_http_response(response: Value, stream: bool) -> Result<Response, GatewayError> {
+pub(super) fn compaction_http_response(
+    response: Value,
+    stream: bool,
+) -> Result<Response, GatewayError> {
     if stream {
         let events = local_compaction_events(&response).into_iter().map(|event| {
             let event_name = event["type"].as_str().unwrap_or("response.completed");

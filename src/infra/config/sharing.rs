@@ -103,6 +103,7 @@ impl Sharing {
             && expected.is_some_and(|e| e.secret == current.secret)
         {
             fs::remove_file(path.with_added_extension("sharing.json"))?;
+            super::devices::history::remove_share(&route_id(current.secret))?;
         }
         Ok(())
     }

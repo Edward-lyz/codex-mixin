@@ -224,7 +224,7 @@ fn verify_events(text: &str) {
     assert!(!text.contains("mixin.route"));
 }
 
-async fn history_turns(http: &reqwest::Client, url: &str, traffic: &Traffic) {
+async fn history_turns(http: &reqwest::Client, url: &str, traffic: &Traffic, resumed: bool) {
     // 50,000 fixed-width 24-byte records make ~1.14 MiB. Use the high
     // 24 bits of a Fibonacci hash for varied, reproducible hex IDs.
     // Plain zstd must still carry the IDs, even with the repeated label.
@@ -264,8 +264,17 @@ async fn history_turns(http: &reqwest::Client, url: &str, traffic: &Traffic) {
         // Ignore TLS-wrapped H2 acknowledgements and window updates. The
         // deliberately varied new tail alone exceeds one 512-byte block.
         let frames = sizes.iter().filter(|&&bytes| bytes > 512).count();
-        assert!((1..=max).contains(&frames), "upload sizes {sizes:?}");
+        assert!(
+            frames <= max && (resumed || frames > 0),
+            "upload sizes {sizes:?}"
+        );
         totals.push(sizes.iter().sum::<usize>());
+    }
+    if resumed {
+        // After a route switch even an unchanged request can reference the
+        // authenticated host's previous base without resending its history.
+        assert!(totals.iter().all(|&n| n < 25 * 1024), "resumed: {totals:?}");
+        return;
     }
     // Plain compression must be observably larger than a warm dictionary.
     assert!(
@@ -482,7 +491,7 @@ async fn live_catalog_and_batched_stream() {
     assert!(usage.status.success());
     let turns: Vec<Value> = serde_json::from_slice(&usage.stdout).unwrap();
     assert_eq!(turns[0]["client"], "Codex");
-    history_turns(&http, &url, &frames).await;
+    history_turns(&http, &url, &frames, false).await;
     // Live host changes must reach an idle receiver well before its former
     // five-minute check, without a manual refresh or another model invocation.
     stored.providers[0].cached_models.push(ProviderModel {
@@ -525,7 +534,7 @@ async fn live_catalog_and_batched_stream() {
     assert!(rediscovered.status.success());
     assert!(backup_frames.clients.load(Ordering::Relaxed) > 0);
     // The existing receiver must also recover without another invitation.
-    history_turns(&http, &url, &backup_frames).await;
+    history_turns(&http, &url, &backup_frames, true).await;
     let revoke = cmd(host.path())
         .args(["remote", "revoke", issued["id"].as_str().unwrap(), "--json"])
         .output()

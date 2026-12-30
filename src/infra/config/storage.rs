@@ -591,6 +591,11 @@ fn save_stored_config_to_path_unlocked(
         let _ = fs::remove_file(&temporary_path);
         return Err(error).with_context(|| format!("replace {}", path.display()));
     }
+    if let Err(error) = super::devices::history::remove_inactive_keys(path, config) {
+        // Publication has already committed. Keep the saved configuration
+        // authoritative, and let the history sweep retry the disk cleanup.
+        tracing::warn!(%error, "remove revoked gateway key history after saving configuration");
+    }
     Ok(())
 }
 
@@ -783,7 +788,9 @@ fn config_key_path(path: &std::path::Path) -> anyhow::Result<PathBuf> {
     Ok(path.with_file_name(format!("{file_name}.key")))
 }
 
-fn load_or_create_config_key(path: &std::path::Path) -> anyhow::Result<[u8; CONFIG_KEY_BYTES]> {
+pub(super) fn load_or_create_config_key(
+    path: &std::path::Path,
+) -> anyhow::Result<[u8; CONFIG_KEY_BYTES]> {
     let key_path = config_key_path(path)?;
     if key_path.exists() {
         return load_config_key(&key_path);

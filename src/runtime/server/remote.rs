@@ -149,31 +149,113 @@ impl RemoteState {
     }
 }
 
-async fn tunnel_metadata(
-    request: &mut Request,
-    device: &str,
-    restricted: bool,
-) -> Result<Option<codec::Stamp>, StatusCode> {
-    let Some(history) = request.extensions_mut().remove::<codec::History>() else {
-        return Ok(None);
-    };
-    let ack = history.decode(request, device).await?;
-    let revision = request
-        .extensions()
-        .get::<Arc<RemoteState>>()
-        .and_then(|remote| {
-            remote
-                .revision(if restricted { device } else { "" })
-                .parse()
-                .ok()
-        });
-    Ok(Some(codec::Stamp {
-        ack,
-        revision,
-        missed: false,
-    }))
+// Decode before routing, then acknowledge only after a successful dispatch
+// and durable write. Never retry upstream work on a storage failure.
+struct PendingHistory {
+    owner: String,
+    snapshot: Option<codec::Snapshot>,
+    tunnel: bool,
+    compressed_reply: bool,
+    stamp: codec::Stamp,
 }
 
+impl PendingHistory {
+    async fn prepare(
+        request: &mut Request,
+        owner: &str,
+        restricted: bool,
+    ) -> Result<Self, StatusCode> {
+        let tunnel = request.extensions().get::<codec::Tunnel>().is_some();
+        let compressed_reply = request
+            .headers_mut()
+            .remove(codec::RESPONSE)
+            .is_some_and(|v| v == "zstd");
+        let revision = request
+            .extensions()
+            .get::<Arc<RemoteState>>()
+            .and_then(|remote| {
+                remote
+                    .revision(if restricted { owner } else { "" })
+                    .parse()
+                    .ok()
+            });
+        let device = owner.to_owned();
+        let snapshot = codec::decode(
+            request,
+            owner,
+            super::request_body::MAX_REQUEST_BYTES,
+            move |scope, id| devices::history::get(&device, scope, id),
+        )
+        .await?;
+        if request.uri().path().ends_with("/responses") {
+            // An oversized body is still bound to this grant. It must not
+            // fall through to native account-wide response ID resolution.
+            let anchor = snapshot
+                .as_ref()
+                .map(|snapshot| super::continuation::Anchor {
+                    owner: owner.to_owned(),
+                    scope: snapshot.scope.clone(),
+                    request_id: String::from_utf8_lossy(snapshot.id.as_bytes()).into_owned(),
+                });
+            request.extensions_mut().insert(anchor);
+        }
+        Ok(Self {
+            owner: owner.to_owned(),
+            snapshot,
+            tunnel,
+            compressed_reply,
+            stamp: codec::Stamp {
+                revision,
+                ..Default::default()
+            },
+        })
+    }
+
+    async fn finish(mut self, mut response: Response) -> Response {
+        if response.status().is_success()
+            && let Some(snapshot) = self.snapshot
+        {
+            let owner = self.owner;
+            let result = tokio::task::spawn_blocking(move || {
+                devices::history::put(
+                    &owner,
+                    &snapshot.scope,
+                    snapshot.id.to_str()?,
+                    &snapshot.bytes,
+                )?;
+                Ok::<_, anyhow::Error>(snapshot.id)
+            })
+            .await;
+            match result {
+                Ok(Ok(id)) => self.stamp.ack = Some(id),
+                Ok(Err(error)) => tracing::warn!(%error, "sharing history not acknowledged"),
+                Err(error) => tracing::error!(%error, "sharing history writer stopped"),
+            }
+        }
+        response.extensions_mut().insert(self.stamp);
+        if self.tunnel {
+            response
+        } else if self.compressed_reply && response.status().is_success() {
+            codec::wrap(response, true)
+        } else {
+            codec::stamp(response)
+        }
+    }
+}
+
+fn history_error(request: &Request, status: StatusCode) -> Response {
+    let mut response = status.into_response();
+    if status == StatusCode::PRECONDITION_REQUIRED {
+        response.extensions_mut().insert(codec::Stamp {
+            missed: true,
+            ..Default::default()
+        });
+        if request.extensions().get::<codec::Tunnel>().is_none() {
+            return codec::stamp(response);
+        }
+    }
+    response
+}
 pub(super) fn routes(read: QuotaReader, state: &AppState) -> Router<AppState> {
     let devices = Router::new()
         .route("/v1/models", get(models))
@@ -231,6 +313,29 @@ pub(super) async fn authorize(
         if !bearer_token(request.headers())
             .is_some_and(|key| key.starts_with(crate::gateway_access::SCOPED_KEY_PREFIX))
         {
+            // Only a recognized saved key gets storage. In particular,
+            // anonymous LAN and managed local clients never share a ledger.
+            if request.method() == axum::http::Method::POST
+                && matches!(
+                    request.uri().path(),
+                    "/v1/responses"
+                        | "/v1/responses/compact"
+                        | "/v1/messages"
+                        | "/v1/chat/completions"
+                )
+                && let Some(key) = bearer_token(request.headers())
+                && state.config.gateway_key_identity(key).is_some()
+            {
+                let key = key.to_owned();
+                let owner = tokio::task::spawn_blocking(move || devices::history::key_owner(&key))
+                    .await
+                    .map_err(anyhow::Error::from)??;
+                let history = match PendingHistory::prepare(&mut request, &owner, false).await {
+                    Ok(history) => history,
+                    Err(status) => return Ok(history_error(&request, status)),
+                };
+                return Ok(history.finish(next.run(request).await).await);
+            }
             return Ok(next.run(request).await);
         }
         let path = request.uri().path();
@@ -288,19 +393,11 @@ pub(super) async fn authorize(
         access = refresh_budgets(&state.config, read, access).await?;
     }
     let device = access.id.clone();
-    let stamp = match tunnel_metadata(&mut request, &device, !access.limits.unrestricted()).await {
-        Ok(stamp) => stamp,
-        Err(status) => {
-            let mut response = status.into_response();
-            if status == StatusCode::PRECONDITION_REQUIRED {
-                response.extensions_mut().insert(codec::Stamp {
-                    missed: true,
-                    ..Default::default()
-                });
-            }
-            return Ok(response);
-        }
-    };
+    let history =
+        match PendingHistory::prepare(&mut request, &device, !access.limits.unrestricted()).await {
+            Ok(history) => history,
+            Err(status) => return Ok(history_error(&request, status)),
+        };
     if !access.limits.unrestricted() {
         request.extensions_mut().insert(Arc::new(access));
     }
@@ -353,10 +450,7 @@ pub(super) async fn authorize(
         id: device,
         usage_agent,
     });
-    let mut response = next.run(request).await;
-    if let Some(stamp) = stamp {
-        response.extensions_mut().insert(stamp);
-    }
+    let mut response = history.finish(next.run(request).await).await;
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         axum::http::HeaderValue::from_static("no-store"),
