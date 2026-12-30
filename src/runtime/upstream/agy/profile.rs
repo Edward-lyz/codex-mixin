@@ -7,6 +7,7 @@
 //! names the file that could not be prepared.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::Context;
 use serde_json::{Value, json};
@@ -163,10 +164,13 @@ impl Profile {
     }
 
     /// Point the CLI at the gateway's tool bridge for the next start.
-    pub fn set_mcp_server(&self, url: &str) -> anyhow::Result<()> {
+    pub fn set_mcp_server(&self, url: &str, timeout: Duration) -> anyhow::Result<()> {
         let config = self.home.join(".gemini").join("config");
         ensure_dir(&config)?;
-        let body = json!({"mcpServers": {MCP_SERVER: {"url": url}}});
+        let body = json!({"mcpServers": {MCP_SERVER: {
+            "url": url,
+            "timeoutSeconds": timeout.as_secs(),
+        }}});
         crate::platform::write_owner_only(
             &config.join("mcp_config.json"),
             body.to_string().as_bytes(),

@@ -130,13 +130,23 @@ impl UpstreamAccess {
         // token cannot reach a process started with the previous one, so
         // rebuild the session rather than let its token lapse mid-turn.
         let reused = reused.filter(|session| session.started_with_login_expiry(login_expiry));
-        let (mut session, plan) = match reused.and_then(|session| {
+        let planned = reused.and_then(|session| {
             let plan = sessions::plan(&session, &normalized.pieces, fingerprint);
             plan.map(|plan| (session, plan))
-        }) {
-            Some((session, plan)) => (session, Some(plan)),
+        });
+        // A failed MCP delivery has already reserved this send. Rebuild from
+        // the client's completed history without charging or running tools twice.
+        let (resumed, charge_on_start) = match planned {
+            Some((session, plan)) => {
+                self.charge_send().await?;
+                (sessions::continue_session(session, plan).await?, None)
+            }
+            None => (None, Some(self)),
+        };
+        let mut session = match resumed {
+            Some(session) => session,
             None => {
-                let session = sessions::spawn(
+                sessions::spawn(
                     &bridge,
                     provider,
                     &program,
@@ -147,17 +157,12 @@ impl UpstreamAccess {
                     effort_arg,
                     fingerprint,
                     &self.agy,
-                    self,
+                    charge_on_start,
                 )
-                .await?;
-                (session, None)
+                .await?
             }
         };
         session.accept(&normalized.pieces);
-        if plan.is_some() {
-            self.charge_send().await?;
-        }
-        sessions::continue_session(&mut session, plan).await?;
         let tools = normalized.tools;
         let (sender, receiver) = tokio::sync::mpsc::channel(sessions::EVENT_QUEUE);
         let sessions = self.agy.clone();

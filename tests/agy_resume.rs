@@ -111,7 +111,8 @@ def mcp_call(name, arguments):
     url = config["mcpServers"]["devtools"]["url"]
     body = json.dumps({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":name,"arguments":arguments}}).encode()
     req = urllib.request.Request(url, data=body, headers={"Content-Type":"application/json"})
-    with urllib.request.urlopen(req, timeout=120) as response:
+    # Exercise a real disconnected MCP request without waiting three minutes.
+    with urllib.request.urlopen(req, timeout=1 if expire_mcp else 120) as response:
         return json.loads(response.read())
 
 def insert(idx, payload, meta=None):
@@ -143,6 +144,7 @@ def write_planner(idx, text, calls, done):
     conn.close()
 
 tool_alias = os.environ.get("TEST_AGY_TOOL", "")
+expire_mcp = os.environ.get("TEST_AGY_EXPIRE_MCP") == "1"
 reply = os.environ.get("TEST_AGY_REPLY", "AGY_RESUME_OK")
 stream = os.environ.get("TEST_AGY_STREAM", "") == "1"
 dispatch = os.environ.get("TEST_AGY_DISPATCH", "") == "1"
@@ -192,6 +194,12 @@ def handle(text):
         write_planner(idx, reply, [], True)
     elif tool_alias and not tool_used:
         tool_used = True
+        if expire_mcp and idx > 1:
+            # A new CLI can continue only from the tool result in the rebuilt store.
+            with sqlite3.connect(db) as conn:
+                count = conn.execute("SELECT count(*) FROM steps WHERE step_type=132 AND instr(step_payload, ?)", (b"LATE-OUTPUT",)).fetchone()[0]
+            write_planner(idx, reply if count == 1 else "MISSING-RESULT", [], True)
+            return
         cid = "call_1630237294443984225"
         wire = "mcp_devtools_" + tool_alias
         model_args = {"text": "hello", "toolSummary": "Echo text"}
@@ -208,6 +216,10 @@ def handle(text):
         except Exception as error:
             output = "MCP-ERROR " + str(error)
             log({"event":"tool_error","pid":os.getpid(),"error":str(error)})
+            if expire_mcp and isinstance(error, TimeoutError):
+                write_planner(idx, "STALE-RESPONSE", [], True)
+                log({"event":"mcp_expired"})
+                return
         payload, meta = tool_payload(cid, wire, model_args, output)
         insert(idx, payload, meta)
         idx += 1
@@ -2071,6 +2083,15 @@ async fn agy_wait_result_with_agent_message_keeps_the_session() {
     )
     .await;
     assert!(status.is_success(), "{status}: {body}");
+    // The native CLI defaults to 180 s. A client waiting on another agent
+    // must be able to return a result throughout the 20-minute reuse window.
+    let config: Value = serde_json::from_slice(
+        &std::fs::read(root.join("home/.agy-profiles/agy/.gemini/config/mcp_config.json"))
+            .expect("AGY MCP configuration"),
+    )
+    .unwrap();
+    let timeout = config["mcpServers"]["devtools"]["timeoutSeconds"].as_u64();
+    assert!(timeout.is_some_and(|secs| secs > 20 * 60), "{timeout:?}");
     let call_id = body
         .split("\"call_id\":\"")
         .nth(1)
@@ -2111,6 +2132,60 @@ async fn agy_wait_result_with_agent_message_keeps_the_session() {
     let output = result["output"].as_str().unwrap_or_default();
     assert!(output.contains("TOOL-OUTPUT"), "{output}");
     assert!(output.contains("SUBAGENT-APPROVED"), "{output}");
+}
+
+#[tokio::test]
+async fn agy_expired_mcp_call_recovers_the_real_tool_result() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let bin = install_fake_cli(root);
+    let _config = write_config(root);
+    let log = root.join("agy.log");
+    let (_gateway, address) = start_gateway(
+        root,
+        &bin,
+        &log,
+        &[("TEST_AGY_TOOL", "echo"), ("TEST_AGY_EXPIRE_MCP", "1")],
+    )
+    .await;
+    let thread = Some("agy-expired-mcp");
+    let mut request = json!({
+        "model": format!("{MODEL}-agy"),
+        "stream": true,
+        "tools": [{
+            "type": "function", "name": "echo",
+            "parameters": {"type": "object", "properties": {"text": {"type": "string"}}}
+        }],
+        "input": [user("use echo")],
+    });
+    let (status, body) = post_turn(address, thread, request.clone()).await;
+    assert!(status.is_success(), "{status}: {body}");
+    let call_id = body
+        .split("\"call_id\":\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("the function call id");
+    // Wait for the CLI to advance on its own before returning the result.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while count_events(&log_events(&log), "mcp_expired") == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the CLI did not close its pending MCP request");
+    request["input"] = json!([
+        user("use echo"),
+        {"type":"function_call","call_id":call_id,"name":"echo","arguments":"{\"text\":\"hello\"}"},
+        {"type":"function_call_output","call_id":call_id,"output":"LATE-OUTPUT"},
+    ]);
+    let (status, body) = post_turn(address, thread, request).await;
+    assert!(status.is_success(), "{status}: {body}");
+    assert!(body.contains("AGY_RESUME_OK"), "{body}");
+    assert!(!body.contains("STALE-RESPONSE"), "{body}");
+    assert!(!body.contains("function_call"), "{body}");
+    let events = log_events(&log);
+    assert_eq!(count_events(&events, "spawn"), 2, "{events:?}");
+    assert_eq!(count_events(&events, "mcp_expired"), 1, "{events:?}");
 }
 
 fn enable_cache_warmup(config_path: &Path) {

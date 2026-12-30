@@ -90,9 +90,23 @@ impl LiveTools {
         self.desk.pending()
     }
 
-    /// Hand the client's results to the waiting MCP calls.
-    pub(super) fn deliver(&self, results: Vec<(String, Value)>) {
-        self.desk.deliver(results);
+    /// A closed receiver means the CLI may have continued without this batch.
+    pub(super) fn deliver(&self, results: Vec<(String, Value)>) -> bool {
+        // Avoid releasing siblings to a process we already know is stale.
+        // The send itself still checks for cancellation during delivery.
+        if results.len() > 1
+            && self
+                .desk
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .waiters
+                .values()
+                .any(oneshot::Sender::is_closed)
+        {
+            return false;
+        }
+        self.desk.deliver(results)
     }
 }
 
@@ -439,19 +453,22 @@ impl ToolDesk {
             .clone()
     }
 
-    fn deliver(&self, results: Vec<(String, Value)>) {
+    fn deliver(&self, results: Vec<(String, Value)>) -> bool {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut delivered = true;
         for (id, result) in results {
             state.pending.retain(|pending| pending != &id);
             match state.waiters.remove(&id) {
                 Some(waiter) => {
-                    let _ = waiter.send(result);
+                    delivered &= waiter.send(result).is_ok();
                 }
                 None => {
+                    // The client can finish before the CLI posts tools/call.
                     state.results.insert(id, result);
                 }
             }
         }
+        delivered
     }
 
     /// Resolve which tool_use block an MCP call executes and wait for its
