@@ -835,15 +835,16 @@ async fn stream_openai_responses(
     } else {
         (None, request_body, None)
     };
-    let session_keys = (
-        routing.map(|route| route.hash_key.as_str()),
-        routing.map(|route| route.context_hash_key.as_str()),
-    );
+    let metadata = crate::upstream::ProviderRequestMetadata {
+        hash_key: routing.map(|route| route.hash_key.as_str()),
+        context_key: routing.map(|route| route.context_hash_key.as_str()),
+        user_agent: headers.get(axum::http::header::USER_AGENT),
+    };
     // Custom endpoints may support cache keys without accepting new fields.
     // Scope an existing key on the wire only, including bridged search requests.
     let saved_cache_key = if official_native.is_none()
         && headers.contains_key(crate::gateway_access::DEVICE_HEADER)
-        && let Some(key) = session_keys.0
+        && let Some(key) = metadata.hash_key
         && let Some(field) = wire_body.get_mut("prompt_cache_key")
         && field.is_string()
     {
@@ -857,7 +858,7 @@ async fn stream_openai_responses(
             provider,
             ProviderProtocol::OpenAiResponses,
             upstream_model_id,
-            session_keys,
+            metadata,
             official_native.as_ref().or(managed_native.as_ref()),
             wire_body,
         )
@@ -906,7 +907,7 @@ async fn stream_openai_responses(
                     provider,
                     ProviderProtocol::OpenAiResponses,
                     upstream_model_id,
-                    session_keys,
+                    metadata,
                     official_native.as_ref().or(managed_native.as_ref()),
                     retry_body,
                 )

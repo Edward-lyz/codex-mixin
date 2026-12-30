@@ -137,6 +137,7 @@ async fn forward(
         "authorization",
         "content-type",
         "accept",
+        header::USER_AGENT.as_str(),
         "if-none-match",
         "content-encoding",
         "accept-encoding",

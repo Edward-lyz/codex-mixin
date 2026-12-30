@@ -17,7 +17,7 @@ use futures_util::stream::BoxStream;
 use serde_json::Value;
 use tokio::sync::OwnedSemaphorePermit;
 
-use super::UpstreamAccess;
+use super::{ProviderRequestMetadata, UpstreamAccess};
 use crate::error::GatewayError;
 use crate::provider::{ProviderRuntime, agy, auth};
 pub(crate) use sessions::AgySessions;
@@ -239,12 +239,16 @@ impl UpstreamAccess {
         let native = self
             .gemini_http_headers(provider, upstream_model_id, &mut payload, None)
             .await?;
+        let metadata = ProviderRequestMetadata {
+            hash_key,
+            ..Default::default()
+        };
         let (mut upstream, mut payload) = self
             .send_provider_json_retaining(
                 provider,
                 crate::provider::ProviderProtocol::GoogleGemini,
                 upstream_model_id,
-                (hash_key, None),
+                metadata,
                 native.as_ref(),
                 payload,
             )
@@ -265,7 +269,7 @@ impl UpstreamAccess {
                     provider,
                     crate::provider::ProviderProtocol::GoogleGemini,
                     upstream_model_id,
-                    (hash_key, None),
+                    metadata,
                     refreshed_headers.as_ref(),
                     payload,
                 )

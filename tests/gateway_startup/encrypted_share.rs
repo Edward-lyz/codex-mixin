@@ -395,6 +395,7 @@ async fn live_catalog_and_batched_stream() {
     );
     let mut reply = http
         .post(format!("{url}/responses"))
+        .header(header::USER_AGENT, "codex_cli_rs/1.0")
         .json(&json!({"model":"first-fixture-source","input":"hello","stream":true}))
         .send()
         .await
@@ -429,6 +430,14 @@ async fn live_catalog_and_batched_stream() {
         "expected batching, saw {count} encrypted messages"
     );
     verify_events(&text);
+    let usage = cmd(host.path())
+        .args(["usage", "--turns", "--json"])
+        .output()
+        .await
+        .unwrap();
+    assert!(usage.status.success());
+    let turns: Vec<Value> = serde_json::from_slice(&usage.stdout).unwrap();
+    assert_eq!(turns[0]["client"], "Codex");
     history_turns(&http, &url, &frames).await;
     // Live host changes must reach an idle receiver well before its former
     // five-minute check, without a manual refresh or another model invocation.
