@@ -126,7 +126,6 @@ CREATE TABLE IF NOT EXISTS responses (
     expired_at INTEGER,
     history_len INTEGER,
     history_tip TEXT,
-    legacy_grant TEXT,
     PRIMARY KEY (session_key, response_id)
 );
 CREATE INDEX IF NOT EXISTS responses_by_id ON responses (response_id);
@@ -432,7 +431,6 @@ impl Store {
             ("responses", "expired_at", "expired_at INTEGER"),
             ("responses", "history_len", "history_len INTEGER"),
             ("responses", "history_tip", "history_tip TEXT"),
-            ("responses", "legacy_grant", "legacy_grant TEXT"),
             (
                 "messages",
                 "body_codec",
@@ -1044,57 +1042,6 @@ impl Store {
             .context("context session disappeared")
     }
 
-    /// Old gateway archives identified a session but not an individual API
-    /// key. Freeze the upgrade decision once, including ambiguous installs.
-    /// New replies and replacements must never become eligible on restart.
-    pub(super) fn bind_legacy_gateway(&mut self, grant: Option<(&str, i64)>) -> Result<()> {
-        let tx = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if tx.execute(
-            "INSERT OR IGNORE INTO maintenance(name,at) VALUES ('gateway-grant-cutover',?1)",
-            [unix_now()],
-        )? == 1
-            && let Some((owner, since)) = grant
-        {
-            let prefix = format!("gateway{}", super::types::SESSION_SEPARATOR);
-            tx.execute(
-                "UPDATE responses SET legacy_grant=?1
-                 WHERE legacy_grant IS NULL AND created_at>=?2 AND expired_at IS NULL
-                   AND substr(session_key,1,length(?3))=?3
-                   AND session_key IN (SELECT session_key FROM messages
-                       GROUP BY session_key HAVING MIN(created_at)>=?2)",
-                params![owner, since, prefix],
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
-    pub(super) fn legacy_input(&self, grant: &str, session: &str, id: &str) -> Result<Vec<Value>> {
-        // Keep the owner, anchor and contents on a single SQLite read snapshot.
-        let tx = self.connection.unchecked_transaction()?;
-        let authorized: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM responses WHERE session_key=?1 AND response_id=?2
-               AND legacy_grant=?3 AND expired_at IS NULL)",
-            params![session, id, grant],
-            |row| row.get(0),
-        )?;
-        anyhow::ensure!(
-            authorized && self.response_owner(id)?.as_deref() == Some(session),
-            "unverified legacy response"
-        );
-        let Some((output, Some(len), tip)) = self.response_anchor(session, id)? else {
-            bail!("missing legacy response anchor")
-        };
-        self.validate_history_anchor(session, len, tip.as_deref())?;
-        let mut input = self.history_items_until(session, len)?;
-        anyhow::ensure!(input.len() == len, "incomplete legacy response prefix");
-        input.extend(output);
-        tx.commit()?;
-        Ok(input)
-    }
-
     /// Records the client-visible output of a completed response so a later
     /// chained request can rebuild its full input from the archive.
     pub fn record_response(
@@ -1111,10 +1058,9 @@ impl Store {
         self.connection
             .execute(
                 "INSERT INTO responses (session_key, response_id, revision, output_json, created_at, history_len, history_tip,
-                     body_codec, body_bytes, body_checksum, legacy_grant)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, '')
+                     body_codec, body_bytes, body_checksum)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
                  ON CONFLICT(session_key, response_id) DO UPDATE SET
-                   legacy_grant = '',
                    revision = excluded.revision,
                    output_json = excluded.output_json,
                    body_codec = excluded.body_codec,
@@ -1570,10 +1516,6 @@ impl Store {
 
     /// Returns the archived originals in conversation order.
     pub fn history_items(&self, key: &str) -> Result<Vec<Value>> {
-        self.history_items_until(key, usize::MAX)
-    }
-
-    fn history_items_until(&self, key: &str, limit: usize) -> Result<Vec<Value>> {
         // Walk the history primary key in order and decode each joined body
         // before stepping the cursor, without keeping a second list of refs.
         let mut statement = self
@@ -1590,9 +1532,7 @@ impl Store {
             .query([key])
             .context("query context history for replay")?;
         let mut items = Vec::new();
-        while items.len() < limit
-            && let Some(row) = rows.next().context("read context history for replay")?
-        {
+        while let Some(row) = rows.next().context("read context history for replay")? {
             // Reject a broken reference before decoding the nullable join columns.
             if row.get::<_, bool>(6)? {
                 let reference: String = row.get(5)?;

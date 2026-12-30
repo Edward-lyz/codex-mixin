@@ -52,47 +52,6 @@ pub(crate) fn key_owner(actual: &str) -> anyhow::Result<String> {
     let root = hmac::Key::new(hmac::HMAC_SHA256, &load_or_create_config_key(&config)?);
     Ok(owner_tag(&root, actual))
 }
-
-/// Legacy Context only identified the gateway. A sole key *today* is
-/// insufficient: another key may have been revoked before the upgrade.
-/// Read the credential and the timestamp of the same atomically published
-/// config under the lock. Any intervening rewrite invalidates older sessions.
-pub(crate) fn legacy_key(archive: &Path) -> anyhow::Result<Option<(String, i64)>> {
-    let path = stored_config_path();
-    let _lock = lock_stored_config(&path, LockPurpose::Write)?;
-    let Some(config) = load_stored_config_from_path_unlocked(&path)? else {
-        return Ok(None);
-    };
-    let (key, created) = match (
-        config.gateway_api_key.as_deref(),
-        config.gateway_api_keys.as_slice(),
-    ) {
-        (Some(key), []) => (key, None),
-        (None, [key]) if key.created_at.is_empty() => (key.key.as_str(), None),
-        (None, [key]) => {
-            let Ok(start) = chrono::DateTime::parse_from_rfc3339(&key.created_at) else {
-                return Ok(None);
-            };
-            (key.key.as_str(), Some(start.timestamp()))
-        }
-        _ => return Ok(None),
-    };
-    let Ok(saved) = fs::metadata(&path)?.modified() else {
-        return Ok(None);
-    };
-    // Context stores whole seconds. The same second is unambiguous only
-    // when the database itself was first created after this configuration.
-    let before_archive = fs::metadata(archive)?
-        .created()
-        .is_ok_and(|birth| saved < birth);
-    let since = chrono::DateTime::<Utc>::from(saved).timestamp() + i64::from(!before_archive);
-    let root = hmac::Key::new(hmac::HMAC_SHA256, &load_or_create_config_key(&path)?);
-    Ok(Some((
-        owner_tag(&root, key),
-        created.map_or(since, |at| at.max(since)),
-    )))
-}
-
 fn is_owner(owner: &str) -> bool {
     if let Some(key) = owner.strip_prefix(KEY_PREFIX) {
         return URL_SAFE_NO_PAD

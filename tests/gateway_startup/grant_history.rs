@@ -191,7 +191,7 @@ async fn stream_turn(
 }
 
 #[tokio::test]
-async fn installed_cli_upgrades_legacy_context_once_for_the_original_key() {
+async fn installed_cli_upgrades_legacy_context_with_one_full_resend() {
     exercise_context_upgrade(false).await;
 }
 
@@ -289,43 +289,35 @@ fn upgrade_request(n: usize) -> Value {
 
 async fn seed_pre_grant_archive(root: &Path, owner: &str, client: &reqwest::Client) {
     // For a cross-version run point this at the CLI built from pre-grant main.
-    // With only one binary, retain the same real archive in its earlier schema.
+    // Single-binary CI retains Context but removes the fixture's new ledger.
     let old = std::env::var_os("MIXIN_TEST_PRE_GRANT_CLI");
     let command = old.as_ref().map_or_else(
         || common::tokio_cli(root),
         |binary| common::tokio_cli_from(root, binary),
     );
     let (mut previous, base) = launch(root, command).await;
-    // Older filesystems lack birth timestamps. Keep the first Context
-    // message strictly after the whole second when the bind was saved.
-    tokio::time::sleep(Duration::from_secs(1)).await;
     for n in 1..=2 {
         let result = http_turn(client, &base, owner, THREAD, &upgrade_request(n))
             .send()
             .await
             .unwrap();
-        assert_eq!(
-            result.status(),
-            StatusCode::OK,
-            "old turn {n}: {}",
-            result.text().await.unwrap()
-        );
-        assert!(
-            result
-                .text()
-                .await
-                .unwrap()
-                .contains(&format!("resp_upgrade_{n}"))
-        );
+        let status = result.status();
+        let text = result.text().await.unwrap();
+        assert_eq!(status, StatusCode::OK, "old turn {n}: {text}");
+        assert!(text.contains(&format!("resp_upgrade_{n}")));
     }
     previous.0.kill().await.unwrap();
-    if old.is_none() {
-        let db = Connection::open(root.join("context.db")).unwrap();
-        db.execute_batch(
-            "ALTER TABLE responses DROP COLUMN legacy_grant;
-            DELETE FROM maintenance WHERE name='gateway-grant-cutover';",
+    let db = Connection::open_with_flags(root.join("context.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .unwrap();
+    let stored: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM responses WHERE response_id='resp_upgrade_2'",
+            [],
+            |row| row.get(0),
         )
         .unwrap();
+    assert_eq!(stored, 1);
+    if old.is_none() {
         fs::remove_dir_all(root.join("config.json").with_added_extension("history")).unwrap();
     }
 }
@@ -333,6 +325,7 @@ async fn seed_pre_grant_archive(root: &Path, owner: &str, client: &reqwest::Clie
 async fn check_upgraded_gateway(root: &Path, owner: &str, client: reqwest::Client) {
     let (mut upgraded, base) = start_gateway(root).await;
     for (thread, id) in [
+        (THREAD, "resp_upgrade_2"),
         ("another-thread", "resp_upgrade_2"),
         (THREAD, "resp_unknown"),
     ] {
@@ -343,18 +336,33 @@ async fn check_upgraded_gateway(root: &Path, owner: &str, client: reqwest::Clien
             .await
             .unwrap();
         assert_eq!(denied.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            denied
+                .text()
+                .await
+                .unwrap()
+                .contains("Resend the full input without previous_response_id")
+        );
     }
-    let result = http_turn(&client, &base, owner, THREAD, &upgrade_request(3))
+    // The original client owns the prefix. Replay it once without the
+    // unbound ID, then resume using only the new grant's completed result.
+    let mut full = upgrade_request(1);
+    let input = full["input"].as_array_mut().unwrap();
+    for n in 1..=2 {
+        input.push(
+            json!({"type":"message","id":format!("msg_upgrade_{n}"),"role":"assistant",
+            "status":"completed","content":[{"type":"output_text","text":format!("reply-{n}")}]}),
+        );
+        input.push(upgrade_request(n + 1)["input"][0].take());
+    }
+    let result = http_turn(&client, &base, owner, THREAD, &full)
         .send()
         .await
         .unwrap();
-    assert_eq!(
-        result.status(),
-        StatusCode::OK,
-        "upgrade: {}",
-        result.text().await.unwrap()
-    );
-    assert!(result.text().await.unwrap().contains("resp_upgrade_3"));
+    let status = result.status();
+    let text = result.text().await.unwrap();
+    assert_eq!(status, StatusCode::OK, "upgrade: {text}");
+    assert!(text.contains("resp_upgrade_3"));
     upgraded.0.kill().await.unwrap();
     let other = keys(root, &["create", "--name", "new"]).await;
     let (_reopened, base) = start_gateway(root).await;
@@ -378,6 +386,7 @@ async fn check_upgraded_gateway(root: &Path, owner: &str, client: reqwest::Clien
     assert_eq!(result.status(), StatusCode::OK);
     assert!(result.text().await.unwrap().contains("resp_upgrade_4"));
 }
+
 #[tokio::test]
 async fn gateway_response_history_resumes_across_http_and_websocket() {
     const EMPTY_OUTPUT: &str = "finish without output";
