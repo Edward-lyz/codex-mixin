@@ -5,7 +5,7 @@ use super::*;
 use crate::cli::runtime::runtime_metadata_path;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{Read, Write as _};
+use std::io::{Read, Seek as _, SeekFrom, Write as _};
 
 fn lease_path(pid: u32) -> PathBuf {
     codex_mixin::config::stored_config_path().with_added_extension(format!("admission-{pid}"))
@@ -21,6 +21,7 @@ impl PublishedLease {
         let mut tmp =
             tempfile::NamedTempFile::new_in(path.parent().context("admission directory")?)?;
         let nonce = uuid::Uuid::new_v4().to_string();
+        tmp.write_all(b"+")?;
         tmp.write_all(nonce.as_bytes())?;
         tmp.persist(&path)?;
         Ok(Self { path, nonce })
@@ -52,7 +53,46 @@ fn acquire(runtime: &RuntimeMetadata) -> anyhow::Result<Option<File>> {
     Read::by_ref(&mut file)
         .take(64)
         .read_to_string(&mut observed)?;
-    Ok((observed == *nonce).then_some(file))
+    Ok((observed.strip_prefix('+') == Some(nonce.as_str())).then_some(file))
+}
+
+// The server reads its own generation receipt. No external "stop this global
+// service" command survives its coordinator or can hit a later PID/job.
+fn retired(runtime: &RuntimeMetadata) -> bool {
+    runtime.update_nonce.as_ref().is_some_and(|nonce| {
+        fs::read_to_string(lease_path(runtime.pid))
+            .ok()
+            .is_some_and(|state| state.strip_prefix('!') == Some(nonce.as_str()))
+    })
+}
+
+pub(super) async fn wait_for_retirement(runtime: &RuntimeMetadata) {
+    if runtime.update_nonce.is_none() {
+        return std::future::pending().await;
+    }
+    loop {
+        tokio::time::sleep(RUNTIME_CONFIG_WATCH_INTERVAL).await;
+        if retired(runtime) {
+            return;
+        }
+    }
+}
+
+const RECOVERY: &str = "CODEX_MIXIN_INTERNAL_UPDATE_RECOVERY";
+fn standby() -> anyhow::Result<()> {
+    if std::env::var_os(RECOVERY).is_none() {
+        // A fixed sibling can finish the recorded transaction even if the GUI
+        // and its initial command both exit. It never initiates an update.
+        let mut cmd = std::process::Command::new(std::env::current_exe()?);
+        cmd.args(["--no-tui", "service", "ensure", "--if-idle", "--json"])
+            .env(RECOVERY, "1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        codex_mixin::platform::prepare_daemon_command(&mut cmd)?;
+        cmd.spawn()?;
+    }
+    Ok(())
 }
 
 fn intent_file() -> PathBuf {
@@ -95,6 +135,8 @@ struct Intent {
     config: PathBuf,
     version: String,
     owner: String,
+    pid: u32,
+    started_at: u64,
     backend: Backend,
 }
 impl Intent {
@@ -109,6 +151,45 @@ impl Intent {
         codex_mixin::platform::write_atomic_if_changed(&intent_file(), &serde_json::to_vec(self)?)?;
         Ok(())
     }
+    async fn finish(
+        self,
+        command: &ServiceCommandLine,
+        config: &GatewayConfig,
+    ) -> anyhow::Result<()> {
+        // Allow the old listener one watcher tick and its full, bounded HTTP
+        // drain (idle connections may still be open after all turns finished).
+        let timeout = tokio::time::Instant::now() + Duration::from_secs(15);
+        while tokio::time::Instant::now() < timeout {
+            let current = gateway_snapshot(config).await?;
+            if let Some(r) = &current.records.runtime
+                && (r.pid != self.pid
+                    || r.started_at != self.started_at
+                    || r.update_nonce.as_ref() != Some(&self.owner))
+            {
+                // A new owner is never an upgrade or cleanup target.
+                return cancel();
+            }
+            if !current.process_alive() && !current.healthy() {
+                let pid = self.pid;
+                let born = self.started_at;
+                let nonce = self.owner.clone();
+                if blocking(move || crate::cli::runtime::vacated_update(pid, born, &nonce)).await? {
+                    let vacant = gateway_snapshot(config).await?;
+                    if !vacant.process_alive()
+                        && !vacant.healthy()
+                        && vacant.records.runtime.is_none()
+                        && vacant.records.daemon.is_none()
+                    {
+                        return self.start(command, config).await;
+                    }
+                    return cancel();
+                }
+            }
+            tokio::time::sleep(GATEWAY_STOP_DELAY).await;
+        }
+        anyhow::bail!("waiting for the retiring gateway; the update will retry")
+    }
+
     async fn start(
         self,
         command: &ServiceCommandLine,
@@ -137,23 +218,23 @@ pub(super) async fn run() -> anyhow::Result<()> {
     let command = ServiceCommandLine::current()?;
     let snap = gateway_snapshot(&config).await?;
     let target = env!("CARGO_PKG_VERSION");
-    if let Some(intent) = Intent::read()? {
+    let pending = Intent::read()?;
+    if pending.is_none() && std::env::var_os(RECOVERY).is_some() {
+        return Ok(());
+    }
+    if let Some(intent) = pending {
         if intent.config != command.config_path || intent.version != target {
             cancel()?;
-        } else if !snap.process_alive()
-            && !snap.healthy()
-            && snap.records.runtime.is_none()
-            && snap.records.daemon.is_none()
+            return Ok(());
+        }
+        if !snap.process_alive()
+            || snap
+                .records
+                .runtime
+                .as_ref()
+                .is_none_or(|r| r.update_nonce.as_ref() != Some(&intent.owner) || retired(r))
         {
-            return intent.start(&command, &config).await;
-        } else if snap
-            .records
-            .runtime
-            .as_ref()
-            .and_then(|r| r.update_nonce.as_ref())
-            != Some(&intent.owner)
-        {
-            cancel()?;
+            return intent.finish(&command, &config).await;
         }
     }
     let Some(runtime) = snap.records.runtime.as_ref() else {
@@ -195,7 +276,7 @@ pub(super) async fn run() -> anyhow::Result<()> {
     } else {
         return Ok(());
     };
-    let Some(_admission) = acquire(runtime)? else {
+    let Some(mut admission) = acquire(runtime)? else {
         return Ok(());
     };
     snap.records.ensure_current()?;
@@ -203,21 +284,15 @@ pub(super) async fn run() -> anyhow::Result<()> {
         config: command.config_path.clone(),
         version: target.into(),
         owner,
+        pid: runtime.pid,
+        started_at: runtime.started_at,
         backend,
     };
     intent.write()?;
-    match intent.backend {
-        Backend::Daemon { .. } => {
-            blocking(move || daemon::stop_update_owner(&snap.records)).await?
-        }
-        Backend::Startup => {
-            blocking(move || {
-                snap.records.ensure_current()?;
-                stop_startup_service()
-            })
-            .await?;
-            wait_for_gateway_stopped().await?;
-        }
-    }
-    intent.start(&command, &config).await
+    standby()?;
+    admission.seek(SeekFrom::Start(0))?;
+    admission.write_all(b"!")?;
+    admission.sync_data()?;
+    drop(admission);
+    intent.finish(&command, &config).await
 }

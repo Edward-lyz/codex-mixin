@@ -324,6 +324,35 @@ impl Drop for RuntimeMetadataGuard {
     }
 }
 
+/// A forced exit can leave records. Under both lifetime locks, remove only
+/// the generation this update retired; PID reuse alone is not authorization.
+pub(super) fn vacated_update(pid: u32, born: u64, nonce: &str) -> anyhow::Result<bool> {
+    let Some(_locks) = try_lock_records()? else {
+        return Ok(false);
+    };
+    let current = read_records()?;
+    if current.runtime.as_ref().is_some_and(|r| {
+        r.pid != pid || r.started_at != born || r.update_nonce.as_deref() != Some(nonce)
+    }) || current
+        .daemon
+        .as_ref()
+        .is_some_and(|d| d.pid != pid || d.started_at != born)
+    {
+        return Ok(false);
+    }
+    if current.daemon.is_none() && current.runtime.is_none() {
+        return Ok(
+            codex_mixin::platform::supports_listener_retirement_before_process_exit()
+                || !pid_is_running(pid)?,
+        );
+    }
+    if pid_is_running(pid)? {
+        return Ok(false);
+    }
+    remove_records(|id| Ok(id == pid))?;
+    Ok(true)
+}
+
 /// A stop or repair can resume after another gateway has taken over. Acquire
 /// the same locks as a listener and re-read both records before removing any.
 pub(super) fn clean_stale_gateway_metadata(

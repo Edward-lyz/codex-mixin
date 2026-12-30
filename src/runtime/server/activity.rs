@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::io::{Read as _, Seek as _, SeekFrom};
 use std::sync::Weak;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -88,13 +89,38 @@ impl RequestActivity {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.active == 0
             && let Some(file) = &self.admission
-            && file.try_lock_shared().is_err()
         {
-            return None;
+            if file.try_lock_shared().is_err() {
+                return None;
+            }
+            if Self::flag(file) != Some(b'+') {
+                let _ = file.unlock();
+                return None;
+            }
         }
         state.active += 1;
         state.last_activity = Instant::now();
         Some(RequestGuard(Arc::clone(self)))
+    }
+
+    // The first byte belongs to this process generation. A controller crash
+    // releases its advisory lock, not a retirement that it already committed.
+    fn flag(mut file: &std::fs::File) -> Option<u8> {
+        let mut byte = [0u8];
+        file.seek(SeekFrom::Start(0))
+            .and_then(|_| file.read_exact(&mut byte))
+            .ok()?;
+        Some(byte[0])
+    }
+
+    pub(super) fn retired(&self) -> bool {
+        let _state = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.admission
+            .as_ref()
+            .is_some_and(|file| Self::flag(file) == Some(b'!'))
     }
 
     pub(super) fn snapshot(&self) -> serde_json::Value {

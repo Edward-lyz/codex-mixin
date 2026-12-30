@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Linux boundary fixture: only systemctl is mocked; clients and gateways are real."""
 
-import base64, json, os, pathlib, shlex, signal, socket, struct, subprocess, sys, time
-import urllib.error, urllib.request, uuid
+import base64, fcntl, json, os, pathlib, shlex, signal, socket, struct, subprocess, sys, time
+import urllib.error, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 
@@ -26,23 +26,37 @@ def systemctl(args):
         op == "daemon-reload"
         or args[1] == "codex-mixin-" + os.environ["CODEX_GATEWAY_SERVICE_ID"] + ".service"
     )
+
+    def active():
+        if not job.exists():
+            return False
+        pid, runtime = json.loads(job.read_text())
+        try:
+            return json.loads(P(runtime).read_text())["pid"] == pid and (
+                P(f"/proc/{pid}/stat").read_text().split(") ", 1)[1][0] != "Z"
+            )
+        except FileNotFoundError:
+            return False
+
     if op in ("is-enabled", "is-active"):
-        print("enabled" if op == "is-enabled" else ("active" if job.exists() else "inactive"))
+        print("enabled" if op == "is-enabled" else ("active" if active() else "inactive"))
         return
     with (root / "operations").open("a") as out:
         out.write(op + "\n")
     if (root / ("pause-" + op)).exists():
         (root / ("entered-" + op)).touch()
         until(lambda: not (root / ("pause-" + op)).exists())
-    if op == "stop" and job.exists():
+    if op == "stop" and active():
         pid, runtime = json.loads(job.read_text())
         job.unlink()
         os.kill(pid, signal.SIGTERM)
         until(lambda: not P(runtime).exists())
     if op == "start":
-        if (failure := root / "fail-next-start").exists():
-            failure.unlink()
+        if (root / "fail-start").exists():
+            (root / "start-refused").touch()
             sys.exit(7)
+        if active():
+            return
         unit = (P(os.environ["XDG_CONFIG_HOME"]) / "systemd/user" / args[1]).read_text().splitlines()
         childenv = dict(os.environ)
         for line in unit:
@@ -79,7 +93,10 @@ def run(cli, root):
 
         def do_POST(self):
             calls.append(self.rfile.read(int(self.headers["Content-Length"])))
-            data = b'event: response.completed\ndata: {"type":"response.completed","response":{"id":"fixture","status":"completed","model":"test","output":[],"usage":{"input_tokens":1,"output_tokens":1}}}\n\n'
+            if (root / "hold-upstream").exists():
+                (root / "upstream-entered").touch()
+                until(lambda: not (root / "hold-upstream").exists())
+            data = b'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"hello"}\n\nevent: response.completed\ndata: {"type":"response.completed","response":{"id":"fixture","status":"completed","model":"test","output":[],"usage":{"input_tokens":1,"output_tokens":1}}}\n\n'
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Content-Length", str(len(data)))
@@ -91,11 +108,14 @@ def run(cli, root):
     a, b = root / "a", root / "b"
     for path in (a, b):
         path.mkdir()
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            bind = "127.0.0.1:" + str(sock.getsockname()[1])
         (path / "config.json").write_text(
             json.dumps(
                 {
                     "config_version": 4,
-                    "gateway_bind": "127.0.0.1:0",
+                    "gateway_bind": bind,
                     "providers": [
                         {
                             "id": "local",
@@ -175,12 +195,10 @@ def run(cli, root):
 
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
-    def req(bind, route="/v1/responses"):
-        data = (
-            json.dumps({"model": "test-local", "input": "hello", "stream": True}).encode()
-            if route != "/healthz"
-            else None
-        )
+    def req(bind, route="/v1/responses", payload=None):
+        if route == "/v1/responses" and payload is None:
+            payload = {"model": "test-local", "input": "hello", "stream": True}
+        data = json.dumps(payload).encode() if payload is not None else None
         try:
             with opener.open(
                 urllib.request.Request(
@@ -220,7 +238,7 @@ def run(cli, root):
         output(command(b, "service", "autostart", "enable"))
         old_b = older(b)
         bind = old_b["bind"]
-        foreground = command(a, "start", "--bind", "127.0.0.1:0", background=True)
+        foreground = command(a, "start", background=True)
         until(lambda: (a / "runtime.json").exists())
         old_a = older(a)
         operations = (root / "operations").read_text()
@@ -229,31 +247,78 @@ def run(cli, root):
         assert (root / "operations").read_text() == operations and req(bind)[0] == req(old_a["bind"])[
             0
         ] == 200
+        # A 202 receipt ends the HTTP request, not the user's running benchmark.
+        bench = "/v1/model-benchmarks"
+        (root / "hold-upstream").touch()
+        code, body, _ = req(
+            bind,
+            bench,
+            {
+                "timeout_seconds": 60,
+                "target_output_tokens": 10,
+                "providers": ["local"],
+                "models": ["test-local"],
+            },
+        )
+        assert code == 202 and json.loads(body)["snapshot"]["status"] == "running", (code, body)
+        until(lambda: (root / "upstream-entered").exists())
+        assert json.loads(req(bind, "/healthz")[1])["activity"]["active_requests"] >= 1
+        output(handoff(b))
+        assert runtime(b)["pid"] == old_b["pid"] and (root / "operations").read_text() == operations
+        (root / "hold-upstream").unlink()
+
+        def result():
+            return json.loads(req(bind, bench)[1])["snapshot"]
+
+        finished = until(lambda: (r if (r := result())["status"] != "running" else None))
+        assert finished["status"] == "completed" and finished["results"][0]["status"] == "completed", (
+            finished
+        )
+
+        # New HTTP and turns on an established WS are retryable while exclusive;
+        # health requests never need the lease, no late work reaches the upstream.
+        gate = b / ("config.json.admission-" + str(old_b["pid"]))
         ws, reader = websocket(bind)
         before = len(calls)
-        (root / "pause-stop").touch()
-        upgrade = handoff(b)
-        until(lambda: (root / "entered-stop").exists())
-        assert req(bind, "/healthz")[0] == 200
-        code, _, retry = req(bind)
-        assert (code, retry) == (503, "1")
-        new_ws_turn(ws, reader)
-        reader.close()
-        ws.close()
+        with gate.open("r+b") as file:
+            fcntl.flock(file, fcntl.LOCK_EX)
+            assert req(bind, "/healthz")[0] == 200
+            assert req(bind)[::2] == (503, "1")
+            new_ws_turn(ws, reader)
+            reader.close()
+            ws.close()
         assert len(calls) == before
-        (root / "pause-stop").unlink()
-        output(upgrade)
-        assert runtime(b)["pid"] != old_b["pid"] and req(bind)[0] == 200
+
+        # Kill only the fixture's new control process after it durably revoked
+        # admission, and the old gateway before orderly metadata cleanup.
+        # A surviving standby must never issue a global stop or lose the intent.
         older(b)
-        (root / "fail-next-start").touch()
-        output(handoff(b), False)
+        (root / "fail-start").touch()
+        upgrade = handoff(b)
+        until(lambda: gate.read_bytes()[:1] == b"!")
+        upgrade.kill()
+        upgrade.communicate(timeout=10)
+        try:
+            assert req(bind)[::2] == (503, "1")
+        except (OSError, urllib.error.URLError):
+            pass  # The committed listener may already have gone away.
+        assert len(calls) == before
+        assert runtime(b)["update_nonce"] == old_b["update_nonce"]
+        os.kill(old_b["pid"], signal.SIGKILL)
+        until(lambda: (root / "start-refused").exists())
+        assert "stop" not in (root / "operations").read_text().splitlines()[len(operations.splitlines()) :]
         assert status(b)["gateway"] == "stopped" and status(b)["gateway_update_pending"]
+        (root / "fail-start").unlink()
         output(handoff(b))
-        assert req(bind)[0] == 200 and not status(b)["gateway_update_pending"]
+        assert req(bind)[0] == 200 and runtime(b)["pid"] != old_b["pid"]
+        assert result() == finished and not status(b)["gateway_update_pending"]
+
+        # A user stop cancels the failed handoff even if the manager recovers.
         older(b)
-        (root / "fail-next-start").touch()
+        (root / "fail-start").touch()
         output(handoff(b), False)
         output(stop(b))
+        (root / "fail-start").unlink()
         output(handoff(b))
         assert status(b)["gateway"] == "stopped" and not status(b)["gateway_update_pending"]
         output(command(b, "service", "ensure", "--json"))
@@ -270,7 +335,7 @@ def run(cli, root):
         output(handoff(b))
         assert status(b)["gateway"] == "stopped" and foreground.poll() is None
     finally:
-        for which in ("pause-stop", "pause-start"):
+        for which in ("hold-upstream", "fail-start", "pause-start"):
             (root / which).unlink(missing_ok=True)
         if foreground and foreground.poll() is None:
             foreground.terminate()

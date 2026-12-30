@@ -429,8 +429,9 @@ pub async fn serve_with_remote(
     // Axum stops accepting but can wait forever for even a partial upload.
     // Bound the wait on process exit only. An embedding caller's explicit
     // reload or shutdown must still wait for its connections to finish.
+    let bounded = signalled || live.state.activity.retired();
     let drain_http = async {
-        if !signalled {
+        if !bounded {
             return serving.await;
         }
         match tokio::time::timeout(SIGNAL_HTTP_DRAIN, serving).await {
@@ -664,6 +665,9 @@ async fn start_model_benchmarks(
         &request.models,
     )
     .await?;
+    let Some(job) = state.activity.begin() else {
+        return Ok(super::activity::upgrading());
+    };
     let snapshot = state
         .benchmarks
         .start(
@@ -671,6 +675,7 @@ async fn start_model_benchmarks(
             timeout,
             request.target_output_tokens,
             std::sync::Arc::clone(&state.gateway),
+            job,
         )
         .map_err(|error| GatewayError::BadRequest(error.to_string()))?;
     Ok((
