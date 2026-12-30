@@ -299,6 +299,7 @@ impl Store {
                                 old.configured != status.configured
                                     || old.gateway != status.gateway
                                     || old.endpoint != status.endpoint
+                                    || old.gateway_update_pending != status.gateway_update_pending
                                     || old.gateway_version != status.gateway_version
                                     || old.provider_readiness != status.provider_readiness
                                     || old.error != status.error
@@ -334,6 +335,9 @@ impl Store {
         let Some(status) = &self.service.value else {
             return;
         };
+        if status.gateway_update_pending {
+            self.gateway_update_after.get_or_insert_with(Instant::now);
+        }
         // A fresh desktop launch can still find the previous gateway after
         // an update, even if the background desktop process already quit.
         if self.gateway_launch_pending && status.configured && !status.is_stopped() {
@@ -361,25 +365,26 @@ impl Store {
         };
         self.gateway_launch_pending = false;
         if !status.configured
-            || status.is_stopped()
-            || status.gateway_version.as_deref() == Some(APP_VERSION)
+            || (!status.gateway_update_pending
+                && (status.is_stopped()
+                    || status.legacy_update()
+                    || status.gateway_version.as_deref() == Some(APP_VERSION)))
         {
             self.gateway_update_after = None;
             return;
         }
         // The long idle window decides when to install an unattended GUI
         // update. Once installed, hand off as soon as the old gateway drains.
-        if Instant::now() < retry_after
-            || !status
+        let ready = status.is_running()
+            && status
                 .gateway_version
                 .as_deref()
                 .is_some_and(|v| is_newer(APP_VERSION, v))
-            || !status.is_running()
-            || !status
+            && status
                 .activity
                 .as_ref()
-                .is_some_and(|a| a.active_requests == 0)
-        {
+                .is_some_and(|a| a.handoff_ready && a.active_requests == 0);
+        if Instant::now() < retry_after || !(ready || status.gateway_update_pending) {
             return;
         }
 

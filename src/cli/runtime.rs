@@ -110,6 +110,10 @@ pub(super) struct RuntimeMetadata {
     pub(super) started_at: u64,
     #[serde(default)]
     pub(super) version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) update_nonce: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) supervised: bool,
     #[serde(default)]
     pub(super) config_fingerprint: Option<u64>,
 }

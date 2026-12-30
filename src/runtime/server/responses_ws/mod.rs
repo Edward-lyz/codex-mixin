@@ -69,7 +69,16 @@ async fn route_responses_ws(
         else {
             return Ok(());
         };
-        let _activity = state.activity.begin();
+        let Some(_activity) = state.activity.begin() else {
+            // 1013 (Try Again Later) is a pre-admission close: no upstream call or usage.
+            client_sender
+                .send(AxumWsMessage::Close(Some(axum::extract::ws::CloseFrame {
+                    code: 1013,
+                    reason: "Gateway is updating; retry shortly.".into(),
+                })))
+                .await?;
+            return Ok(());
+        };
         if body.get("stream").is_none() {
             body["stream"] = Value::Bool(true);
         }

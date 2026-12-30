@@ -110,6 +110,7 @@ pub(in crate::cli) async fn status(json_output: bool) -> anyhow::Result<()> {
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
                 "configured": true,
+                "gateway_update_pending": super::service::update_pending(),
                 "daemon": daemon_status,
                 "pid": metadata.as_ref().map(|metadata| metadata.pid),
                 "log": metadata.as_ref().map(|metadata| metadata.log_file.clone()),
@@ -365,6 +366,7 @@ fn print_gateway_unavailable(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
                 "configured": true,
+                "gateway_update_pending": super::service::update_pending(),
                 "daemon": daemon_status,
                 "pid": metadata.map(|metadata| metadata.pid),
                 "log": metadata.map(|metadata| metadata.log_file.clone()),
