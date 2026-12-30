@@ -61,6 +61,18 @@ pub(super) fn cancel() -> anyhow::Result<()> {
     }
 }
 
+// Explicit daemon-only start/restart historically competes for listener
+// ownership without a control lock. Only serialize when cancelling a pending
+// automatic update; the existing lifetime locks protect ordinary successors.
+pub(super) fn cancel_if_pending() -> anyhow::Result<Option<File>> {
+    if !intent_file().try_exists()? {
+        return Ok(None);
+    }
+    let lock = controller()?;
+    cancel()?;
+    Ok(Some(lock))
+}
+
 pub(super) fn check_saved(endpoint: SocketAddr, saved: SocketAddr) -> anyhow::Result<()> {
     anyhow::ensure!(
         saved == endpoint,
@@ -253,7 +265,7 @@ impl Intent {
 }
 
 pub(super) async fn run() -> anyhow::Result<()> {
-    let _control = blocking(controller).await?;
+    let _control = management_locks().await?;
     let config = GatewayConfig::from_stored_config()?;
     let command = ServiceCommandLine::current()?;
     let target = env!("CARGO_PKG_VERSION");

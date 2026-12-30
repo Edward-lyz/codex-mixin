@@ -64,6 +64,17 @@ async fn blocking<T: Send + 'static>(
         .context("join gateway service task")?
 }
 
+// The OS manager identity is global across profiles. All service mutations
+// acquire this lock first, then the profile controller; children never take it.
+async fn management_locks() -> anyhow::Result<(std::fs::File, std::fs::File)> {
+    blocking(|| {
+        let service = codex_mixin::platform::lock_startup_service()?;
+        let profile = handoff::controller()?;
+        Ok((service, profile))
+    })
+    .await
+}
+
 /// Executable and log path the supervised gateway runs with.
 #[derive(Clone)]
 struct ServiceCommandLine {
@@ -118,7 +129,7 @@ impl ServiceCommandLine {
 /// enabled startup at login. Also performs first-run model discovery for
 /// providers that have never been refreshed.
 pub(crate) async fn ensure_ready() -> anyhow::Result<()> {
-    let _control = blocking(handoff::controller).await?;
+    let _control = management_locks().await?;
     handoff::cancel()?;
     ensure_gateway_ready().await
 }
@@ -219,7 +230,7 @@ pub(crate) async fn start_managed() -> anyhow::Result<()> {
 /// Stop every local gateway instance, keeping the startup definition.
 pub(crate) async fn stop_managed(allow_codex_disconnect: bool) -> anyhow::Result<()> {
     crate::cli::commands::connect::codex::ensure_codex_allows_gateway_stop(allow_codex_disconnect)?;
-    let _control = blocking(handoff::controller).await?;
+    let _control = management_locks().await?;
     handoff::cancel()?;
     let service = ServiceCommandLine::current()?.status().await?;
     stop_all_gateways(service, None).await
@@ -228,7 +239,7 @@ pub(crate) async fn stop_managed(allow_codex_disconnect: bool) -> anyhow::Result
 /// Restart under the service manager when autostart is enabled, otherwise as
 /// a daemon, then wait for readiness.
 pub(crate) async fn restart_managed() -> anyhow::Result<()> {
-    let _control = blocking(handoff::controller).await?;
+    let _control = management_locks().await?;
     handoff::cancel()?;
     adopt_local_logins_or_log();
     let config = GatewayConfig::from_stored_config().context("load gateway configuration")?;
@@ -254,6 +265,8 @@ pub(in crate::cli) async fn restore_location(
     installed: bool,
     running: Option<SocketAddr>,
 ) -> anyhow::Result<()> {
+    let _control = management_locks().await?;
+    handoff::cancel()?;
     if installed {
         ServiceCommandLine::current()?.install().await?;
     }
@@ -265,7 +278,10 @@ pub(in crate::cli) async fn restore_location(
             // Preserve an explicitly chosen port even outside the automatic
             // allocator's range: clients still refer to this endpoint.
             let daemon_config = config.clone();
-            blocking(move || start_daemon(Some(bind), None, &daemon_config, true)).await?;
+            blocking(move || {
+                daemon::start_from_records(read_records()?, Some(bind), None, &daemon_config, true)
+            })
+            .await?;
         }
         wait_for_gateway_ready(&config).await?;
     }
@@ -276,7 +292,7 @@ pub(in crate::cli) async fn restore_location(
 /// under the service manager and starts it; disabling removes the definition
 /// and keeps a previously running gateway running as a daemon.
 pub(crate) async fn set_autostart(enabled: bool) -> anyhow::Result<()> {
-    let _control = blocking(handoff::controller).await?;
+    let _control = management_locks().await?;
     handoff::cancel()?;
     let command = ServiceCommandLine::current()?;
     let service = command.status().await?;

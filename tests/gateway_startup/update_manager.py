@@ -46,9 +46,10 @@ def systemctl(args):
         return
     with (root / "operations").open("a") as out:
         out.write(op + "\n")
-    if (root / ("pause-" + op)).exists():
+    pause = root / ("pause-" + op)
+    if pause.exists() and pause.read_text() in ("", os.environ["CODEX_GATEWAY_CONFIG"]):
         (root / ("entered-" + op)).touch()
-        until(lambda: not (root / ("pause-" + op)).exists())
+        until(lambda: not pause.exists())
     if op == "stop" and active():
         pid, runtime = json.loads(job.read_text())
         job.unlink()
@@ -115,6 +116,8 @@ def run(cli, root):
     a, b = root / "a", root / "b"
     for path in (a, b):
         path.mkdir()
+        (path / "home").mkdir()
+        (path / "tmp").mkdir()
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             bind = "127.0.0.1:" + str(sock.getsockname()[1])
@@ -155,8 +158,9 @@ def run(cli, root):
     def command(path, *args, background=False):
         env = dict(
             PATH=str(root) + ":/usr/bin:/bin",
-            HOME=str(home),
-            USERPROFILE=str(home),
+            HOME=str(path / "home"),
+            USERPROFILE=str(path / "home"),
+            TMPDIR=str(path / "tmp"),
             HANDOFF_FIXTURE=str(root),
             CODEX_HOME=str(home / "codex"),
             CODEX_MIXIN_HOME=str(path / "mixin"),
@@ -369,8 +373,36 @@ def run(cli, root):
         ), restored
         assert req(address)[0] == req(old_a["bind"])[0] == 200
         assert runtime(a)["pid"] == old_a["pid"]
+
+        # B's stop request has been dispatched using the shared native job
+        # name, but the manager has not handled it. A's explicit autostart
+        # migration must not reassign that name until B's transaction ends.
+        older(b)
+        (root / "pause-stop").write_text(str(b / "config.json"))
+        upgrade = handoff(b)
+        until(lambda: (root / "entered-stop").exists())
+        operations_before = (root / "operations").read_text()
+        switching = command(a, "service", "autostart", "enable")
+        time.sleep(3)
+        raced = (root / "operations").read_text() != operations_before
+        (root / "pause-stop").unlink()
+        upgrade_out, upgrade_err = upgrade.communicate(timeout=35)
+        switch_out, switch_err = switching.communicate(timeout=35)
+        assert not raced, (upgrade_out, upgrade_err, switch_out, switch_err)
+        assert switching.returncode == 0, switch_err
+        changes = (root / "operations").read_text().splitlines()[len(operations_before.splitlines()):]
+        assert changes[0] == "start" and "stop" in changes[1:], changes
+        # A is now the deliberate new owner. B's delayed update cannot
+        # subsequently stop A, including a retried update on B's stopped profile.
+        new_a = runtime(a)
+        assert req(new_a["bind"])[0] == 200 and status(b)["gateway"] == "stopped"
+        before = (root / "operations").read_text()
+        output(handoff(b))
+        assert runtime(a)["pid"] == new_a["pid"] and req(new_a["bind"])[0] == 200
+        assert (root / "operations").read_text() == before
+        output(stop(a))
     finally:
-        for which in ("hold-upstream", "fail-start", "pause-start", "force-stop"):
+        for which in ("hold-upstream", "fail-start", "pause-start", "pause-stop", "force-stop"):
             (root / which).unlink(missing_ok=True)
         if foreground and foreground.poll() is None:
             foreground.terminate()

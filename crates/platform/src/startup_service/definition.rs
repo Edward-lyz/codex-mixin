@@ -19,7 +19,7 @@ const WINDOWS_TASK_NAME: &str = "Codex Mixin Gateway";
 pub const SERVICE_ID_ENV: &str = "CODEX_GATEWAY_SERVICE_ID";
 const MAX_SERVICE_ID_LEN: usize = 64;
 
-fn service_id() -> anyhow::Result<Option<String>> {
+pub(super) fn service_id() -> anyhow::Result<Option<String>> {
     parse_service_id(std::env::var_os(SERVICE_ID_ENV))
 }
 
