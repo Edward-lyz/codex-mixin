@@ -661,6 +661,7 @@ async fn stream_anthropic_messages(
         observation,
         native_messages.is_none(),
     );
+    let browser_completion = browser_completion_convention(body, &tool_names);
     let response = map_anthropic_sse_with_image_routes(
         upstream,
         downstream_body,
@@ -668,7 +669,7 @@ async fn stream_anthropic_messages(
         executor.custom_image_routes(provider),
         wire_policy.unsigned_thinking_replay,
         attempt_metadata,
-        browser_completion_convention(body),
+        browser_completion,
     )
     .boxed();
     Ok(executor.warmup.track_real_stream(response, real_request))

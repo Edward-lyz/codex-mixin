@@ -530,6 +530,18 @@ impl ContextRun {
             "expanded a context checkpoint with the feature off"
         );
         let mut read_plan = plan;
+        // Like the enabled path, preserve the current client's declaration
+        // before translating an expanded archive. Unlike that path, this is
+        // restricted to the live, unambiguous Lite inventory verified above.
+        if read_plan.body.get("tools").is_none()
+            && local_tool_conversion(&executor, &read_plan)
+            && let Some(tools) = self
+                .checkpoint_tools
+                .as_ref()
+                .and_then(|scope| scope.read_only_leading_tools())
+        {
+            read_plan.body["tools"] = tools.clone();
+        }
         read_plan.body = compose_read_only_body(read_plan.body, view.items);
         let (mut upstream, _) = executor.send_round(&mut read_plan, &headers).await?;
         Ok(async_stream::stream! {

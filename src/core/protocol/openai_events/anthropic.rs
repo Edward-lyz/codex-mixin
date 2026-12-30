@@ -14,7 +14,7 @@ where
     S: Stream<Item = Result<Bytes, E>> + Send + 'static,
     E: std::fmt::Display,
 {
-    let browser_completion = super::browser_completion_convention(&original_request);
+    let browser_completion = super::browser_completion_convention(&original_request, &tool_names);
     map_anthropic_sse_with_image_routes(
         upstream,
         original_request,

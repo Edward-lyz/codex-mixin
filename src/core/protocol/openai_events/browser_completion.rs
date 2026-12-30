@@ -29,17 +29,29 @@ const MAX_DECLARATION_BYTES: usize = 1024;
 /// Only an explicitly declared convention and a matching tool result in the
 /// current turn authorize interpreting a reserved assistant prefix. Tool
 /// result text and client arguments don't establish the convention.
-pub(crate) fn browser_completion_convention(request: &Value) -> bool {
-    let Some(tools) = request["tools"].as_array() else {
+pub(crate) fn browser_completion_convention(request: &Value, active: &ToolNameMap) -> bool {
+    // The converter's name map is limited to the tools actually sent for
+    // this request, after defer_loading and tool_choice/allowed_tools. The
+    // declaration must also be a current direct declaration, not a catalog
+    // entry recovered from a tool_search result or an old turn.
+    if active
+        .upstream_name_for_codex(Some(CUA_NAMESPACE), CUA_FUNCTION)
+        .is_none()
+    {
+        return false;
+    }
+    let Ok(tools) = crate::protocol::convert::current_tool_declarations(request) else {
         return false;
     };
     let advertised = tools.iter().any(|namespace| {
         namespace["type"] == "namespace"
             && namespace["name"] == CUA_NAMESPACE
+            && namespace["defer_loading"] != true
             && namespace["tools"].as_array().is_some_and(|nested| {
                 nested.iter().any(|tool| {
                     tool["type"] == "function"
                         && tool["name"] == CUA_FUNCTION
+                        && tool["defer_loading"] != true
                         && tool["description"].as_str().is_some_and(declares_marker)
                 })
             })
