@@ -69,6 +69,8 @@ pub struct ShareModel {
 pub struct Invitation {
     pub link: String,
     pub id: String,
+    #[serde(default)]
+    pub expires_at: Option<i64>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -535,6 +537,11 @@ impl QuotaEntry {
 
     pub fn is_percent_window(&self) -> bool {
         self.unit.as_deref() == Some("percent")
+    }
+
+    /// A wallet balance never renews and may be sampled without a reset time.
+    pub fn is_lifetime_total(&self) -> bool {
+        self.kind.as_deref() == Some("balance")
     }
 
     pub fn is_warning(&self) -> bool {

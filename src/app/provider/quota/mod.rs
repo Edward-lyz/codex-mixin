@@ -86,6 +86,20 @@ pub fn published(
     })
 }
 
+/// UTC midnight on the first day of the next month.
+fn next_month_reset() -> Option<String> {
+    use chrono::Datelike as _;
+    let now = chrono::Utc::now().date_naive();
+    let next = now
+        .with_day(1)?
+        .checked_add_months(chrono::Months::new(1))?
+        .and_hms_opt(0, 0, 0)?;
+    Some(
+        chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(next, chrono::Utc)
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+    )
+}
+
 async fn remote_rows(provider: &crate::provider::ProviderRuntime) -> Vec<Value> {
     let id = provider.id();
     let name = provider.display_name();
@@ -354,6 +368,15 @@ async fn collect(
                         // Only explicitly metered, renewing windows qualify.
                         // A percent gauge needs opt-in sampling, never token inference.
                         let window = if raw["data"].is_object() { &raw["data"] } else { &raw };
+                        if provider.quota_parser() == ProviderQuotaParser::BaiduOneApi
+                            && row["reset_at"].is_null()
+                            && window["data"]["month_quota_limit"].as_f64().is_some()
+                            && let Some(reset) = next_month_reset()
+                        {
+                            // OneAPI's month_quota_limit renews at the start of
+                            // the next UTC month even when the vendor omits it.
+                            row["reset_at"] = json!(reset);
+                        }
                         if provider.quota_parser() == ProviderQuotaParser::Generic
                             && matches!(window["unit"].as_str(), Some("requests" | "tokens" | "percent"))
                             && let Some(total) = window["limit"].as_u64()

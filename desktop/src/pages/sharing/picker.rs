@@ -144,13 +144,17 @@ impl ProviderDraft {
             .flatten()
             .filter_map(|row| {
                 let id = row.quota_id.as_ref()?;
-                if !row.is_percent_window()
-                    || row.error.is_some()
-                    || row.limit != Some(100.0)
-                    || row.used.is_none()
-                    || (row.reset_at.is_none()
-                        && !(row.used == Some(0.0) && row.window_seconds.is_some()))
-                {
+                if row.error.is_some() {
+                    return None;
+                }
+                let limit = row
+                    .limit
+                    .filter(|limit| limit.is_finite() && *limit > 0.0)?;
+                let used = row.used.filter(|used| (0.0..=limit).contains(used))?;
+                let resettable =
+                    row.reset_at.is_some() || (used == 0.0 && row.window_seconds.is_some());
+                // Only an explicit non-renewing wallet may skip a reset time.
+                if !resettable && !row.is_lifetime_total() {
                     return None;
                 }
                 let window = Limit::Window {
@@ -588,7 +592,7 @@ pub(super) fn open(
     models: Vec<ShareModel>,
     selection: &Selection,
     window: &mut Window,
-    cx: &mut Context<SharePanel>,
+    cx: &mut Context<super::SharingPage>,
 ) {
     let picker = cx.new(|cx| Picker::new(models, selection, window, cx));
     let parent = cx.entity().downgrade();

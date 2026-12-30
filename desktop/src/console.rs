@@ -28,7 +28,7 @@ use rust_i18n::t;
 
 use crate::pages::{
     agents::AgentsPage, context::ContextPage, plugins::PluginsPage, providers::ProvidersPage,
-    routing::RoutingPage, settings::SettingsPage, usage::UsagePage,
+    routing::RoutingPage, settings::SettingsPage, sharing::SharingPage, usage::UsagePage,
 };
 use crate::store::{Store, StoreEvent};
 use crate::theme;
@@ -43,16 +43,18 @@ pub enum Page {
     Usage,
     Context,
     Routing,
+    Sharing,
     Settings,
 }
 
-const PAGES: [Page; 7] = [
+const PAGES: [Page; 8] = [
     Page::Providers,
     Page::Agents,
     Page::Usage,
     Page::Plugins,
     Page::Routing,
     Page::Context,
+    Page::Sharing,
     Page::Settings,
 ];
 
@@ -77,6 +79,7 @@ impl Page {
             Page::Usage => IconName::ChartColumn,
             Page::Context => IconName::Layers,
             Page::Routing => IconName::Route,
+            Page::Sharing => IconName::Share2,
             Page::Settings => IconName::Settings,
         }
     }
@@ -89,6 +92,7 @@ impl Page {
             Page::Usage => t!("console.page.usage"),
             Page::Context => t!("console.page.context"),
             Page::Routing => t!("console.page.routing"),
+            Page::Sharing => t!("console.page.sharing"),
             Page::Settings => t!("console.page.settings"),
         }
         .into()
@@ -265,6 +269,7 @@ pub struct Console {
     usage: Option<Entity<UsagePage>>,
     context: Option<Entity<ContextPage>>,
     routing: Option<Entity<RoutingPage>>,
+    sharing: Option<Entity<SharingPage>>,
     settings: Option<Entity<SettingsPage>>,
     provider_poll: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -506,6 +511,7 @@ impl Console {
             usage: None,
             context: None,
             routing: None,
+            sharing: None,
             settings: None,
             provider_poll: None,
             _subscriptions: vec![subscription, status],
@@ -559,6 +565,10 @@ impl Console {
                 self.routing
                     .get_or_insert_with(|| cx.new(|cx| RoutingPage::new(window, cx)));
             }
+            Page::Sharing => {
+                self.sharing
+                    .get_or_insert_with(|| cx.new(|cx| SharingPage::new(window, cx)));
+            }
             Page::Settings => {
                 self.settings
                     .get_or_insert_with(|| cx.new(|cx| SettingsPage::new(window, cx)));
@@ -602,6 +612,9 @@ impl Console {
         if current != Page::Context {
             self.context = None;
         }
+        if current != Page::Sharing {
+            self.sharing = None;
+        }
         if current != Page::Settings {
             self.settings = None;
         }
@@ -636,6 +649,10 @@ impl Console {
                 .map_or_else(empty, IntoElement::into_any_element),
             Page::Routing => self
                 .routing
+                .clone()
+                .map_or_else(empty, IntoElement::into_any_element),
+            Page::Sharing => self
+                .sharing
                 .clone()
                 .map_or_else(empty, IntoElement::into_any_element),
             Page::Settings => self

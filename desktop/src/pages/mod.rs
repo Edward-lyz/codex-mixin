@@ -7,6 +7,7 @@ pub mod plugins;
 pub mod providers;
 pub mod routing;
 pub mod settings;
+pub mod sharing;
 pub mod usage;
 
 use gpui_kit::component::button::ButtonVariants as _;
