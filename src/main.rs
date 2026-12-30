@@ -9,6 +9,9 @@ mod panel;
 pub(crate) use cli::commands::service::listener;
 
 fn main() -> anyhow::Result<()> {
+    if codex_mixin::platform::run_startup_service_operation_if_requested()? {
+        return Ok(());
+    }
     if let Some(code) = codex_mixin::handle_claude_code_browser_intercept() {
         std::process::exit(code);
     }

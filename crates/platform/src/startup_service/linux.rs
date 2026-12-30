@@ -19,17 +19,40 @@ fn unit_path() -> anyhow::Result<PathBuf> {
     Ok(config_dir.join("systemd/user").join(systemd_unit_name()?))
 }
 
+fn systemctl_command(args: &[&str]) -> Command {
+    let mut command = Command::new("systemctl");
+    command.arg("--user").args(args).env("SYSTEMD_COLORS", "0");
+    command
+}
+
 fn systemctl(args: &[&str]) -> anyhow::Result<Output> {
-    Command::new("systemctl")
-        .arg("--user")
-        .args(args)
-        .env("SYSTEMD_COLORS", "0")
+    systemctl_command(args)
         .output()
         .context("run systemctl --user")
 }
 
+pub(super) fn valid_mutation(
+    program: &std::ffi::OsStr,
+    args: &[std::ffi::OsString],
+) -> anyhow::Result<bool> {
+    let unit = systemd_unit_name()?;
+    Ok(program == "systemctl"
+        && match args {
+            [user, op] => user == "--user" && op == "daemon-reload",
+            [user, op, name] => {
+                user == "--user"
+                    && matches!(op.to_str(), Some("enable" | "start" | "stop"))
+                    && name == unit.as_str()
+            }
+            [user, op, now, name] => {
+                user == "--user" && op == "disable" && now == "--now" && name == unit.as_str()
+            }
+            _ => false,
+        })
+}
+
 fn checked(args: &[&str]) -> anyhow::Result<()> {
-    let output = systemctl(args)?;
+    let output = super::operation::run_command(systemctl_command(args))?;
     if output.status.success() {
         return Ok(());
     }

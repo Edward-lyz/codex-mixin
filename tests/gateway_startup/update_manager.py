@@ -155,7 +155,7 @@ def run(cli, root):
     service_id = os.environ["CODEX_GATEWAY_SERVICE_ID"]
     assert service_id.startswith("test-")
 
-    def command(path, *args, background=False):
+    def command(path, *args, background=False, internal=False):
         env = dict(
             PATH=str(root) + ":/usr/bin:/bin",
             HOME=str(path / "home"),
@@ -177,7 +177,7 @@ def run(cli, root):
             LANG="C",
         )
         return subprocess.Popen(
-            [cli, "--no-tui", *args],
+            [cli, *args] if internal else [cli, "--no-tui", *args],
             env=env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL if background else subprocess.PIPE,
@@ -400,7 +400,41 @@ def run(cli, root):
         output(handoff(b))
         assert runtime(a)["pid"] == new_a["pid"] and req(new_a["bind"])[0] == 200
         assert (root / "operations").read_text() == before
-        output(stop(a))
+        # The helper must not mutate on invocation alone: without a go byte
+        # from its transaction-owning parent, EOF cancels it.
+        unit_name = "codex-mixin-" + service_id + ".service"
+        before = (root / "operations").read_text()
+        assert output(command(a, "--internal-startup-operation", "systemctl", "--user", "stop", unit_name, internal=True)) == b"R"
+        output(command(a, "--internal-startup-operation", "systemctl", "--user", "stop", "unrelated.service", internal=True), False)
+        assert (root / "operations").read_text() == before and req(new_a["bind"])[0] == 200
+
+        # Fault injection: the updating CLI vanishes after its authorized
+        # native stop was dispatched but before the manager processes it.
+        # The independent operation helper must keep B's mutation waiting.
+        older(a)
+        (root / "entered-stop").unlink()
+        (root / "pause-stop").write_text(str(a / "config.json"))
+        upgrade = handoff(a)
+        until(lambda: (root / "entered-stop").exists())
+        operations_before = (root / "operations").read_text()
+        upgrade.kill()
+        upgrade.communicate(timeout=10)
+        switching = command(b, "service", "autostart", "enable")
+        time.sleep(3)
+        raced = (root / "operations").read_text() != operations_before
+        (root / "pause-stop").unlink()
+        switch_out, switch_err = switching.communicate(timeout=35)
+        assert not raced, (switch_out, switch_err)
+        assert switching.returncode == 0, switch_err
+        new_b = runtime(b)
+        assert req(new_b["bind"])[0] == 200 and status(a)["gateway"] == "stopped"
+        # The receipt is recoverable, but its old manager has deliberately
+        # moved to B, so A must never issue another manager start or stop.
+        before = (root / "operations").read_text()
+        output(handoff(a), False)
+        assert (root / "operations").read_text() == before and runtime(b)["pid"] == new_b["pid"]
+        assert req(new_b["bind"])[0] == 200
+        output(stop(b))
     finally:
         for which in ("hold-upstream", "fail-start", "pause-start", "pause-stop", "force-stop"):
             (root / which).unlink(missing_ok=True)

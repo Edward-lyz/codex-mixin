@@ -16,6 +16,8 @@
 // Each adapter uses its own subset; every renderer is tested on every host.
 #[allow(dead_code)]
 mod definition;
+mod operation;
+pub use operation::run_if_requested as run_startup_service_operation_if_requested;
 
 pub use definition::StartupServiceSpec;
 
@@ -69,28 +71,11 @@ pub fn startup_service_matches_gateway(
 /// processes. Keep this guard around the entire observed stop/install/start
 /// transaction, not just individual commands: the job name can be reassigned.
 pub fn lock_startup_service() -> anyhow::Result<std::fs::File> {
-    use std::fs::OpenOptions;
-    let id = definition::service_id()?;
-    let id = id.map(|id| {
-        if cfg!(windows) {
-            id.to_ascii_lowercase()
-        } else {
-            id
-        }
-    });
-    let name = id.map_or_else(
-        || "default.lock".to_owned(),
-        |id| format!("service-{id}.lock"),
-    );
-    let dir = startup_lock_directory()?;
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(dir.join(name))?;
-    crate::lock_exclusive(&lock)?;
-    Ok(lock)
+    let transaction = operation::lock_file(false)?;
+    // A previous CLI may have exited after granting its native child
+    // permission. Wait for that exact operation before observing the job.
+    drop(operation::lock_file(true)?);
+    Ok(transaction)
 }
 
 #[cfg(unix)]

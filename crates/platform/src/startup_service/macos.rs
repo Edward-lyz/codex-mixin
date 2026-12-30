@@ -37,10 +37,33 @@ fn domain() -> anyhow::Result<String> {
 }
 
 fn launchctl(args: &[&str]) -> anyhow::Result<Output> {
-    Command::new("/bin/launchctl")
-        .args(args)
-        .output()
-        .context("run launchctl")
+    let mut command = Command::new("/bin/launchctl");
+    command.args(args);
+    if args.first() == Some(&"print") {
+        command.output().context("run launchctl")
+    } else {
+        super::operation::run_command(command)
+    }
+}
+
+pub(super) fn valid_mutation(
+    program: &std::ffi::OsStr,
+    args: &[std::ffi::OsString],
+) -> anyhow::Result<bool> {
+    let domain = format!("gui/{}", rustix::process::geteuid().as_raw());
+    let target = format!("{domain}/{}", launchd_label()?);
+    Ok(program == "/bin/launchctl"
+        && match args {
+            [op, name] => {
+                matches!(op.to_str(), Some("kickstart" | "bootout")) && name == target.as_str()
+            }
+            [op, target_domain, path] => {
+                op == "bootstrap"
+                    && target_domain == domain.as_str()
+                    && path == agent_path()?.as_os_str()
+            }
+            _ => false,
+        })
 }
 
 fn stderr(output: &Output) -> String {

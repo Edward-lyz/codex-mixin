@@ -15,6 +15,13 @@ pub(super) fn matches_gateway(
     Ok(false)
 }
 
+pub(super) fn valid_mutation(
+    _program: &std::ffi::OsStr,
+    _args: &[std::ffi::OsString],
+) -> anyhow::Result<bool> {
+    Ok(false)
+}
+
 pub(super) fn install(_spec: &StartupServiceSpec<'_>) -> anyhow::Result<()> {
     unsupported()
 }
