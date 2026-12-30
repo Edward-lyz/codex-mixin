@@ -26,8 +26,8 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v6
         with:
-          # Native WebSocket client and the Node test runner, without a polyfill.
-          node-version: 22
+          # Node 24 LTS provides native WebSocket and supports the pinned workerd.
+          node-version: 24
           cache: npm
           cache-dependency-path: cloudflare/relay/package-lock.json
       - run: npm ci
