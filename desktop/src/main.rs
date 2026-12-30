@@ -89,8 +89,10 @@ fn main() {
     if !preview {
         updater::clean_up_after_update();
     }
-    let update_relaunch = std::env::args_os().any(|arg| arg == updater::BACKGROUND_RELAUNCH_ARG);
-    let background = update_relaunch || std::env::args_os().any(|arg| arg == "--background");
+    let background_update = std::env::args_os().any(|arg| arg == updater::BACKGROUND_RELAUNCH_ARG);
+    let update_relaunch =
+        background_update || std::env::args_os().any(|arg| arg == updater::FOREGROUND_RELAUNCH_ARG);
+    let background = background_update || std::env::args_os().any(|arg| arg == "--background");
     if !preview && startup::skip_launch(background) {
         return;
     }

@@ -117,6 +117,23 @@ pub(super) fn start_from_records(
     spawn_daemon(bind, requested_log_file, quiet)
 }
 
+/// An update may replace only the paired, live daemon we observed. Unlike
+/// explicit start/ensure, missing ownership is never a reason to launch.
+pub(super) fn handoff_after_update(
+    records: &GatewayRecords,
+    bind: Option<SocketAddr>,
+) -> anyhow::Result<bool> {
+    let Some(daemon) = &records.daemon else {
+        return Ok(false);
+    };
+    if !daemon.log_file.is_absolute() || !records.has_managed_listener(daemon.pid)? {
+        return Ok(false);
+    }
+    stop_recorded(records, daemon.pid, "daemon", false, true)?;
+    spawn_daemon(bind, daemon.log_file.clone(), true)?;
+    Ok(true)
+}
+
 pub(super) fn spawn_daemon(
     bind: Option<SocketAddr>,
     log_file: PathBuf,

@@ -40,6 +40,7 @@ const INSTALL_POLL_INTERVAL: Duration = Duration::from_secs(60);
 const PARENT_EXIT_TIMEOUT: Duration = Duration::from_secs(60);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 pub const BACKGROUND_RELAUNCH_ARG: &str = "--update-relaunch";
+pub const FOREGROUND_RELAUNCH_ARG: &str = "--update-relaunch-foreground";
 
 #[cfg(target_os = "macos")]
 const APP_EXECUTABLE: &str = "Contents/MacOS/codex-mixin-desktop";
@@ -662,16 +663,16 @@ fn relaunch(plan: &HelperPlan) {
     let mut command = if cfg!(target_os = "macos") {
         let mut command = Command::new("open");
         command.arg("-n").arg(&plan.target);
-        if plan.background {
-            command.arg("--args");
-        }
+        command.arg("--args");
         command
     } else {
         Command::new(plan.target.join(APP_EXECUTABLE))
     };
-    if plan.background {
-        command.arg(BACKGROUND_RELAUNCH_ARG);
-    }
+    command.arg(if plan.background {
+        BACKGROUND_RELAUNCH_ARG
+    } else {
+        FOREGROUND_RELAUNCH_ARG
+    });
     if let Err(error) = command.env_remove(HELPER_ENV).spawn() {
         eprintln!("cannot relaunch the updated app: {error}");
     }

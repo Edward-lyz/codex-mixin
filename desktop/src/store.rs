@@ -336,14 +336,22 @@ impl Store {
         };
         // A fresh desktop launch can still find the previous gateway after
         // an update, even if the background desktop process already quit.
-        if self.gateway_launch_pending
-            && status
-                .gateway_version
-                .as_deref()
-                .filter(|version| *version != "unknown")
-                .is_some_and(|version| is_newer(APP_VERSION, version))
-        {
-            self.gateway_update_after.get_or_insert_with(Instant::now);
+        if self.gateway_launch_pending && status.configured && !status.is_stopped() {
+            if !status.is_running() {
+                // A missed probe is not permission to replace a busy listener.
+                return;
+            }
+            match status.gateway_version.as_deref() {
+                Some(version) if is_newer(APP_VERSION, version) => {
+                    self.gateway_update_after.get_or_insert_with(Instant::now);
+                }
+                Some(APP_VERSION) => {}
+                _ => {
+                    // A newer or unidentifiable listener is not our upgrade target.
+                    self.gateway_launch_pending = false;
+                    return;
+                }
+            }
         }
         let Some(retry_after) = self.gateway_update_after else {
             if status.configured && std::mem::take(&mut self.gateway_launch_pending) {
@@ -359,7 +367,19 @@ impl Store {
             self.gateway_update_after = None;
             return;
         }
-        if Instant::now() < retry_after || !status.is_idle_for_update() {
+        // The long idle window decides when to install an unattended GUI
+        // update. Once installed, hand off as soon as the old gateway drains.
+        if Instant::now() < retry_after
+            || !status
+                .gateway_version
+                .as_deref()
+                .is_some_and(|v| is_newer(APP_VERSION, v))
+            || !status.is_running()
+            || !status
+                .activity
+                .as_ref()
+                .is_some_and(|a| a.active_requests == 0)
+        {
             return;
         }
 
