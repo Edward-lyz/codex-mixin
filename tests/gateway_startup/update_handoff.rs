@@ -193,3 +193,73 @@ fn manager_upgrade_restarts_once_preserves_other_profiles_and_retries_unless_sto
         String::from_utf8_lossy(&run.stderr)
     );
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn launch_agent_file_limit_migration() {
+    use codex_mixin::platform::{
+        StartupServiceSpec, home_dir_required, install_startup_service,
+        startup_service_matches_gateway, startup_service_status,
+    };
+    use std::process::Command;
+
+    // Run the native installer in a private HOME without loading a launchd job
+    // or changing the environment of other tests in this process.
+    const ROOT: &str = "MIXIN_TEST_LAUNCH_AGENT_ROOT";
+    let Some(root) = std::env::var_os(ROOT) else {
+        let directory = tempfile::tempdir().unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        common::isolate(&mut child, directory.path());
+        let status = child
+            .env(ROOT, directory.path())
+            .arg("--exact")
+            .arg("update_handoff::launch_agent_file_limit_migration")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(directory.path().join("home/Library/LaunchAgents").is_dir());
+        return;
+    };
+
+    let root = std::path::PathBuf::from(root);
+    let home = home_dir_required().unwrap();
+    assert_eq!(home, root.join("home"));
+    let id = std::env::var("CODEX_GATEWAY_SERVICE_ID").unwrap();
+    assert!(id.starts_with("test-"));
+    let path = home
+        .join("Library/LaunchAgents")
+        .join(format!("local.codex-mixin.{id}.service.plist"));
+    let cli = common::cli(&root);
+    let codex_home = root.join("codex");
+    let spec = StartupServiceSpec {
+        executable: std::path::Path::new(cli.get_program()),
+        log_file: &root.join("gateway.log"),
+        config_path: &root.join("config.json"),
+        saved_location: None,
+        codex_home: Some(&codex_home),
+    };
+    install_startup_service(&spec).unwrap();
+    let output = Command::new("/usr/bin/plutil")
+        .args(["-convert", "json", "-o", "-", "--"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let mut plist: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(plist["SoftResourceLimits"]["NumberOfFiles"], 1024);
+    assert!(plist.get("HardResourceLimits").is_none());
+    assert!(startup_service_status(&spec).unwrap().current);
+
+    // A previously generated agent still belongs to this gateway. Only its
+    // definition needs refreshing. Respect a larger explicit soft limit.
+    plist.as_object_mut().unwrap().remove("SoftResourceLimits");
+    fs::write(&path, plist.to_string()).unwrap();
+    assert!(startup_service_matches_gateway(&spec, None).unwrap());
+    assert!(!startup_service_status(&spec).unwrap().current);
+    plist["SoftResourceLimits"] = json!({"NumberOfFiles": 256});
+    fs::write(&path, plist.to_string()).unwrap();
+    assert!(!startup_service_status(&spec).unwrap().current);
+    plist["SoftResourceLimits"]["NumberOfFiles"] = json!(4096);
+    fs::write(&path, plist.to_string()).unwrap();
+    assert!(startup_service_status(&spec).unwrap().current);
+}

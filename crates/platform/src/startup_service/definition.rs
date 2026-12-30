@@ -8,6 +8,9 @@ use anyhow::bail;
 use serde::Deserialize;
 
 const LAUNCHD_LABEL: &str = "local.codex-mixin.service";
+// A user LaunchAgent can inherit only 256 descriptors. Each active Responses
+// WebSocket can hold both a client socket and an upstream connection.
+const LAUNCHD_SOFT_FILE_LIMIT: u64 = 1024;
 pub(super) const LAUNCHD_THROTTLE_SECONDS: i64 = 10;
 const SYSTEMD_UNIT_NAME: &str = "codex-mixin.service";
 const WINDOWS_TASK_NAME: &str = "Codex Mixin Gateway";
@@ -170,6 +173,9 @@ pub(super) fn render_launchd_plist(
   <key>RunAtLoad</key>\n  <true/>\n\
   <key>KeepAlive</key>\n  <dict>\n    <key>SuccessfulExit</key>\n    <false/>\n  </dict>\n\
   <key>ThrottleInterval</key>\n  <integer>{LAUNCHD_THROTTLE_SECONDS}</integer>\n\
+  <key>SoftResourceLimits</key>\n  <dict>\n\
+    <key>NumberOfFiles</key>\n    <integer>{LAUNCHD_SOFT_FILE_LIMIT}</integer>\n\
+  </dict>\n\
   <key>ProcessType</key>\n  <string>Background</string>\n\
   <key>StandardOutPath</key>\n  <string>/dev/null</string>\n\
   <key>StandardErrorPath</key>\n  <string>/dev/null</string>\n\
@@ -188,6 +194,13 @@ pub(super) fn launchd_program(
     plist: &serde_json::Value,
     spec: &StartupServiceSpec<'_>,
 ) -> anyhow::Result<Option<String>> {
+    // The limit determines freshness, not ownership during an upgrade.
+    if plist["SoftResourceLimits"]["NumberOfFiles"]
+        .as_u64()
+        .is_none_or(|limit| limit < LAUNCHD_SOFT_FILE_LIMIT)
+    {
+        return Ok(None);
+    }
     launchd_matching_program(plist, spec, false)
 }
 
