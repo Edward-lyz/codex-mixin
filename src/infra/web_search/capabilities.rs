@@ -269,16 +269,47 @@ impl WebSearchCapabilities {
                 .models
                 .read()
                 .expect("web search capability lock poisoned");
+            let explicit_probe_models: HashSet<&str> = capabilities
+                .iter()
+                .filter(|(_, value)| is_explicit_decision(value))
+                .map(|(key, _)| key.as_str())
+                .collect();
+            // `ModelInfo.supports_web_search` may already carry an earlier probe
+            // cache annotation. Read catalog verdicts from the provider's cached
+            // catalog (or from ModelInfo entries not filled by probe results).
+            let catalog_declared_models: HashSet<&str> = model_targets
+                .iter()
+                .filter(|(model, provider, upstream_model)| {
+                    provider
+                        .definition()
+                        .cached_models
+                        .iter()
+                        .find(|m| &m.id == upstream_model)
+                        .is_some_and(|m| m.supports_web_search.is_some())
+                        || (declared_models.contains(model.as_str())
+                            && !explicit_probe_models.contains(model.as_str()))
+                })
+                .map(|(model, _, _)| model.as_str())
+                .collect();
             model_targets
                 .iter()
-                // Probes are paid completions; providers whose catalog states
-                // real capabilities are never probed, even when forced.
-                // The dedicated probe only speaks Anthropic Messages. A route
-                // using another protocol was not tested, even under --force.
-                .filter(|(_, provider, upstream_model)| {
-                    !provider.definition().declares_model_capabilities()
-                        && provider.endpoint_for_model(upstream_model).protocol
-                            == ProviderProtocol::AnthropicMessages
+                // Probes are paid completions; models whose catalog declares a
+                // boolean verdict are never probed, even when forced. Models
+                // whose catalog leaves web search unknown (`supports_web_search`
+                // unset, such as Baidu OneAPI's empty capability_set) are decided
+                // by explicit probes, but only on adapters that speak plain
+                // Anthropic Messages HTTP: Kiro and native plugins run their own
+                // wire protocols despite an AnthropicMessages logical label.
+                // Another protocol is never tested, even under --force.
+                .filter(|(model, provider, upstream_model)| {
+                    let definition = provider.definition();
+                    let direct_messages = provider.endpoint_for_model(upstream_model).protocol
+                        == ProviderProtocol::AnthropicMessages
+                        && definition.preset_id.as_deref() != Some("kiro")
+                        && definition.native_plugin_id.is_none();
+                    !(definition.declares_model_capabilities()
+                        && catalog_declared_models.contains(model.as_str()))
+                        && direct_messages
                 })
                 .filter(|(model, _, _)| {
                     force
