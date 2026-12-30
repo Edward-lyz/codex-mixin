@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Linux boundary fixture: only systemctl is mocked; clients and gateways are real."""
 
-import base64, fcntl, json, os, pathlib, shlex, signal, socket, struct, subprocess, sys, time
+import base64, fcntl, json, math, os, pathlib, shlex, signal, socket, struct, subprocess, sys, time
 import urllib.error, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
@@ -311,7 +311,15 @@ def run(cli, root):
         (root / "fail-start").unlink()
         output(handoff(b))
         assert req(bind)[0] == 200 and runtime(b)["pid"] != old_b["pid"]
-        assert result() == finished and not status(b)["gateway_update_pending"]
+        restored = result()
+        for after, before in zip(restored["results"], finished["results"], strict=True):
+            # A cached f64 and its persisted JSON round-trip may differ by one ULP.
+            actual, expected = after.pop("tps"), before.pop("tps")
+            assert actual == expected or (
+                actual is not None and expected is not None and abs(actual - expected) <= math.ulp(expected)
+            ), (actual, expected)
+        assert restored == finished, (restored, finished)
+        assert not status(b)["gateway_update_pending"]
 
         # A user stop cancels the failed handoff even if the manager recovers.
         older(b)
