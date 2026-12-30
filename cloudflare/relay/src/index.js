@@ -156,21 +156,32 @@ export class Relay extends DurableObject {
     this.checkpoint = this.daily?.used ?? 0;
     this.reservedWrites = this.daily?.writes ?? 0;
     if (this.daily) {
-      // Sharded v1 persisted the previous base and cap separately. Only their
-      // difference survives a base change. Never infer a grant from cap alone.
-      const { base, cap, exhausted, pending } = this.daily;
-      this.daily.granted ??= base === undefined ? 0 : Math.max(0, cap - base);
-      this.daily.rebalanceExhausted ??= exhausted ?? false;
-      this.daily.writes ??= 0;
-      this.daily.dailyFails ??= 0;
-      this.daily.rebalanceFails ??= 0;
-      this.daily.retryAfter ??= 0;
-      delete this.daily.cap;
-      delete this.daily.base;
-      delete this.daily.exhausted;
-      for (const host of ctx.getWebSockets("host"))
-        this.#restoreShard(host.deserializeAttachment());
-      if (pending) {
+      // Keep one ledger format across deployments. Rolled-back v1 will
+      // update cap and exhausted itself; a second copy would go stale.
+      const shard = this.daily;
+      const { base, cap, exhausted, pending, used, writes, seq } = shard;
+      if (![base, cap, used, writes, seq, shard.dailyFails ?? 0,
+        shard.rebalanceFails ?? 0, shard.retryAfter ?? 0]
+        .every((n) => Number.isSafeInteger(n) && n >= 0) ||
+        cap < base || base > LIMITS.SHARD_CREDITS || cap - base > LIMITS.REBALANCE_CREDITS ||
+        typeof exhausted !== "boolean" || !pending || typeof pending !== "object" ||
+        Array.isArray(pending)) {
+        // Do not turn unknown counters into an unlimited cap or a fresh day.
+        this.invalidLedger = true;
+        return;
+      }
+      shard.base = Math.min(base, this.limits.SHARD_CREDITS);
+      shard.cap = shard.base + Math.min(cap - base, this.limits.REBALANCE_CREDITS);
+      shard.dailyFails ??= 0;
+      shard.rebalanceFails ??= 0;
+      shard.retryAfter ??= 0;
+      let legacyHost = false;
+      for (const host of ctx.getWebSockets("host")) {
+        const state = host.deserializeAttachment();
+        if (state?.slot === undefined) legacyHost = true;
+        else this.#restoreShard(state);
+      }
+      if (legacyHost) {
         // Sharded v1 used the same host tags, but no u16 slot attachments.
         for (const ws of ctx.getWebSockets())
           if (ws.readyState === WebSocket.OPEN && ws.deserializeAttachment()?.slot === undefined)
@@ -184,10 +195,6 @@ export class Relay extends DurableObject {
     const row = this.kv.get("daily");
     if (!this.pool && row?.opens !== undefined && row.day < today())
       await this.ctx.storage.deleteAll();
-  }
-
-  get cap() {
-    return this.limits.SHARD_CREDITS + this.daily.granted;
   }
 
   #restoreShard(state) {
@@ -226,19 +233,23 @@ export class Relay extends DurableObject {
 
   #rollover() {
     const day = today();
-    if (this.daily?.day === day) return;
+    if (this.daily?.day === day) return !this.invalidLedger;
+    if (this.daily !== undefined && (!Number.isSafeInteger(this.daily?.day) ||
+        this.daily.day < 0 || this.daily.day > day)) return false;
+    this.invalidLedger = false;
     if (this.pool) {
       this.daily = { day, used: 0, writes: 0, seqs: {} };
     } else {
       this.daily = {
-        day, used: 0, granted: 0, seq: 0, writes: 0, rebalanceExhausted: false,
+        day, used: 0, base: this.limits.SHARD_CREDITS, cap: this.limits.SHARD_CREDITS,
+        seq: 0, writes: 0, exhausted: false, pending: {},
         dailyFails: 0, rebalanceFails: 0, retryAfter: 0,
       };
       this.checkpoint = 0;
       this.shardVer = 0;
       this.reservedWrites = 0;
       this.rooms.clear();
-      if (!this.limits.SHARD_WRITES) return;
+      if (!this.limits.SHARD_WRITES) return true;
       // Reserve one write for the new ledger even if the operator lowered
       // the daily ceiling below the number of old room rows.
       this.ctx.storage.transactionSync(() => {
@@ -250,6 +261,7 @@ export class Relay extends DurableObject {
       const host = this.#socket("host");
       if (host) this.#stampShard(host);
     }
+    return true;
   }
 
   #room(pin, closing) {
@@ -262,17 +274,26 @@ export class Relay extends DurableObject {
       // A live host attachment survives both hibernation and UTC rollover.
       const host = this.#socket("h:" + pin)?.deserializeAttachment() ??
         (row?.epoch === closing?.epoch ? closing : undefined);
-      // v1 stored pending room reservations in KV and used millisecond epochs.
-      // Carry usage forward but start the new wire format in its u32 range.
-      const reserved = this.daily.pending?.[pin]?.[1] ?? 0;
+      // A crashed v1 host may have reserved its epoch only in KV. Keep
+      // the same monotonic millisecond range in SQLite in both directions.
+      const pending = this.daily.pending[pin];
+      if (pending !== undefined && (!Array.isArray(pending) || pending.length !== 2 ||
+          !pending.every((n) => Number.isSafeInteger(n) && n >= 0))) return null;
+      const [reservedEpoch = 0, reserved = 0] = pending ?? [];
+      const dayStart = this.daily.day * DAY;
+      // A lower operator limit must not invalidate previously legal usage.
+      if (reserved > LIMITS.ROOM_HARD_CREDITS ||
+          (row && (!Number.isSafeInteger(row.used) || row.used < 0 ||
+          row.used > LIMITS.ROOM_HARD_CREDITS ||
+          !Number.isSafeInteger(row.epoch) || row.epoch < 0)) ||
+          Math.max(row?.epoch ?? 0, reservedEpoch) > dayStart + EPOCHS_PER_DAY) return null;
       // SQL holds a reservation, so only a matching live epoch can recover
       // the smaller exact debit. A cold restart consumes the reservation.
       const live = host?.day === this.daily.day && host.epoch === row?.epoch &&
         typeof host.used === "number";
       const checkpoint = Math.max(row?.used ?? 0, reserved, live ? host.checkpoint ?? 0 : 0);
       const used = live ? host.used : checkpoint;
-      const epoch = host?.epoch ??
-        (row?.epoch <= 0xffffffff ? row.epoch : this.daily.day * EPOCHS_PER_DAY);
+      const epoch = host?.epoch ?? Math.max(dayStart, row?.epoch ?? 0, reservedEpoch);
       room = { used, checkpoint, epoch };
       this.rooms.set(pin, room);
     }
@@ -286,7 +307,7 @@ export class Relay extends DurableObject {
     this.sql.exec(`INSERT INTO room_usage VALUES (?, ?, ?, ?)
       ON CONFLICT(day, pin) DO UPDATE SET used = excluded.used, epoch = excluded.epoch`,
       this.daily.day, pin, checkpoint, room.epoch);
-    if (this.daily.pending) delete this.daily.pending[pin];
+    delete this.daily.pending[pin];
     room.checkpoint = checkpoint;
     return true;
   }
@@ -334,14 +355,14 @@ export class Relay extends DurableObject {
           { signal: AbortSignal.timeout(RPC_TIMEOUT) },
         );
         if (result.status === 429) {
-          shard.rebalanceExhausted = true;
+          shard.exhausted = true;
         } else {
           if (!result.ok) throw new Error("rebalance");
           const grant = await result.json();
           if (grant?.seq !== seq || !Number.isSafeInteger(grant.credits) ||
               grant.credits <= 0 || grant.credits > this.limits.REBALANCE_CHUNK_CREDITS)
             throw new Error("grant");
-          shard.granted += grant.credits;
+          shard.cap += grant.credits;
           shard.seq = seq;
         }
         shard.dailyFails--;
@@ -363,20 +384,22 @@ export class Relay extends DurableObject {
   #spend(pin, cost, room, host, retry) {
     const shard = this.daily;
     if (shard.writes >= this.limits.SHARD_WRITES) return "shard";
-    const canBorrow = !shard.rebalanceExhausted && this.limits.SHARD_CREDITS &&
+    // Lowering the base to zero need not erase an existing grant. Match v1
+    // on whether a shard with a positive residual cap can still refill.
+    const canBorrow = !shard.exhausted && shard.cap > 0 &&
       this.limits.REBALANCE_CREDITS && this.limits.REBALANCE_CHUNK_CREDITS;
     const cooling = shard.dailyFails >= REBALANCE_MAX_FAILS ||
       (shard.retryAfter && Date.now() < shard.retryAfter);
     // Each refill must be able to persist both the request and its answer.
     const refillWrites = 2;
-    if (shard.used + cost > this.cap) {
+    if (shard.used + cost > shard.cap) {
       if (!canBorrow || shard.writes + refillWrites > this.limits.SHARD_WRITES) return "shard";
       if (cooling || !retry) return "transient";
       return this.#rebalance(pin, retry);
     }
     // Checkpoint *ahead* so eviction cannot refund a partial batch. On a
     // normal host close the exact room usage replaces its reservation.
-    const busy = shard.used >= this.cap * BORROW_UNTIL;
+    const busy = shard.used >= shard.cap * BORROW_UNTIL;
     shard.used += cost;
     const limit = this.limits.ROOM_HARD_CREDITS;
     const admitted = room && this.limits.ROOM_SOFT_CREDITS && room.used + cost <= limit &&
@@ -386,12 +409,12 @@ export class Relay extends DurableObject {
     if (!admitted) host ??= this.#socket("host");
     if (!host && !admitted) this.#saveShard(shard.used, true);
     else if (shard.used > this.checkpoint) {
-      this.#saveShard(Math.min(this.cap, shard.used + SHARD_FLUSH - cost));
+      this.#saveShard(Math.min(shard.cap, shard.used + SHARD_FLUSH - cost));
     }
     if (admitted) {
       room.used += cost;
       // Persist the new epoch with its first reservation, before READY.
-      if (!host) room.epoch = (room.epoch + 1) >>> 0;
+      if (!host) room.epoch++;
       if ((!host || room.used > room.checkpoint) &&
           !this.#flushRoom(pin, room, Math.min(limit, room.used + ROOM_FLUSH - cost))) {
         const survivor = host ?? this.#socket("host");
@@ -401,7 +424,7 @@ export class Relay extends DurableObject {
     }
     if (host) this.#stampShard(host);
     if (room && !admitted) return "room";
-    if (retry && canBorrow && !cooling && shard.used >= this.cap * REFILL_AT &&
+    if (retry && canBorrow && !cooling && shard.used >= shard.cap * REFILL_AT &&
         shard.writes + refillWrites <= this.limits.SHARD_WRITES)
       this.ctx.waitUntil(this.#rebalance(pin));
   }
@@ -417,7 +440,7 @@ export class Relay extends DurableObject {
   fetch(req) {
     const url = new URL(req.url);
     if (this.pool) {
-      this.#rollover();
+      if (!this.#rollover()) return unavailable();
       return this.#grant(url);
     }
     const match = endpoint.exec(url.pathname);
@@ -427,10 +450,11 @@ export class Relay extends DurableObject {
   }
 
   #open(role, pin, allowRetry) {
-    this.#rollover();
+    if (!this.#rollover()) return unavailable();
     const host = this.#socket("h:" + pin);
     if (role === "host" && host) return reject(409);
     const room = host || role === "host" ? this.#room(pin) : undefined;
+    if (room === null) return unavailable();
     if (host && this.ctx.getWebSockets("c:" + pin)
       .filter((ws) => ws.readyState === WebSocket.OPEN &&
         ws.deserializeAttachment().epoch === room.epoch).length >= MAX_CLIENTS_PER_ROOM)
@@ -455,7 +479,10 @@ export class Relay extends DurableObject {
       this.#stampShard(peer, { role, pin, epoch: room.epoch, slot: 0 });
       const ready = new Uint8Array(5); // READY opcode + big-endian u32 epoch.
       ready[0] = READY;
-      new DataView(ready.buffer).setUint32(1, room.epoch);
+      // Compact only the READY wire value. The host registration count
+      // within the UTC day fits in EPOCHS_PER_DAY even across rollbacks.
+      const day = this.daily.day;
+      new DataView(ready.buffer).setUint32(1, day * EPOCHS_PER_DAY + (room.epoch - day * DAY));
       peer.send(ready);
     } else {
       const state = host.deserializeAttachment();
@@ -549,9 +576,9 @@ export class Relay extends DurableObject {
     for (const peer of this.ctx.getWebSockets("c:" + pin))
       if (peer.deserializeAttachment().epoch === epoch)
         this.#closeClient(peer, code, reason, false);
-    this.#rollover();
+    if (!this.#rollover()) return;
     const room = this.#room(pin, state);
-    if (room.epoch === epoch) {
+    if (room?.epoch === epoch) {
       this.#flushRoom(pin, room);
       this.rooms.delete(pin);
     }
@@ -566,8 +593,10 @@ export class Relay extends DurableObject {
     if (slot === undefined) return ws.close(1008, "upgrade required");
     const host = this.#socket("h:" + pin, epoch);
     if (!host) return ws.close(1001, "offline");
-    this.#rollover();
-    const denial = this.#spend(pin, 1, this.#room(pin), host,
+    if (!this.#rollover()) return this.#closeRoom(host, 1013, "relay budget unavailable");
+    const room = this.#room(pin);
+    if (!room) return this.#closeRoom(host, 1013, "relay budget unavailable");
+    const denial = this.#spend(pin, 1, room, host,
       allowRetry && (() => this.webSocketMessage(ws, buffer, false)));
     if (denial instanceof Promise) return denial;
     if (denial) return this.#closeRoom(host, 1013, "relay budget unavailable");
