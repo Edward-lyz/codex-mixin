@@ -192,7 +192,9 @@ checkpoint 绑定会话与 revision：
 Codex 的 Responses Lite 会把本轮工具目录放在输入开头的 `additional_tools`。展开本地
 checkpoint 时，网关保留当前请求声明的工具；例如从使用顶层 `tools` 的模型切到官方模型，
 不用重开会话。同一 WebSocket 上引用上一条响应的增量帧可以沿用该目录。如果上一轮混用多次
-工具更新或限制了 `tool_choice`，增量帧应重新声明工具，或发送完整请求。
+工具更新或限制了 `tool_choice`，增量帧应重新声明工具，或发送完整请求。HTTP 和重连后的
+WebSocket 仅凭 `previous_response_id` 可以找回聊天历史；如果此轮仍使用 Lite，还需要当前
+工具声明（可以明确为空），或明确禁用工具。
 
 关闭开关后不再签发新 checkpoint，原流程（模型摘要或官方 compact）恢复；但归档已
 存在的会话仍能展开并读取 checkpoint：此时不注入内部工具与指引、只跑一轮，历史照常

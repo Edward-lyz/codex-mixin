@@ -3137,7 +3137,7 @@ async fn checkpoint_ws_does_not_reactivate_a_narrowed_inventory() {
     let metadata = json!({"ws_request_header_x_openai_internal_codex_responses_lite":"true"});
     let mut body = official_follow_up(&checkpoint, Some(&lite_inventory("exec")));
     body["type"] = json!("response.create");
-    body["tool_choice"] = json!("none");
+    body["tool_choice"] = json!("auto");
     body["client_metadata"] = metadata.clone();
     socket
         .send(WsMessage::Text(body.to_string().into()))
@@ -3150,7 +3150,20 @@ async fn checkpoint_ws_does_not_reactivate_a_narrowed_inventory() {
         .find(|v| v["type"] == "response.completed")
         .unwrap()["response"]["id"]
         .clone();
-    let delta = json!({"type":"response.create","model":"gpt-6.3-astra","previous_response_id":id,"input":[],"client_metadata":metadata});
+    let mut delta = json!({"type":"response.create","model":"gpt-6.3-astra","previous_response_id":id,"input":[{"type":"message","role":"user","content":"pause tools"}],"client_metadata":metadata,"tool_choice":"none"});
+    socket
+        .send(WsMessage::Text(delta.to_string().into()))
+        .await
+        .unwrap();
+    let paused = websocket_response_frames(&mut socket).await;
+    let paused = paused
+        .iter()
+        .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+        .find(|r| r["type"] == "response.completed")
+        .unwrap();
+    assert!(wire_inventories(requests.lock().unwrap().last().unwrap()).is_empty());
+    delta["previous_response_id"] = paused["response"]["id"].clone();
+    delta["tool_choice"] = json!("auto");
     socket
         .send(WsMessage::Text(delta.to_string().into()))
         .await
@@ -3160,5 +3173,126 @@ async fn checkpoint_ws_does_not_reactivate_a_narrowed_inventory() {
         error.contains("response.failed") && error.contains("resend the full request"),
         "{error}"
     );
-    assert_eq!(requests.lock().unwrap().len(), 1);
+    assert_eq!(requests.lock().unwrap().len(), 2);
+}
+
+/// Each call starts a new socket (or independent HTTP request); this reaches
+/// the durable response-id reconstruction rather than same-socket inheritance.
+async fn unbound_lite_turn(gateway: &str, thread: &str, websocket: bool, mut body: Value) -> Value {
+    if websocket {
+        let mut handshake = format!("{}/v1/responses", gateway.replacen("http://", "ws://", 1))
+            .into_client_request()
+            .unwrap();
+        handshake
+            .headers_mut()
+            .insert(header::AUTHORIZATION, "Bearer gateway-key".parse().unwrap());
+        handshake
+            .headers_mut()
+            .insert("x-session-id", thread.parse().unwrap());
+        let (mut socket, _) = connect_async(handshake).await.unwrap();
+        body["type"] = json!("response.create");
+        body["client_metadata"] =
+            json!({"ws_request_header_x_openai_internal_codex_responses_lite":"true"});
+        socket
+            .send(WsMessage::Text(body.to_string().into()))
+            .await
+            .unwrap();
+        let frames = websocket_response_frames(&mut socket).await;
+        return serde_json::from_str(frames.last().unwrap()).unwrap();
+    }
+    let response = reqwest::Client::new()
+        .post(format!("{gateway}/v1/responses"))
+        .bearer_auth("gateway-key")
+        .header("x-session-id", thread)
+        .header("x-openai-internal-codex-responses-lite", "true")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    if response.status() != StatusCode::OK {
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        return json!({"error":response.text().await.unwrap()});
+    }
+    let mut bytes = response.bytes().await.unwrap().to_vec();
+    drain_events(&mut bytes)
+        .into_iter()
+        .filter_map(|event| serde_json::from_str::<Value>(&event.data).ok())
+        .find(|event| event["type"] == "response.completed" || event["type"] == "response.failed")
+        .expect("no terminal event")
+}
+
+#[tokio::test]
+async fn checkpoint_unbound_lite_chains_use_only_the_current_scope() {
+    for websocket in [false, true] {
+        let LiteGateway {
+            gateway,
+            requests,
+            _auth,
+            ..
+        } = lite_gateway().await;
+        let thread = "unbound-lite-chain";
+        let cp = switch_checkpoint(&gateway, thread, true).await;
+        let open = official_follow_up(&cp, Some(&lite_inventory("current")));
+        let first = unbound_lite_turn(&gateway, thread, websocket, open).await;
+        assert_eq!(first["type"], "response.completed");
+        let mut next = json!({"model":"gpt-6.3-astra","stream":true,"previous_response_id":first["response"]["id"],"input":[{"type":"message","role":"user","content":"never-append-rejected-input"}]});
+        let foreign = unbound_lite_turn(&gateway, "other-owner", websocket, next.clone()).await;
+        assert!(
+            foreign.to_string().contains("belongs to context session"),
+            "{foreign}"
+        );
+        let unknown_body = {
+            let mut b = next.clone();
+            b["previous_response_id"] = json!("resp_unknown");
+            b
+        };
+        let unknown = unbound_lite_turn(&gateway, thread, websocket, unknown_body).await;
+        assert!(
+            unknown.to_string().contains("unknown response id"),
+            "{unknown}"
+        );
+        let omitted = unbound_lite_turn(&gateway, thread, websocket, next.clone()).await;
+        assert!(
+            omitted.to_string().contains("resend the full request"),
+            "{omitted}"
+        );
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        next["input"][0]["content"] = json!("accepted-input");
+        let replacement = lite_inventory("new-only");
+        for case in 0..4 {
+            let mut body = next.clone();
+            let expected = match case {
+                0 => {
+                    body["tools"] = json!([]);
+                    None
+                }
+                1 => {
+                    body["input"]
+                        .as_array_mut()
+                        .unwrap()
+                        .insert(0, replacement.clone());
+                    Some(&replacement)
+                }
+                2 => {
+                    body["tool_choice"] = json!("none");
+                    None
+                }
+                _ => {
+                    body = official_follow_up(&cp, Some(&replacement));
+                    Some(&replacement)
+                }
+            };
+            let done = unbound_lite_turn(&gateway, thread, websocket, body).await;
+            assert_eq!(done["type"], "response.completed", "{done}");
+            next["previous_response_id"] = done["response"]["id"].clone();
+            let posts = requests.lock().unwrap();
+            let last = posts.last().unwrap();
+            assert_eq!(
+                wire_inventories(last),
+                expected.into_iter().collect::<Vec<_>>()
+            );
+            assert!(!last.to_string().contains("obsolete"));
+            assert!(!last.to_string().contains("never-append-rejected-input"));
+        }
+    }
 }
