@@ -81,6 +81,7 @@ impl ChainScope {
 pub(crate) struct CheckpointTools {
     current: Option<Value>,
     updates: Vec<Value>,
+    project_read_only_leading: bool,
     pub(crate) chain_scope: ChainScope,
 }
 
@@ -111,11 +112,34 @@ impl CheckpointTools {
         } else {
             ChainScope::Ready
         };
+        // For local translation of a read-only checkpoint, the archived
+        // assistant/user transitions must not invalidate this newly supplied
+        // leading declaration. Only project the single live snapshot when
+        // the ordinary declaration selector still selects that very item.
+        // Explicit top-level declarations and later updates keep precedence.
+        let project_read_only_leading = current
+            .and_then(|item| item["tools"].as_array())
+            .is_some_and(|declared| {
+                body.get("tools").is_none()
+                    && input.iter().filter(|item| is_inventory(item)).count() == 1
+                    && crate::protocol::convert::current_tool_declarations(body)
+                        .is_ok_and(|selected| std::ptr::eq(selected, declared.as_slice()))
+            });
         Some(Self {
             current: current.cloned(),
             updates,
+            project_read_only_leading,
             chain_scope,
         })
+    }
+
+    /// A verified checkpoint's sole, still-current Lite inventory can be
+    /// projected to top-level declarations for local protocol conversion.
+    pub(crate) fn read_only_leading_tools(&self) -> Option<&Value> {
+        if !self.project_read_only_leading {
+            return None;
+        }
+        self.current.as_ref()?.get("tools")
     }
 
     pub(crate) fn apply(&self, input: &mut Vec<Value>) {
