@@ -384,10 +384,12 @@ impl ContextEngine {
         response_id: &str,
         incoming: Vec<Value>,
         window_tokens: u64,
+        scope: super::client_tools::ChainScope,
     ) -> Result<TurnView> {
         let mut store = self.lock()?;
         let Some(owner) = store.response_owner(response_id)? else {
             require_client_history(&store, session, response_id, &incoming)?;
+            scope.check()?;
             drop(store);
             return self.current_view(session, window_tokens, Some(Cow::Owned(incoming)));
         };
@@ -397,6 +399,9 @@ impl ContextEngine {
                 session_display_name(&owner)
             );
         }
+        // Validate scope after the original ownership check but before sync_history
+        // can append a rejected delta or alter the next response anchor.
+        scope.check()?;
         if has_client_history(&incoming) {
             let (history_len, overlap) =
                 store.history_prefix(session, &incoming, fingerprint, 0)?;

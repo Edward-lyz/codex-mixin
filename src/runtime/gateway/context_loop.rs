@@ -15,7 +15,7 @@ use crate::context::ContextEngine;
 use crate::context::TurnSample;
 use crate::context::TurnView;
 use crate::context::checkpoint;
-use crate::context::client_tools::CheckpointTools;
+use crate::context::client_tools::{ChainScope, CheckpointTools};
 use crate::context::guidance::{GUIDANCE, GUIDANCE_WITHOUT_TOOLS};
 use crate::context::types::{SESSION_SEPARATOR, TOOL_COMPRESS, TOOL_DECOMPRESS, is_context_tool};
 use crate::error::GatewayError;
@@ -73,14 +73,7 @@ impl FusionContextTurn {
             return Ok(None);
         };
         // Fusion reuses the client input across drafts, unlike a single request.
-        let view = context_input(
-            &run.engine,
-            &run.session,
-            headers,
-            ContextBody::Preserve(body),
-            run.window_tokens,
-        )
-        .await?;
+        let view = run.input(headers, ContextBody::Preserve(body)).await?;
         let client_input_len = match &body["input"] {
             Value::Array(items) => items.len(),
             Value::String(_) => 1,
@@ -212,6 +205,27 @@ impl ContextRun {
         }))
     }
 
+    async fn input(
+        &self,
+        headers: &HeaderMap,
+        body: ContextBody<'_>,
+    ) -> Result<TurnView, GatewayError> {
+        let scope = self
+            .checkpoint_tools
+            .as_ref()
+            .map(|t| t.chain_scope)
+            .unwrap_or_default();
+        context_input_scoped(
+            &self.engine,
+            &self.session,
+            headers,
+            body,
+            self.window_tokens,
+            scope,
+        )
+        .await
+    }
+
     pub(crate) async fn stream(
         self,
         executor: GatewayExecutor,
@@ -229,14 +243,9 @@ impl ContextRun {
                 plan.body["tools"] = Value::Array(declared.to_owned());
             }
         }
-        let view = context_input(
-            &self.engine,
-            &self.session,
-            &headers,
-            ContextBody::Consume(&mut plan.body),
-            self.window_tokens,
-        )
-        .await?;
+        let view = self
+            .input(&headers, ContextBody::Consume(&mut plan.body))
+            .await?;
         self.stream_with_view(executor, plan, headers, view, None)
             .await
     }
@@ -252,7 +261,7 @@ impl ContextRun {
         let provisional = stage_advisory.is_some();
         let appended = stage_advisory.unwrap_or_default();
         // Apply only after the context engine verifies the checkpoint owner
-        // and anchor. Never write the current wire inventory into the archive.
+        // and anchor. The projection changes only this outbound view.
         let mut view = view;
         if let Some(tools) = &self.checkpoint_tools {
             tools.apply(&mut view.items);
@@ -1008,6 +1017,26 @@ pub(crate) async fn context_input(
     request: ContextBody<'_>,
     window_tokens: u64,
 ) -> Result<TurnView, GatewayError> {
+    // Compaction only reconstructs history; it never invokes the client's tools.
+    context_input_scoped(
+        engine,
+        session,
+        headers,
+        request,
+        window_tokens,
+        ChainScope::Ready,
+    )
+    .await
+}
+
+async fn context_input_scoped(
+    engine: &Arc<ContextEngine>,
+    session: &str,
+    headers: &HeaderMap,
+    request: ContextBody<'_>,
+    window_tokens: u64,
+    scope: ChainScope,
+) -> Result<TurnView, GatewayError> {
     let body: &Value = match &request {
         ContextBody::Consume(body) => body,
         ContextBody::Preserve(body) => body,
@@ -1043,7 +1072,7 @@ pub(crate) async fn context_input(
             parent_session.as_deref(),
             allow_desktop_fork,
             input,
-            previous.as_deref(),
+            previous.as_deref().map(|id| (id, scope)),
             window_tokens,
         )
     })
@@ -1076,7 +1105,7 @@ fn prepare_context_input(
     parent_session: Option<&str>,
     allow_desktop_fork: bool,
     input: Option<Value>,
-    previous: Option<&str>,
+    previous: Option<(&str, ChainScope)>,
     window_tokens: u64,
 ) -> Result<TurnView, GatewayError> {
     let incoming = match input {
@@ -1111,8 +1140,8 @@ fn prepare_context_input(
             .map_err(|error| GatewayError::BadRequest(error.to_string()));
     }
     match previous {
-        Some(previous) => engine
-            .begin_chained_turn(session, previous, incoming, window_tokens)
+        Some((previous, scope)) => engine
+            .begin_chained_turn(session, previous, incoming, window_tokens, scope)
             .map_err(|error| GatewayError::BadRequest(error.to_string())),
         None => engine
             .current_view(session, window_tokens, Some(Cow::Owned(incoming)))

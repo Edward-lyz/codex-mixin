@@ -32,6 +32,15 @@ impl DeltaInventory {
             .enumerate()
             .filter(|(_, item)| is_inventory(item));
         match inventories.next() {
+            None if body["tools"].is_null()
+                && body
+                    .get("tool_choice")
+                    .is_some_and(|choice| choice != "auto") =>
+            {
+                // An omitted inventory on a disabled turn is not a known empty
+                // inventory. Switching back to auto must re-declare the scope.
+                Self::FullRequestRequired
+            }
             None => Self::Absent,
             Some((0, item))
                 if inventories.next().is_none()
@@ -47,28 +56,65 @@ impl DeltaInventory {
     }
 }
 
+/// Per-response authority for a request naming a stored response id. The body
+/// and response id prove history, not the previous socket's active tool scope.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) enum ChainScope {
+    #[default]
+    Ready,
+    NeedDeclaration,
+}
+
+pub(crate) const RESEND_SCOPE: &str =
+    "resend the full request with its current tool declarations and tool_choice";
+
+impl ChainScope {
+    pub(crate) fn check(self) -> anyhow::Result<()> {
+        anyhow::ensure!(matches!(self, Self::Ready), RESEND_SCOPE);
+        Ok(())
+    }
+}
+
 /// Only the live request may authorize a declaration on a reconstructed view.
 /// Preserve explicit post-checkpoint updates in their original positions.
 #[derive(Debug)]
 pub(crate) struct CheckpointTools {
     current: Option<Value>,
     updates: Vec<Value>,
+    pub(crate) chain_scope: ChainScope,
 }
 
 impl CheckpointTools {
     pub(crate) fn from_request(body: &Value, lite: bool) -> Option<Self> {
-        let input = body["input"].as_array()?;
-        let anchor = input.iter().rposition(checkpoint::is_checkpoint_item)?;
+        let input = body["input"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        let anchor = input.iter().rposition(checkpoint::is_checkpoint_item);
+        let unbound = anchor.is_none() && lite && body["previous_response_id"].is_string();
+        if anchor.is_none() && !unbound {
+            return None;
+        }
+        let current = input
+            .first()
+            .filter(|item| anchor != Some(0) && lite && is_inventory(item));
+        let first_update = anchor.map_or(usize::from(current.is_some()), |i| i + 1);
+        let updates: Vec<_> = input[first_update..]
+            .iter()
+            .filter(|item| is_inventory(item))
+            .cloned()
+            .collect();
+        let chain_scope = if unbound
+            && current.is_none()
+            && updates.is_empty()
+            && !body["tools"].is_array()
+            && body["tool_choice"] != "none"
+        {
+            ChainScope::NeedDeclaration
+        } else {
+            ChainScope::Ready
+        };
         Some(Self {
-            current: input[..anchor]
-                .first()
-                .filter(|item| lite && is_inventory(item))
-                .cloned(),
-            updates: input[anchor + 1..]
-                .iter()
-                .filter(|item| is_inventory(item))
-                .cloned()
-                .collect(),
+            current: current.cloned(),
+            updates,
+            chain_scope,
         })
     }
 

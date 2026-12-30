@@ -9,7 +9,7 @@ use super::super::AppState;
 use super::super::auth::stable_session_routing;
 use super::super::compact;
 use super::{ResponsesWsContext, take_custom_request_input};
-use crate::context::client_tools::{DeltaInventory, is_inventory};
+use crate::context::client_tools::{DeltaInventory, RESEND_SCOPE, is_inventory};
 use crate::error::{ErrorReason, GatewayError};
 use crate::fusion::{FusionEngine, should_fuse_turn};
 use crate::gateway::{RequestPlan, ResolvedModelRoute, StreamedResponseOutput};
@@ -478,9 +478,7 @@ async fn expand_custom_websocket_history(
             // the incoming delta explicitly names that earlier response.
             DeltaInventory::Current(current) => full_input.insert(0, current),
             DeltaInventory::FullRequestRequired => {
-                anyhow::bail!(ErrorReason::SessionExpired.error(
-                    "resend the full request with its current tool declarations and tool_choice"
-                ))
+                anyhow::bail!(ErrorReason::SessionExpired.error(RESEND_SCOPE))
             }
             DeltaInventory::Absent => {}
         }
