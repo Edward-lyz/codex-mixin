@@ -10,6 +10,39 @@ use crate::error::GatewayError;
 use crate::protocol::convert::is_gateway_thinking;
 use crate::provider::{SESSION_HEADER, SESSION_HEADER_ALIAS};
 
+pub(super) const RESPONSES_LITE_HEADER: &str = "x-openai-internal-codex-responses-lite";
+pub(super) const WS_RESPONSES_LITE: &str =
+    "ws_request_header_x_openai_internal_codex_responses_lite";
+
+pub(crate) fn uses_responses_lite(headers: &HeaderMap) -> bool {
+    headers
+        .get(RESPONSES_LITE_HEADER)
+        .is_some_and(|value| value == "true")
+}
+
+/// Codex negotiates Lite per response.create, not once for the socket.
+/// A planned turn can travel over HTTP; translate only this boolean flag.
+pub(crate) fn responses_lite_frame_headers<'a>(
+    headers: &'a HeaderMap,
+    body: &Value,
+) -> std::borrow::Cow<'a, HeaderMap> {
+    let flag = match body["client_metadata"][WS_RESPONSES_LITE].as_str() {
+        Some("true") => true,
+        Some("false") => false,
+        _ => return std::borrow::Cow::Borrowed(headers),
+    };
+    if uses_responses_lite(headers) == flag {
+        return std::borrow::Cow::Borrowed(headers);
+    }
+    let mut headers = headers.clone();
+    if flag {
+        headers.insert(RESPONSES_LITE_HEADER, HeaderValue::from_static("true"));
+    } else {
+        headers.remove(RESPONSES_LITE_HEADER);
+    }
+    std::borrow::Cow::Owned(headers)
+}
+
 /// Headers the official backend understands from the Codex client. Kept at
 /// the transport boundary; the server forwards them verbatim.
 pub(crate) const FORWARDED_OFFICIAL_HEADERS: &[&str] = &[
@@ -25,7 +58,7 @@ pub(crate) const FORWARDED_OFFICIAL_HEADERS: &[&str] = &[
     "x-codex-parent-thread-id",
     "x-oai-attestation",
     "x-responsesapi-include-timing-metrics",
-    "x-openai-internal-codex-responses-lite",
+    RESPONSES_LITE_HEADER,
     "openai-organization",
     "openai-project",
     "user-agent",

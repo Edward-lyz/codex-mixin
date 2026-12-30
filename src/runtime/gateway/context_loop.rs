@@ -15,6 +15,7 @@ use crate::context::ContextEngine;
 use crate::context::TurnSample;
 use crate::context::TurnView;
 use crate::context::checkpoint;
+use crate::context::client_tools::CheckpointTools;
 use crate::context::guidance::{GUIDANCE, GUIDANCE_WITHOUT_TOOLS};
 use crate::context::types::{SESSION_SEPARATOR, TOOL_COMPRESS, TOOL_DECOMPRESS, is_context_tool};
 use crate::error::GatewayError;
@@ -44,6 +45,7 @@ pub(crate) struct ContextRun {
     lease: Arc<crate::context::engine::Lease>,
     session: String,
     codex_thread_id: Option<String>,
+    checkpoint_tools: Option<Arc<CheckpointTools>>,
     window_tokens: u64,
     max_internal_rounds: usize,
     enabled: bool,
@@ -198,6 +200,11 @@ impl ContextRun {
             lease: Arc::new(lease),
             session,
             codex_thread_id,
+            checkpoint_tools: CheckpointTools::from_request(
+                body,
+                crate::upstream::uses_responses_lite(headers),
+            )
+            .map(Arc::new),
             window_tokens,
             max_internal_rounds,
             enabled,
@@ -244,8 +251,13 @@ impl ContextRun {
     ) -> Result<ResponseStream, GatewayError> {
         let provisional = stage_advisory.is_some();
         let appended = stage_advisory.unwrap_or_default();
+        // Apply only after the context engine verifies the checkpoint owner
+        // and anchor. Never write the current wire inventory into the archive.
+        let mut view = view;
+        if let Some(tools) = &self.checkpoint_tools {
+            tools.apply(&mut view.items);
+        }
         if !self.enabled {
-            let mut view = view;
             view.items.extend(appended);
             return self.stream_read_only(executor, plan, headers, view).await;
         }
@@ -479,6 +491,9 @@ impl ContextRun {
                     Err(error) => { yield Ok(client.failure(&template, error.to_string())); return; }
                 };
                 base = view.items;
+                if let Some(tools) = &self.checkpoint_tools {
+                    tools.apply(&mut base);
+                }
                 revision = view.revision;
                 // Only continuing rounds need both a visible copy and the
                 // original interleaved order for upstream replay.

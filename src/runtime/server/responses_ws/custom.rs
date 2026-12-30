@@ -9,6 +9,7 @@ use super::super::AppState;
 use super::super::auth::stable_session_routing;
 use super::super::compact;
 use super::{ResponsesWsContext, take_custom_request_input};
+use crate::context::client_tools::{DeltaInventory, is_inventory};
 use crate::error::{ErrorReason, GatewayError};
 use crate::fusion::{FusionEngine, should_fuse_turn};
 use crate::gateway::{RequestPlan, ResolvedModelRoute, StreamedResponseOutput};
@@ -23,6 +24,9 @@ pub(super) struct CustomWebSocketState {
     route: ResolvedModelRoute,
     history: Vec<Value>,
     collaboration_tool: Option<Value>,
+    // Only the same validated socket, route and response can use this prefix.
+    // A reconnect has to present its own current declarations.
+    checkpoint_inventory: DeltaInventory,
     pub(super) session: Option<String>,
 }
 
@@ -64,13 +68,10 @@ pub(super) async fn run_custom_ws_request(
     context: &mut ResponsesWsContext<'_>,
     body: &mut Value,
 ) -> anyhow::Result<Option<CustomWebSocketState>> {
-    let keep_chained_id = expand_custom_websocket_history(
-        context.state,
-        context.headers,
-        body,
-        context.custom_state.take(),
-    )
-    .await?;
+    let headers = crate::upstream::responses_lite_frame_headers(context.headers, body);
+    let keep_chained_id =
+        expand_custom_websocket_history(context.state, &headers, body, context.custom_state.take())
+            .await?;
     if compact::is_v2_compaction_request(body) {
         let requested_model = body
             .get("model")
@@ -80,12 +81,12 @@ pub(super) async fn run_custom_ws_request(
         let route = context
             .state
             .gateway
-            .resolve_responses_route(&requested_model, context.headers, body)
+            .resolve_responses_route(&requested_model, &headers, body)
             .await?;
         // A local completion still validates collaboration tools against the client input.
         let response = match compact::context_checkpoint(
             context.state,
-            context.headers,
+            &headers,
             crate::gateway::ContextBody::Preserve(body),
         )
         .await?
@@ -93,7 +94,7 @@ pub(super) async fn run_custom_ws_request(
             Some(response) => Some(response),
             None if compact::prepare_v2_custom_compaction(
                 context.state,
-                context.headers,
+                &headers,
                 body,
                 &route,
             )
@@ -117,23 +118,12 @@ pub(super) async fn run_custom_ws_request(
         }
     }
     if is_noop_responses_ws_request(body) {
-        return complete_custom_noop(
-            context.state,
-            context.headers,
-            context.client_sender,
-            body.take(),
-        )
-        .await
-        .map(Some);
+        return complete_custom_noop(context.state, &headers, context.client_sender, body.take())
+            .await
+            .map(Some);
     }
     strip_custom_websocket_envelope(body, keep_chained_id);
-    proxy_custom_responses_ws(
-        context.state,
-        context.headers,
-        context.client_sender,
-        body.take(),
-    )
-    .await
+    proxy_custom_responses_ws(context.state, &headers, context.client_sender, body.take()).await
 }
 
 async fn complete_custom_compaction(
@@ -164,6 +154,7 @@ async fn complete_custom_compaction(
         route,
         history,
         collaboration_tool,
+        checkpoint_inventory: DeltaInventory::Absent,
         session: None,
     })
 }
@@ -217,6 +208,10 @@ async fn proxy_custom_responses_ws(
     } else {
         None
     };
+    let checkpoint_inventory = DeltaInventory::capture(
+        &body,
+        context_session.is_some() && crate::upstream::uses_responses_lite(headers),
+    );
     if !body.get("input").is_some_and(Value::is_array) {
         anyhow::bail!("custom request input must be an array");
     }
@@ -405,6 +400,7 @@ async fn proxy_custom_responses_ws(
         route,
         history,
         collaboration_tool,
+        checkpoint_inventory,
         session: None,
     }))
 }
@@ -470,6 +466,25 @@ async fn expand_custom_websocket_history(
             state.model
         )));
     }
+    let mut full_input = state.history;
+    if model == state.model
+        && body.get("tools").is_none()
+        && crate::upstream::uses_responses_lite(headers)
+        && body["tool_choice"] != "none"
+        && !incremental_input.iter().any(is_inventory)
+    {
+        match state.checkpoint_inventory {
+            // The compact local state replaces the original client prefix. Here
+            // the incoming delta explicitly names that earlier response.
+            DeltaInventory::Current(current) => full_input.insert(0, current),
+            DeltaInventory::FullRequestRequired => {
+                anyhow::bail!(ErrorReason::SessionExpired.error(
+                    "resend the full request with its current tool declarations and tool_choice"
+                ))
+            }
+            DeltaInventory::Absent => {}
+        }
+    }
     // A named account gets a fresh HTTP request for each WebSocket turn.
     // Only omission inherits its prior declaration; an explicit list replaces it.
     if model == state.model
@@ -478,7 +493,6 @@ async fn expand_custom_websocket_history(
     {
         body["tools"] = Value::Array(vec![tool]);
     }
-    let mut full_input = state.history;
     full_input.extend(incremental_input);
     body["input"] = Value::Array(full_input);
     Ok(false)
@@ -547,6 +561,7 @@ async fn complete_custom_noop(
         route,
         history,
         collaboration_tool,
+        checkpoint_inventory: DeltaInventory::Absent,
         session: None,
     })
 }

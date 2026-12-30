@@ -12,7 +12,7 @@ use tokio_tungstenite_proxy::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite_proxy::tungstenite::{Error as WebSocketError, Message};
 
 use super::UpstreamAccess;
-use super::official::FORWARDED_OFFICIAL_HEADERS;
+use super::official::{FORWARDED_OFFICIAL_HEADERS, RESPONSES_LITE_HEADER, WS_RESPONSES_LITE};
 use super::websocket::{UpstreamWebSocket, connect_official_websocket};
 use crate::error::GatewayError;
 use crate::protocol::sse::{
@@ -43,10 +43,7 @@ const TURN_METADATA_HEADERS: [(&str, &str); 5] = [
     ("x-codex-turn-metadata", "x-codex-turn-metadata"),
     ("x-client-request-id", "x-client-request-id"),
     ("x-request-id", "x-request-id"),
-    (
-        "x-openai-internal-codex-responses-lite",
-        "ws_request_header_x_openai_internal_codex_responses_lite",
-    ),
+    (RESPONSES_LITE_HEADER, WS_RESPONSES_LITE),
 ];
 
 #[derive(Default)]

@@ -2841,3 +2841,324 @@ async fn check_stamp_replay(change: &str, reopen: bool, instructions: bool) {
         }
     }
 }
+
+// Recorded field layout of Codex 0.180.0-alpha.5.1: a normal model sends
+// top-level tools; a Lite model prepends additional_tools to the same history.
+fn lite_inventory(label: &str) -> Value {
+    json!({"type":"additional_tools", "role":"developer", "id":format!("at_{label}"),
+        "tools":[{"type":"namespace","name":"functions","tools":[
+            {"type":"custom","name":label,"description":"Fixture","format":{"type":"text"}},
+            {"type":"function","name":"wait","parameters":{"type":"object","properties":{}}}
+        ]}, {"type":"tool_search","execution":"client","description":"Find fixture tools","parameters":{"type":"object","properties":{"query":{"type":"string"}}}}]})
+}
+
+fn wire_inventories(request: &Value) -> Vec<&Value> {
+    request["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["type"] == "additional_tools")
+        .collect()
+}
+
+struct LiteGateway {
+    gateway: String,
+    requests: Arc<Mutex<Vec<Value>>>,
+    headers: Arc<Mutex<Vec<HeaderMap>>>,
+    baidu_requests: Arc<Mutex<Vec<Value>>>,
+    _auth: tempfile::TempDir,
+}
+
+async fn lite_gateway() -> LiteGateway {
+    let (baidu, baidu_requests) = spawn_baidu_protocol_upstream().await;
+    let (official, requests, _, _, _, headers) =
+        spawn_mock_official(OfficialWebSocketBehavior::Persistent).await;
+    let auth = tempfile::tempdir().unwrap();
+    let path = auth.path().join("auth.json");
+    std::fs::write(
+        &path,
+        r#"{"tokens":{"access_token":"codex-oauth-token","account_id":"account-1"}}"#,
+    )
+    .unwrap();
+    let mut cfg = test_config(baidu);
+    configure_baidu_policy(&mut cfg);
+    configure_custom_headers_from_env(&mut cfg);
+    let provider = &mut cfg.providers[0];
+    provider.id = "baidu-oneapi".to_owned();
+    provider.model_source = ProviderModelSource::BaiduOneApi;
+    let model = ProviderModel {
+        id: "gpt-6.3-astra".to_owned(),
+        ..Default::default()
+    };
+    provider.selected_models.push(model.id.clone());
+    provider.cached_models.push(model.clone());
+    cfg.codex_auth_path = path.clone();
+    configure_default_official_fixture(&mut cfg, path);
+    cfg.default_openai_provider
+        .as_mut()
+        .unwrap()
+        .cached_models
+        .push(model);
+    cfg.official_responses_url = format!("{official}/v1/responses");
+    cfg.context.enabled = true;
+    LiteGateway {
+        gateway: spawn_gateway_with_config(cfg).await,
+        requests,
+        headers,
+        baidu_requests,
+        _auth: auth,
+    }
+}
+
+async fn switch_checkpoint(gateway: &str, thread: &str, archived_inventory: bool) -> Value {
+    let mut history = responses_request()["input"].as_array().unwrap().clone();
+    if archived_inventory {
+        history.insert(0, lite_inventory("obsolete"));
+    }
+    let res = reqwest::Client::new()
+        .post(format!("{gateway}/v1/responses/compact"))
+        .bearer_auth("gateway-key")
+        .header("x-session-id", thread)
+        .json(&json!({"model":"gpt-6.3-astra-baidu-oneapi","input":history}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let checkpoint = res.json::<Value>().await.unwrap()["output"][0].clone();
+    assert!(
+        checkpoint["encrypted_content"]
+            .as_str()
+            .unwrap()
+            .starts_with("codex-mixin:context:v2:")
+    );
+    checkpoint
+}
+
+fn official_follow_up(checkpoint: &Value, tools: Option<&Value>) -> Value {
+    let mut input: Vec<_> = tools.into_iter().cloned().collect();
+    input.push(checkpoint.clone());
+    input.push(json!({"type":"message","role":"user","content":[{"type":"input_text","text":"fixture follow-up"}]}));
+    json!({"model":"gpt-6.3-astra","stream":true,"tool_choice":"auto","input":input})
+}
+
+#[tokio::test]
+async fn checkpoint_replay_preserves_current_responses_lite_inventory() {
+    let LiteGateway {
+        gateway,
+        requests,
+        baidu_requests,
+        _auth,
+        ..
+    } = lite_gateway().await;
+    let client = reqwest::Client::new();
+    let thread = "checkpoint-tool-inventory";
+    let mut initial = responses_request();
+    initial["model"] = json!("gpt-6.3-astra-baidu-oneapi");
+    let first = client
+        .post(format!("{gateway}/v1/responses"))
+        .bearer_auth("gateway-key")
+        .header("x-session-id", thread)
+        .json(&initial)
+        .send()
+        .await
+        .unwrap();
+    assert!(first.text().await.unwrap().contains("response.completed"));
+    let plain = baidu_requests.lock().unwrap()[0]["body"].clone();
+    assert!(
+        plain["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| initial["tools"].as_array().unwrap().contains(tool))
+    );
+    assert!(wire_inventories(&plain).is_empty());
+    let checkpoint = switch_checkpoint(&gateway, thread, true).await;
+    let active = lite_inventory("exec");
+    let changed = lite_inventory("replacement");
+    let empty = json!({"type":"additional_tools","role":"developer","tools":[]});
+    for current in [Some(&active), Some(&changed), Some(&empty), None] {
+        let mut body = official_follow_up(&checkpoint, current);
+        if current.is_none() {
+            body["tools"] = json!([]);
+        }
+        let res = client
+            .post(format!("{gateway}/v1/responses"))
+            .bearer_auth("gateway-key")
+            .header("x-session-id", thread)
+            .header("x-openai-internal-codex-responses-lite", "true")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(res.text().await.unwrap().contains("response.completed"));
+        let wire = requests.lock().unwrap();
+        let last = wire.last().unwrap();
+        assert_eq!(
+            wire_inventories(last),
+            current.into_iter().collect::<Vec<_>>()
+        );
+        if let Some(decl) = current {
+            assert_eq!(&last["input"][0], decl);
+        }
+        assert!(!last.to_string().contains("obsolete"));
+    }
+    let mut updated = official_follow_up(&checkpoint, Some(&active));
+    updated["input"].as_array_mut().unwrap().push(empty.clone());
+    let late = client
+        .post(format!("{gateway}/v1/responses"))
+        .bearer_auth("gateway-key")
+        .header("x-session-id", thread)
+        .header("x-openai-internal-codex-responses-lite", "true")
+        .json(&updated)
+        .send()
+        .await
+        .unwrap();
+    assert!(late.text().await.unwrap().contains("response.completed"));
+    assert_eq!(
+        wire_inventories(requests.lock().unwrap().last().unwrap()),
+        vec![&active, &empty]
+    );
+    let before = requests.lock().unwrap().len();
+    let rejected = client
+        .post(format!("{gateway}/v1/responses"))
+        .bearer_auth("gateway-key")
+        .header("x-session-id", "other-context-owner")
+        .json(&official_follow_up(&checkpoint, Some(&active)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(requests.lock().unwrap().len(), before);
+}
+
+#[tokio::test]
+async fn checkpoint_tools_on_websocket_follow_only_the_bound_response() {
+    let LiteGateway {
+        gateway,
+        requests,
+        headers: forwarded_headers,
+        baidu_requests,
+        _auth,
+    } = lite_gateway().await;
+    let thread = "ws-checkpoint-tools";
+    let checkpoint = switch_checkpoint(&gateway, thread, false).await;
+    let mut handshake = format!("{}/v1/responses", gateway.replacen("http://", "ws://", 1))
+        .into_client_request()
+        .unwrap();
+    let headers = handshake.headers_mut();
+    headers.insert(header::AUTHORIZATION, "Bearer gateway-key".parse().unwrap());
+    headers.insert("x-session-id", thread.parse().unwrap());
+    let (mut socket, _) = connect_async(handshake).await.unwrap();
+    let active = lite_inventory("exec");
+    let changed = lite_inventory("replacement");
+    let mut previous = Value::Null;
+    for step in 0..7 {
+        let mut body = match step {
+            0 | 5 | 6 => official_follow_up(&checkpoint, Some(&active)),
+            2 => official_follow_up(&checkpoint, Some(&changed)),
+            _ => {
+                json!({"model":"gpt-6.3-astra","previous_response_id":previous,"input":[{"type":"message","role":"user","content":"another fixture turn"}]})
+            }
+        };
+        if step == 4 {
+            body["tools"] = json!([]);
+        }
+        body["type"] = json!("response.create");
+        if step != 5 {
+            body["client_metadata"] = json!({"ws_request_header_x_openai_internal_codex_responses_lite":if step==6 {"false"} else {"true"}});
+        }
+        socket
+            .send(WsMessage::Text(body.to_string().into()))
+            .await
+            .unwrap();
+        let frames = websocket_response_frames(&mut socket).await;
+        let completed = frames
+            .iter()
+            .filter_map(|f| serde_json::from_str::<Value>(f).ok())
+            .find(|f| f["type"] == "response.completed")
+            .unwrap_or_else(|| panic!("{frames:?}"));
+        previous = completed["response"]["id"].clone();
+        let expected = match step {
+            0 | 1 => Some(&active),
+            2 | 3 => Some(&changed),
+            _ => None,
+        };
+        assert_eq!(
+            forwarded_headers
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .get("x-openai-internal-codex-responses-lite")
+                .and_then(|h| h.to_str().ok()),
+            (step < 5).then_some("true")
+        );
+        let wire = requests.lock().unwrap();
+        assert_eq!(
+            wire_inventories(wire.last().unwrap()),
+            expected.into_iter().collect::<Vec<_>>(),
+            "step {step}"
+        );
+    }
+    let before = requests.lock().unwrap().len();
+    // Even a valid id on this socket cannot carry the official scope to Baidu.
+    let other = json!({"type":"response.create","model":"gpt-6.3-astra-baidu-oneapi","previous_response_id":previous,"input":[]});
+    socket
+        .send(WsMessage::Text(other.to_string().into()))
+        .await
+        .unwrap();
+    let error = websocket_response_frames(&mut socket).await.join("\n");
+    assert!(
+        error.contains("response.failed") && error.contains("belongs to model"),
+        "{error}"
+    );
+    assert_eq!(requests.lock().unwrap().len(), before);
+    assert!(baidu_requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn checkpoint_ws_does_not_reactivate_a_narrowed_inventory() {
+    let LiteGateway {
+        gateway,
+        requests,
+        _auth,
+        ..
+    } = lite_gateway().await;
+    let thread = "ws-narrowed-inventory";
+    let checkpoint = switch_checkpoint(&gateway, thread, false).await;
+    let mut handshake = format!("{}/v1/responses", gateway.replacen("http://", "ws://", 1))
+        .into_client_request()
+        .unwrap();
+    let headers = handshake.headers_mut();
+    headers.insert(header::AUTHORIZATION, "Bearer gateway-key".parse().unwrap());
+    headers.insert("x-session-id", thread.parse().unwrap());
+    let (mut socket, _) = connect_async(handshake).await.unwrap();
+    let metadata = json!({"ws_request_header_x_openai_internal_codex_responses_lite":"true"});
+    let mut body = official_follow_up(&checkpoint, Some(&lite_inventory("exec")));
+    body["type"] = json!("response.create");
+    body["tool_choice"] = json!("none");
+    body["client_metadata"] = metadata.clone();
+    socket
+        .send(WsMessage::Text(body.to_string().into()))
+        .await
+        .unwrap();
+    let frames = websocket_response_frames(&mut socket).await;
+    let id = frames
+        .iter()
+        .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+        .find(|v| v["type"] == "response.completed")
+        .unwrap()["response"]["id"]
+        .clone();
+    let delta = json!({"type":"response.create","model":"gpt-6.3-astra","previous_response_id":id,"input":[],"client_metadata":metadata});
+    socket
+        .send(WsMessage::Text(delta.to_string().into()))
+        .await
+        .unwrap();
+    let error = websocket_response_frames(&mut socket).await.join("\n");
+    assert!(
+        error.contains("response.failed") && error.contains("resend the full request"),
+        "{error}"
+    );
+    assert_eq!(requests.lock().unwrap().len(), 1);
+}

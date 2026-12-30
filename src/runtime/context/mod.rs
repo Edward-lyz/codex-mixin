@@ -1,5 +1,6 @@
 mod body;
 pub mod checkpoint;
+pub(crate) mod client_tools;
 pub mod engine;
 mod fingerprint;
 pub mod guidance;
