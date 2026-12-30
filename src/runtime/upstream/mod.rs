@@ -16,6 +16,7 @@ use futures_util::StreamExt;
 use futures_util::stream::{self, BoxStream};
 use reqwest::Client;
 use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::config::GatewayConfig;
@@ -114,23 +115,31 @@ pub(crate) struct UpstreamAccess {
 }
 
 impl UpstreamAccess {
-    async fn charge_send(&self) -> Result<(), GatewayError> {
-        struct CancelOnDrop(Arc<std::sync::atomic::AtomicBool>);
-        impl Drop for CancelOnDrop {
-            fn drop(&mut self) {
-                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
-            }
+    /// False means the live recipient went away before the reservation.
+    /// Never detach a cancelled debit: the ledger task tells us whether it
+    /// crossed the commit point, so a replacement cannot spend twice.
+    async fn charge_send(
+        &self,
+        interrupted: Option<&CancellationToken>,
+    ) -> Result<bool, GatewayError> {
+        if interrupted.is_some_and(CancellationToken::is_cancelled) {
+            return Ok(false);
         }
-        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let _cancel_guard = CancelOnDrop(cancelled.clone());
         let Some(budget) = self.budget.clone() else {
-            return Ok(());
+            return Ok(true);
         };
+        // Parent cancellation reaches the ledger synchronously. Dropping a
+        // single send must only cancel its child, never the resident CLI.
+        let cancelled = interrupted
+            .map(CancellationToken::child_token)
+            .unwrap_or_default();
+        let _guard = cancelled.clone().drop_guard();
+        let live_tool = interrupted.is_some();
         let deadline = retrier::recovery_budget_deadline();
         let fallback_error = retrier::recovery_budget_fallback_error();
-        tokio::task::spawn_blocking(move || -> Result<(), GatewayError> {
-            if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
-                return Err(fallback_error.unwrap_or_else(SendBudget::exhausted));
+        tokio::task::spawn_blocking(move || -> Result<bool, GatewayError> {
+            if cancelled.is_cancelled() {
+                return Ok(false);
             }
             let mut slot = budget
                 .debit
@@ -139,6 +148,9 @@ impl UpstreamAccess {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             // No usage was returned for the previous rejected attempt.
             slot.take();
+            if live_tool {
+                tracing::debug!("reserving device budget for live tool results");
+            }
             match crate::config::devices::reserve_cancellable(
                 &budget.id,
                 &budget.owner,
@@ -149,7 +161,7 @@ impl UpstreamAccess {
             ) {
                 Ok(Some(reservation)) => {
                     *slot = reservation.debit;
-                    Ok(())
+                    Ok(true)
                 }
                 // True device-budget exhaustion keeps the local budget error so
                 // routing and diagnostics do not blame the upstream for it.
@@ -159,6 +171,9 @@ impl UpstreamAccess {
                         .downcast_ref::<crate::config::devices::ChargeGuardRefused>()
                         .is_some()
                     {
+                        if cancelled.is_cancelled() {
+                            return Ok(false);
+                        }
                         Err(fallback_error.unwrap_or_else(SendBudget::exhausted))
                     } else {
                         Err(err.into())
@@ -817,7 +832,7 @@ impl UpstreamAccess {
         let retry = if uses_ech { request.try_clone() } else { None };
         if request.method() == reqwest::Method::POST {
             retrier::admit_recovery_post()?;
-            self.charge_send().await?;
+            self.charge_send(None).await?;
         }
         if crate::provider::tunnel::is_tunnel(request.url().as_str()) {
             // Do not embed the nested WebSocket and TLS handshake state in
@@ -845,7 +860,7 @@ impl UpstreamAccess {
                 if let Some(retry) = retry {
                     let client = self.official_fallback_client().await?;
                     if retry.method() == reqwest::Method::POST {
-                        self.charge_send().await?;
+                        self.charge_send(None).await?;
                     }
                     return trace
                         .direct_retry()

@@ -10,6 +10,7 @@ use ring::{digest, rand::SecureRandom};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
+use tokio_util::sync::CancellationToken;
 
 use super::storage::{LockPurpose, lock_stored_config, stored_config_path};
 use crate::gateway_access::{
@@ -509,7 +510,7 @@ pub(crate) fn reserve_cancellable(
     provider: &str,
     input: u64,
     requested_output: u64,
-    cancelled: &std::sync::atomic::AtomicBool,
+    cancelled: &CancellationToken,
     deadline: Option<std::time::Instant>,
 ) -> anyhow::Result<Option<Reservation>> {
     reserve_inner(
@@ -529,11 +530,13 @@ fn reserve_inner(
     input: u64,
     requested_output: u64,
     preview: bool,
-    cancelled: Option<&std::sync::atomic::AtomicBool>,
+    cancelled: Option<&CancellationToken>,
     deadline: Option<std::time::Instant>,
 ) -> anyhow::Result<Option<Reservation>> {
     update(|grants, now| {
-        if cancelled.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
+        // Recheck after acquiring the publication lock. The caller or
+        // recipient may have disappeared while this thread was waiting.
+        if cancelled.is_some_and(CancellationToken::is_cancelled)
             || deadline.is_some_and(|d| std::time::Instant::now() >= d)
         {
             return Err(ChargeGuardRefused.into());

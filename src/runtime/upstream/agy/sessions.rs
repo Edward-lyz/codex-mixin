@@ -208,26 +208,41 @@ impl Session {
 
 /// Apply the next plan to a live session after patching its generation
 /// metadata so the CLI's checkpointer sees the chat model family. Discard
-/// the process if its MCP request ended before the caller returned.
+/// the process if its MCP request ended before the caller returned. The
+/// second value records whether the send reservation already committed.
 pub(super) async fn continue_session(
     session: Session,
     plan: Plan,
-) -> Result<Option<Session>, GatewayError> {
+    transport: &super::UpstreamAccess,
+) -> Result<(Option<Session>, bool), GatewayError> {
     if let Err(error) = session.ensure_model_family().await {
         tracing::warn!(error = %error, "AGY generation metadata patch failed");
     }
     match plan {
         Plan::Resume(results) => {
-            if !session.desk.deliver(results) {
-                tracing::warn!(
-                    "AGY MCP request closed before delivery; rebuilding from client history"
-                );
-                return Ok(None);
+            let mut charged = false;
+            if let Some((release, interrupted)) = session.desk.stage(results) {
+                // Release the whole batch only after authorization. A late
+                // cancellation can race a committed debit, which stays valid
+                // for the replacement process.
+                charged = transport.charge_send(Some(interrupted)).await?;
+                if charged && !interrupted.is_cancelled() {
+                    release.send_replace(true);
+                    return Ok((Some(session), true));
+                }
             }
+            tracing::warn!(
+                charged,
+                "AGY MCP request closed; rebuilding from client history"
+            );
+            Ok((None, charged))
         }
-        Plan::Submit(text) => session.submit(&text).await?,
+        Plan::Submit(text) => {
+            transport.charge_send(None).await?;
+            session.submit(&text).await?;
+            Ok((Some(session), true))
+        }
     }
-    Ok(Some(session))
 }
 
 /// Decide how a live session continues, or None when its history no longer
@@ -467,7 +482,7 @@ pub(super) async fn spawn(
             })?;
     wait_ready(&mut events, provider.id()).await?;
     if let Some(transport) = charge_on_start {
-        transport.charge_send().await?;
+        transport.charge_send(None).await?;
     }
     input.send(prepared.input).await.map_err(|_| {
         GatewayError::Upstream("Personal Antigravity CLI stopped before accepting input".to_owned())

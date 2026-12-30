@@ -83,9 +83,9 @@ while i < len(args):
         i += 1
 home = os.environ["HOME"]
 db = os.path.join(home, ".gemini", "antigravity-cli", "conversations", cascade + ".db")
-if os.environ.get("TEST_AGY_EXIT") == "1":
-    sys.exit(1)
 log_path = os.environ.get("TEST_AGY_LOG", "")
+if os.environ.get("TEST_AGY_EXIT") == "1" or (log_path and os.path.exists(log_path + ".fail")):
+    sys.exit(1)
 def log(event):
     if log_path:
         with open(log_path, "a") as handle:
@@ -144,7 +144,7 @@ def write_planner(idx, text, calls, done):
     conn.close()
 
 tool_alias = os.environ.get("TEST_AGY_TOOL", "")
-expire_mcp = os.environ.get("TEST_AGY_EXPIRE_MCP") == "1"
+expire_mcp = os.environ.get("TEST_AGY_EXPIRE_MCP", "")
 reply = os.environ.get("TEST_AGY_REPLY", "AGY_RESUME_OK")
 stream = os.environ.get("TEST_AGY_STREAM", "") == "1"
 dispatch = os.environ.get("TEST_AGY_DISPATCH", "") == "1"
@@ -203,6 +203,34 @@ def handle(text):
         cid = "call_1630237294443984225"
         wire = "mcp_devtools_" + tool_alias
         model_args = {"text": "hello", "toolSummary": "Echo text"}
+        if expire_mcp == "before":
+            # The MCP POST can reach the bridge before the store reader sees
+            # the planner row. End it while the bridge is waiting for the row.
+            try:
+                mcp_call(tool_alias, {"text": "hello"})
+            except TimeoutError:
+                write_planner(idx, "", [(cid, wire, model_args)], True)
+                write_planner(idx + 1, "STALE-RESPONSE", [], True)
+                log({"event":"mcp_expired"})
+                return
+            raise AssertionError("unannounced MCP call did not expire")
+        if expire_mcp == "cancel":
+            # Keep the original HTTP connection open. Announce only after
+            # posting the request so the test can cancel it by JSON-RPC id.
+            import http.client, urllib.parse
+            target = urllib.parse.urlsplit(url)
+            pending = http.client.HTTPConnection(target.hostname, target.port, timeout=10)
+            pending.request("POST", target.path, json.dumps({
+                "jsonrpc":"2.0","id":"pending","method":"tools/call",
+                "params":{"name":tool_alias,"arguments":{"text":"hello"}}
+            }), {"Content-Type":"application/json"})
+            write_planner(idx, "", [(cid, wire, model_args)], True)
+            response = pending.getresponse()
+            assert response.status == 202 and response.read() == b""
+            write_planner(idx + 1, "STALE-RESPONSE", [], True)
+            log({"event":"mcp_expired"})
+            pending.close()
+            return
         write_planner(idx, "", [(cid, wire, model_args)], True)
         idx += 1
         try:
@@ -2092,6 +2120,15 @@ async fn agy_wait_result_with_agent_message_keeps_the_session() {
     .unwrap();
     let timeout = config["mcpServers"]["devtools"]["timeoutSeconds"].as_u64();
     assert!(timeout.is_some_and(|secs| secs > 20 * 60), "{timeout:?}");
+    // A string id must not cancel the active numeric request 2.
+    let ignored = reqwest::Client::new()
+        .post(config["mcpServers"]["devtools"]["url"].as_str().unwrap())
+        .json(&json!({"jsonrpc":"2.0","method":"notifications/cancelled",
+            "params":{"requestId":"2"}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ignored.status(), reqwest::StatusCode::ACCEPTED);
     let call_id = body
         .split("\"call_id\":\"")
         .nth(1)
@@ -2136,56 +2173,273 @@ async fn agy_wait_result_with_agent_message_keeps_the_session() {
 
 #[tokio::test]
 async fn agy_expired_mcp_call_recovers_the_real_tool_result() {
-    let directory = tempfile::tempdir().unwrap();
-    let root = directory.path();
-    let bin = install_fake_cli(root);
-    let _config = write_config(root);
-    let log = root.join("agy.log");
-    let (_gateway, address) = start_gateway(
-        root,
-        &bin,
-        &log,
-        &[("TEST_AGY_TOOL", "echo"), ("TEST_AGY_EXPIRE_MCP", "1")],
-    )
-    .await;
-    let thread = Some("agy-expired-mcp");
-    let mut request = json!({
-        "model": format!("{MODEL}-agy"),
-        "stream": true,
-        "tools": [{
-            "type": "function", "name": "echo",
-            "parameters": {"type": "object", "properties": {"text": {"type": "string"}}}
-        }],
-        "input": [user("use echo")],
-    });
-    let (status, body) = post_turn(address, thread, request.clone()).await;
-    assert!(status.is_success(), "{status}: {body}");
-    let call_id = body
-        .split("\"call_id\":\"")
-        .nth(1)
-        .and_then(|rest| rest.split('"').next())
-        .expect("the function call id");
-    // Wait for the CLI to advance on its own before returning the result.
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while count_events(&log_events(&log), "mcp_expired") == 0 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+    for mode in ["after", "before", "cancel"] {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let bin = install_fake_cli(root);
+        let _config = write_config(root);
+        let log = root.join("agy.log");
+        let (_gateway, address) = start_gateway(
+            root,
+            &bin,
+            &log,
+            &[
+                ("TEST_AGY_TOOL", "echo"),
+                ("TEST_AGY_EXPIRE_MCP", mode),
+                ("RUST_LOG", "codex_mixin::runtime::upstream=debug"),
+            ],
+        )
+        .await;
+        let thread = Some("agy-expired-mcp");
+        let mut request = json!({
+            "model": format!("{MODEL}-agy"),
+            "stream": true,
+            "tools": [{
+                "type": "function", "name": "echo",
+                "parameters": {"type": "object", "properties": {"text": {"type": "string"}}}
+            }],
+            "input": [user("use echo")],
+        });
+        let (status, body) = post_turn(address, thread, request.clone()).await;
+        assert!(status.is_success(), "{status}: {body}");
+        let call_id = body
+            .split("\"call_id\":\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .expect("the function call id");
+        if mode == "cancel" {
+            // Cancellation on another connection is only valid once the
+            // bridge has registered this JSON-RPC request.
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !std::fs::read_to_string(root.join("gateway.log"))
+                    .unwrap()
+                    .contains("registered live MCP tool request")
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("MCP request was not registered");
+            let config: Value = serde_json::from_slice(
+                &std::fs::read(root.join("home/.agy-profiles/agy/.gemini/config/mcp_config.json"))
+                    .unwrap(),
+            )
+            .unwrap();
+            let cancelled = reqwest::Client::new()
+                .post(config["mcpServers"]["devtools"]["url"].as_str().unwrap())
+                .json(&json!({"jsonrpc":"2.0","method":"notifications/cancelled",
+                    "params":{"requestId":"pending"}}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(cancelled.status(), reqwest::StatusCode::ACCEPTED);
         }
-    })
-    .await
-    .expect("the CLI did not close its pending MCP request");
-    request["input"] = json!([
-        user("use echo"),
-        {"type":"function_call","call_id":call_id,"name":"echo","arguments":"{\"text\":\"hello\"}"},
-        {"type":"function_call_output","call_id":call_id,"output":"LATE-OUTPUT"},
-    ]);
-    let (status, body) = post_turn(address, thread, request).await;
-    assert!(status.is_success(), "{status}: {body}");
-    assert!(body.contains("AGY_RESUME_OK"), "{body}");
-    assert!(!body.contains("STALE-RESPONSE"), "{body}");
-    assert!(!body.contains("function_call"), "{body}");
-    let events = log_events(&log);
-    assert_eq!(count_events(&events, "spawn"), 2, "{events:?}");
-    assert_eq!(count_events(&events, "mcp_expired"), 1, "{events:?}");
+        // Wait for the CLI to advance on its own before returning the result.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while count_events(&log_events(&log), "mcp_expired") == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the CLI did not close its pending MCP request");
+        request["input"] = json!([
+            user("use echo"),
+            {"type":"function_call","call_id":call_id,"name":"echo","arguments":"{\"text\":\"hello\"}"},
+            {"type":"function_call_output","call_id":call_id,"output":"LATE-OUTPUT"},
+        ]);
+        let (status, body) = post_turn(address, thread, request).await;
+        assert!(status.is_success(), "{status}: {body}");
+        assert!(body.contains("AGY_RESUME_OK"), "{mode}: {body}");
+        assert!(!body.contains("STALE-RESPONSE"), "{body}");
+        assert!(!body.contains("function_call"), "{body}");
+        let events = log_events(&log);
+        assert_eq!(count_events(&events, "spawn"), 2, "{events:?}");
+        assert_eq!(count_events(&events, "mcp_expired"), 1, "{events:?}");
+    }
+}
+
+#[tokio::test]
+async fn agy_unready_replacement_leaves_the_device_request_for_retry() {
+    for mode in ["after", "cancel"] {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let bin = install_fake_cli(root);
+        let _config = write_config(root);
+        let log = root.join("agy.log");
+        let (_gateway, address) = start_gateway(
+            root,
+            &bin,
+            &log,
+            &[
+                ("TEST_AGY_TOOL", "echo"),
+                ("TEST_AGY_EXPIRE_MCP", mode),
+                ("RUST_LOG", "codex_mixin::runtime::upstream=debug"),
+            ],
+        )
+        .await;
+        let base = format!("http://{address}");
+        let limits = json!({
+        "models": [format!("{MODEL}-agy")],
+        "budgets": [{"provider_id":"agy","source":"custom","percent":100,"total":2,"unit":"requests"}],
+    }).to_string();
+        let issue = common::tokio_cli(root)
+            .args([
+                "--no-tui",
+                "remote",
+                "invite",
+                "--url",
+                &base,
+                "--name",
+                "agy-device",
+                "--limits-json",
+                &limits,
+                "--json",
+            ])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            issue.status.success(),
+            "{}",
+            String::from_utf8_lossy(&issue.stderr)
+        );
+        let invite: Value = serde_json::from_slice(&issue.stdout).unwrap();
+        let ticket = invite["link"].as_str().unwrap().split_once('#').unwrap().1;
+        let client = reqwest::Client::new();
+        let device: Value = client
+            .post(format!("{base}/mixin/v1/pair"))
+            .bearer_auth(ticket)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let key = device["key"].as_str().unwrap();
+        let post = client
+            .post(format!("{base}/mixin/v1/responses"))
+            .bearer_auth(key)
+            .header("thread-id", "agy-device-retry");
+        let mut request = json!({
+            "model": format!("{MODEL}-agy"), "stream": true,
+            "tools": [{"type":"function","name":"echo","parameters":{"type":"object","properties":{"text":{"type":"string"}}}}],
+            "input": [user("use echo")],
+        });
+        let first = post
+            .try_clone()
+            .unwrap()
+            .json(&request)
+            .send()
+            .await
+            .unwrap();
+        let body = first.error_for_status().unwrap().text().await.unwrap();
+        let call_id = body
+            .split("\"call_id\":\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .expect("the function call id");
+        request["input"] = json!([
+            user("use echo"),
+            {"type":"function_call","call_id":call_id,"name":"echo","arguments":"{\"text\":\"hello\"}"},
+            {"type":"function_call_output","call_id":call_id,"output":"LATE-OUTPUT"},
+        ]);
+        let fail = root.join("agy.log.fail");
+        std::fs::write(&fail, []).unwrap();
+        let pending = if mode == "cancel" {
+            // Keep the reservation pending until the original MCP HTTP call
+            // has observed cancellation. The CLI must not see the result first.
+            let lock = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(root.join("config.json.lock"))
+                .unwrap();
+            lock.lock().unwrap();
+            let sending = tokio::spawn(post.try_clone().unwrap().json(&request).send());
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let events = std::fs::read_to_string(root.join("gateway.log")).unwrap();
+                    if events.contains("registered live MCP tool request")
+                        && events.contains("reserving device budget for live tool results")
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("continuation did not reach the device ledger");
+            assert!(!sending.is_finished());
+            let config: Value = serde_json::from_slice(
+                &std::fs::read(root.join("home/.agy-profiles/agy/.gemini/config/mcp_config.json"))
+                    .unwrap(),
+            )
+            .unwrap();
+            let cancelled = client
+                .post(config["mcpServers"]["devtools"]["url"].as_str().unwrap())
+                .json(&json!({"jsonrpc":"2.0","method":"notifications/cancelled",
+                "params":{"requestId":"pending"}}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(cancelled.status(), reqwest::StatusCode::ACCEPTED);
+            Some((lock, sending))
+        } else {
+            None
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while count_events(&log_events(&log), "mcp_expired") == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let failed = match pending {
+            Some((lock, sending)) => {
+                lock.unlock().unwrap();
+                sending.await.unwrap().unwrap()
+            }
+            None => post
+                .try_clone()
+                .unwrap()
+                .json(&request)
+                .send()
+                .await
+                .unwrap(),
+        };
+        assert_eq!(failed.status(), reqwest::StatusCode::BAD_GATEWAY);
+        let quotas: Value = client
+            .get(format!("{base}/mixin/v1/quotas"))
+            .bearer_auth(key)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let meter = quotas
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|q| q["quota_id"] == "access_budget" && q["provider_id"] == "agy")
+            .expect("device request meter");
+        assert_eq!(meter["used"], 1);
+        std::fs::remove_file(fail).unwrap();
+        let retry = post
+            .try_clone()
+            .unwrap()
+            .json(&request)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(retry.status(), reqwest::StatusCode::OK);
+        assert!(retry.text().await.unwrap().contains("AGY_RESUME_OK"));
+        let exhausted = post.json(&request).send().await.unwrap();
+        assert_eq!(exhausted.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+    }
 }
 
 fn enable_cache_warmup(config_path: &Path) {
