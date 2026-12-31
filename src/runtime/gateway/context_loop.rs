@@ -15,7 +15,7 @@ use crate::context::ContextEngine;
 use crate::context::TurnSample;
 use crate::context::TurnView;
 use crate::context::checkpoint;
-use crate::context::client_tools::{ChainScope, CheckpointTools};
+use crate::context::client_tools::{ChainScope, CheckpointTools, LiveCatalog};
 use crate::context::guidance::{GUIDANCE, GUIDANCE_WITHOUT_TOOLS};
 use crate::context::types::{SESSION_SEPARATOR, TOOL_COMPRESS, TOOL_DECOMPRESS, is_context_tool};
 use crate::error::GatewayError;
@@ -102,6 +102,7 @@ impl FusionContextTurn {
                 .map(|items| items.split_off(self.client_input_len.min(items.len())))
                 .unwrap_or_default()
         });
+        self.run.capture_catalog(&executor, &mut plan, &headers);
         let view = if self.view.items.is_empty() {
             current_view_off_runtime(&self.run.engine, &self.run.session, self.run.window_tokens)
                 .await?
@@ -196,6 +197,7 @@ impl ContextRun {
             checkpoint_tools: CheckpointTools::from_request(
                 body,
                 crate::upstream::uses_responses_lite(headers),
+                !enabled,
             )
             .map(Arc::new),
             window_tokens,
@@ -226,23 +228,39 @@ impl ContextRun {
         .await
     }
 
+    fn capture_catalog(
+        &self,
+        executor: &GatewayExecutor,
+        plan: &mut RequestPlan,
+        headers: &HeaderMap,
+    ) {
+        executor.bind_grant_catalog(plan);
+        // Take authority only from the live input, before consuming it. Defer
+        // the wire representation until the actual fallback seat is known.
+        if plan.live_catalog.is_some() || plan.body.get("tools").is_some() {
+            return;
+        }
+        plan.live_catalog = if self.enabled {
+            Some(LiveCatalog::capture(
+                crate::protocol::convert::lite_window::scoped(
+                    &plan.body,
+                    crate::upstream::uses_responses_lite(headers),
+                ),
+            ))
+        } else {
+            self.checkpoint_tools
+                .as_ref()
+                .map(|t| t.live_read_only_catalog(&plan.body))
+        };
+    }
+
     pub(crate) async fn stream(
         self,
         executor: GatewayExecutor,
         mut plan: RequestPlan,
         headers: HeaderMap,
     ) -> Result<ResponseStream, GatewayError> {
-        // Preserve the client's Lite declarations before consuming the input.
-        // Fusion derives them later from each draft's original client input.
-        if self.enabled
-            && plan.body.get("tools").is_none()
-            && local_tool_conversion(&executor, &plan)
-        {
-            let declared = crate::protocol::convert::current_tool_declarations(&plan.body)?;
-            if !declared.is_empty() {
-                plan.body["tools"] = Value::Array(declared.to_owned());
-            }
-        }
+        self.capture_catalog(&executor, &mut plan, &headers);
         let view = self
             .input(&headers, ContextBody::Consume(&mut plan.body))
             .await?;
@@ -278,18 +296,6 @@ impl ContextRun {
             "prepared context view"
         );
         let mut template = std::mem::take(&mut plan.body);
-        // Derive the client snapshot before throwing away the input or adding
-        // context tools. The latter must not replace a Lite user's current
-        // developer declaration, nor authorize tools found only in the archive.
-        if template.get("input").is_some()
-            && template.get("tools").is_none()
-            && local_tool_conversion(&executor, &plan)
-        {
-            let declared = crate::protocol::convert::current_tool_declarations(&template)?;
-            if !declared.is_empty() {
-                template["tools"] = Value::Array(declared.to_owned());
-            }
-        }
         // Every round rebuilds input from the view; templates must not retain
         // another full history for the lifetime of the upstream stream.
         if let Some(fields) = template.as_object_mut() {
@@ -530,18 +536,6 @@ impl ContextRun {
             "expanded a context checkpoint with the feature off"
         );
         let mut read_plan = plan;
-        // Like the enabled path, preserve the current client's declaration
-        // before translating an expanded archive. Unlike that path, this is
-        // restricted to the live, unambiguous Lite inventory verified above.
-        if read_plan.body.get("tools").is_none()
-            && local_tool_conversion(&executor, &read_plan)
-            && let Some(tools) = self
-                .checkpoint_tools
-                .as_ref()
-                .and_then(|scope| scope.read_only_leading_tools())
-        {
-            read_plan.body["tools"] = tools.clone();
-        }
         read_plan.body = compose_read_only_body(read_plan.body, view.items);
         let (mut upstream, _) = executor.send_round(&mut read_plan, &headers).await?;
         Ok(async_stream::stream! {
@@ -852,21 +846,6 @@ fn remember_hidden_item(
     if let Some(call_id) = item.get("call_id").and_then(Value::as_str) {
         hidden_calls.insert(call_id.to_owned());
     }
-}
-
-fn local_tool_conversion(executor: &GatewayExecutor, plan: &RequestPlan) -> bool {
-    plan.target.native_responses.is_none()
-        && executor
-            .providers
-            .provider(&plan.target.provider_id)
-            .is_some_and(|p| {
-                let id = &plan.target.upstream_model_id;
-                p.protocol_for_model(id) != crate::provider::ProviderProtocol::OpenAiResponses
-                    || p.definition()
-                        .cached_models
-                        .iter()
-                        .any(|m| m.id == *id && p.bridges_client_search(m))
-            })
 }
 
 fn compose_body(

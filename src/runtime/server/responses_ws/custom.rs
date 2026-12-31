@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use axum::extract::ws::{Message as AxumWsMessage, WebSocket};
 use axum::http::HeaderMap;
 use futures_util::stream::SplitSink;
@@ -69,9 +71,15 @@ pub(super) async fn run_custom_ws_request(
     body: &mut Value,
 ) -> anyhow::Result<Option<CustomWebSocketState>> {
     let headers = crate::upstream::responses_lite_frame_headers(context.headers, body);
-    let keep_chained_id =
-        expand_custom_websocket_history(context.state, &headers, body, context.custom_state.take())
-            .await?;
+    let mut inherited_window = None;
+    let keep_chained_id = expand_custom_websocket_history(
+        context.state,
+        &headers,
+        body,
+        context.custom_state.take(),
+        &mut inherited_window,
+    )
+    .await?;
     if compact::is_v2_compaction_request(body) {
         let requested_model = body
             .get("model")
@@ -140,6 +148,7 @@ pub(super) async fn run_custom_ws_request(
         &headers,
         context.client_sender,
         body.take(),
+        inherited_window,
         context.anchor,
     )
     .await
@@ -196,6 +205,26 @@ fn strip_custom_websocket_envelope(body: &mut Value, keep_chained_id: bool) {
     }
 }
 
+fn checkpoint_inventory_for_frame(
+    body: &Value,
+    scoped: bool,
+    inherited_window: Option<Arc<[Value]>>,
+) -> DeltaInventory {
+    if let Some(catalog) = inherited_window {
+        DeltaInventory::LocalWindow(catalog)
+    } else if scoped
+        && body.get("tools").is_none()
+        && body.get("tool_choice").is_none_or(|v| v == "auto")
+        && let Some(catalog) = body["input"]
+            .as_array()
+            .and_then(|i| crate::protocol::convert::lite_window::declarations(i))
+    {
+        DeltaInventory::LocalWindow(Arc::from(catalog.into_owned()))
+    } else {
+        DeltaInventory::capture(body, scoped)
+    }
+}
+
 fn custom_event(
     mut kind: Option<String>,
     data: &str,
@@ -222,6 +251,7 @@ async fn proxy_custom_responses_ws(
     headers: &HeaderMap,
     client_sender: &mut SplitSink<WebSocket, AxumWsMessage>,
     mut body: Value,
+    inherited_window: Option<Arc<[Value]>>,
     anchor: Option<&super::Anchor>,
 ) -> anyhow::Result<Option<CustomWebSocketState>> {
     let requested_model = body
@@ -249,10 +279,11 @@ async fn proxy_custom_responses_ws(
     } else {
         None
     };
-    let checkpoint_inventory = DeltaInventory::capture(
-        &body,
-        context_session.is_some() && crate::upstream::uses_responses_lite(headers),
-    );
+    let scoped = context_session.is_some() && crate::upstream::uses_responses_lite(headers);
+    let checkpoint_inventory = match &state.gateway.grant_catalog {
+        Some(grant) => grant.for_socket(),
+        None => checkpoint_inventory_for_frame(&body, scoped, inherited_window),
+    };
     let input = body["input"]
         .as_array()
         .ok_or_else(|| anyhow::anyhow!("custom request input must be an array"))?;
@@ -261,12 +292,13 @@ async fn proxy_custom_responses_ws(
     let mut preserved_history = None;
     let (stream, returned_body) = match &route {
         ResolvedModelRoute::Provider { .. } => {
-            let plan = RequestPlan::from_route(
+            let mut plan = RequestPlan::from_route(
                 route.clone(),
                 body,
                 provider_routing,
                 Some(model.clone()),
             )?;
+            plan.live_catalog = checkpoint_inventory.live_catalog();
             let target = plan.target.clone();
             let failed = |_: &GatewayError| {
                 state
@@ -439,6 +471,7 @@ async fn expand_custom_websocket_history(
     headers: &HeaderMap,
     body: &mut Value,
     state: Option<CustomWebSocketState>,
+    inherited_window: &mut Option<Arc<[Value]>>,
 ) -> anyhow::Result<bool> {
     let Some(previous_response_id) = body
         .get("previous_response_id")
@@ -495,14 +528,51 @@ async fn expand_custom_websocket_history(
             state.model
         )));
     }
+    let same_model = model == state.model;
     let mut full_input = state.history;
-    if model == state.model
+    if same_model
         && body.get("tools").is_none()
         && crate::upstream::uses_responses_lite(headers)
         && body["tool_choice"] != "none"
-        && !incremental_input.iter().any(is_inventory)
     {
+        let new_inventory = incremental_input.iter().any(is_inventory);
         match state.checkpoint_inventory {
+            // A local context checkpoint stands in for the previous client
+            // history. Apply only this validated response's current catalog
+            // and the new delta; a reconnect has no such connection state.
+            DeltaInventory::LocalWindow(previous) => {
+                anyhow::ensure!(
+                    body.get("tool_choice").is_none_or(|v| v == "auto")
+                        && !incremental_input.iter().any(|i| matches!(
+                            i["type"].as_str(),
+                            Some("compaction" | "context_compaction")
+                        )),
+                    ErrorReason::SessionExpired.error(RESEND_SCOPE)
+                );
+                let current = crate::protocol::convert::lite_window::apply_changes(
+                    std::borrow::Cow::Borrowed(&previous),
+                    &incremental_input,
+                )
+                .ok_or_else(|| anyhow::anyhow!(ErrorReason::SessionExpired.error(RESEND_SCOPE)))?;
+                let current: Arc<[Value]> = Arc::from(current.into_owned());
+                // A native fallback must retain the Lite representation. Replay
+                // the previous window in input, followed by the actual delta;
+                // only local translating attempts use the new full catalog.
+                if full_input
+                    .first()
+                    .is_some_and(crate::context::checkpoint::is_checkpoint_item)
+                {
+                    full_input.insert(
+                        0,
+                        json!({"type":"additional_tools", "role":"developer",
+                        "tools":previous.as_ref()}),
+                    );
+                }
+                // With Context off the exact declaration items are still in
+                // the socket's full history. Do not inject a second catalog.
+                *inherited_window = Some(current);
+            }
+            _ if new_inventory => {}
             // The compact local state replaces the original client prefix. Here
             // the incoming delta explicitly names that earlier response.
             DeltaInventory::Current(current) => full_input.insert(0, current),
@@ -514,7 +584,7 @@ async fn expand_custom_websocket_history(
     }
     // A named account gets a fresh HTTP request for each WebSocket turn.
     // Only omission inherits its prior declaration; an explicit list replaces it.
-    if model == state.model
+    if same_model
         && body.get("tools").is_none()
         && let Some(tool) = state.collaboration_tool
     {

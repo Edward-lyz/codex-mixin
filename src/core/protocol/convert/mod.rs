@@ -10,6 +10,7 @@ mod cache;
 pub(crate) mod client_search;
 pub(crate) mod collaboration;
 mod content;
+pub(crate) mod lite_window;
 mod request;
 mod thinking;
 mod tool_map;
@@ -28,4 +29,5 @@ pub use tools::sanitize_tool_name;
 pub(crate) use tools::{
     WebSearchTool, client_search_arguments, collect_active_tools, collect_declared_tools,
     collect_translated_tools, current_tool_declarations, custom_tool_description,
+    turn_tool_declarations,
 };

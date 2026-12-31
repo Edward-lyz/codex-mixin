@@ -2,6 +2,7 @@
 //! The provider sees ordered input items, never an ID from a different account.
 use super::*;
 use crate::config::devices::history;
+use crate::context::client_tools::{GrantCatalog, RESEND_SCOPE, is_inventory};
 use crate::gateway::StreamedResponseOutput;
 use crate::protocol::sse::SseDecoder;
 use serde::{Deserialize, Serialize};
@@ -51,8 +52,39 @@ fn expired() -> GatewayError {
     )
 }
 
+/// A grant-owned response ID can restore conversation items, not the old
+/// client's active tool directory. Make this distinction *before* joining
+/// the two sources so native and translating fallback seats see one live scope.
+fn join_grant_history(
+    prior: &mut Vec<Value>,
+    live: Vec<Value>,
+    body: &Value,
+    lite: bool,
+) -> Result<(), GatewayError> {
+    if prior.iter().any(is_inventory) {
+        if lite
+            && !body["tools"].is_array()
+            && body["tool_choice"] != "none"
+            && !live.iter().any(is_inventory)
+        {
+            return Err(GatewayError::BadRequest(RESEND_SCOPE.to_owned()));
+        }
+        // Drop archived declarations even when the new client switches out
+        // of Lite. Keep calls, tool outputs, search results and messages.
+        // The client's current declarations come after the preserved history.
+        prior.retain(|item| !is_inventory(item));
+    }
+    prior.extend(live);
+    Ok(())
+}
+
 impl Anchor {
-    pub(super) async fn restore(&self, body: &mut Value, model: &str) -> Result<(), GatewayError> {
+    pub(super) async fn restore(
+        &self,
+        body: &mut Value,
+        model: &str,
+        lite: bool,
+    ) -> Result<Option<GrantCatalog>, GatewayError> {
         if !body["previous_response_id"].is_null() {
             let previous = body["previous_response_id"]
                 .as_str()
@@ -87,29 +119,42 @@ impl Anchor {
             })
             .await
             .map_err(anyhow::Error::from)??;
-            prior.extend(items(body["input"].take())?);
+            // Keep the current declaration boundary outside the replay JSON. A
+            // typed live window may contain additions and withdrawals of its own.
+            let catalog = GrantCatalog::capture(body, lite);
+            let live = items(body["input"].take())?;
+            join_grant_history(&mut prior, live, body, lite)?;
             // Instructions, tool definitions and other request settings belong
             // to the new turn. Only the ordered input/output chain is inherited.
             body["input"] = Value::Array(prior);
             if let Some(fields) = body.as_object_mut() {
                 fields.remove("previous_response_id");
             }
+            return Ok(catalog);
         }
-        Ok(())
+        Ok(None)
     }
 
-    pub(super) async fn prepare(self, body: &mut Value, model: &str) -> Result<Turn, GatewayError> {
+    pub(super) async fn prepare(
+        self,
+        body: &mut Value,
+        model: &str,
+        lite: bool,
+    ) -> Result<(Turn, Option<GrantCatalog>), GatewayError> {
         let chained = !body["previous_response_id"].is_null();
-        self.restore(body, model).await?;
+        let catalog = self.restore(body, model, lite).await?;
         let source = match &self.request_id {
             Some(id) if !chained => Source::Snapshot(id.clone()),
             _ => Source::Expanded(items(body["input"].clone())?),
         };
-        Ok(Turn {
-            anchor: self,
-            model: model.to_owned(),
-            source,
-        })
+        Ok((
+            Turn {
+                anchor: self,
+                model: model.to_owned(),
+                source,
+            },
+            catalog,
+        ))
     }
 
     pub(super) fn socket_turn(&self, model: &str, input: &[Value]) -> Turn {

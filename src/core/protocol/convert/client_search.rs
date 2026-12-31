@@ -55,16 +55,46 @@ fn validate_continuation(previous: bool, history: &[Value]) -> Result<(), Gatewa
 }
 
 impl ResponsesSearch {
-    pub(crate) fn prepare(body: &Value) -> Result<Option<(Value, Self)>, GatewayError> {
+    pub(crate) fn prepare(
+        body: &Value,
+        negotiated: bool,
+    ) -> Result<Option<(Value, Self)>, GatewayError> {
         let history = body["input"]
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or_default();
         validate_continuation(body["previous_response_id"].is_string(), history)?;
+        let window = negotiated && super::lite_window::window_prefix(history);
         let has_history = history
             .iter()
             .any(|i| is_client(i, "tool_search_call") || is_client(i, "tool_search_output"));
-        if !has_history
+        let current_input_catalog = negotiated
+            && history
+                .iter()
+                .any(|item| item["type"] == "additional_tools" && item["role"] == "developer");
+        if current_input_catalog
+            && !has_history
+            && let Some(explicit) = body["tools"].as_array()
+            && !explicit.iter().any(|t| is_client(t, "tool_search"))
+        {
+            // An explicit standard catalog can include deferred/hosted schemas.
+            // Do not activate, flatten or filter it merely because the input
+            // also carries a recognized Lite window.
+            let mut wire = body.clone();
+            if let Some(items) = wire["input"].as_array_mut() {
+                items.retain(|i| i["type"] != "additional_tools");
+            }
+            return Ok(Some((
+                wire,
+                Self {
+                    original_tools: body.get("tools").cloned(),
+                    original_choice: body.get("tool_choice").cloned(),
+                    ..Self::default()
+                },
+            )));
+        }
+        if !window
+            && !has_history
             && !body["tools"]
                 .as_array()
                 .is_some_and(|ts| ts.iter().any(|t| is_client(t, "tool_search")))
@@ -76,7 +106,8 @@ impl ResponsesSearch {
             return Ok(None);
         }
         let active = collect_active_tools(body)?;
-        if !has_history
+        if !window
+            && !has_history
             && !active
                 .as_array()
                 .is_some_and(|ts| ts.iter().any(|t| is_client(t, "tool_search")))
@@ -412,7 +443,7 @@ mod tests {
     #[test]
     fn incomplete_or_malformed_discovery_is_not_success_and_normal_tools_stay_functions() {
         let (_, mut bridge) =
-            ResponsesSearch::prepare(&json!({"tools":[search(),tool("tool_search")]}))
+            ResponsesSearch::prepare(&json!({"tools":[search(),tool("tool_search")]}), false)
                 .unwrap()
                 .unwrap();
         let mut regular = json!({"type":"response.output_item.done","item":{"type":"function_call","name":"tool_search","id":"fc_ordinary","call_id":"ordinary","arguments":"{}"}});

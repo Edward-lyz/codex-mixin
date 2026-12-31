@@ -20,6 +20,7 @@ pub(crate) struct RequestPlan {
     pub(crate) target: UpstreamTarget,
     pub(crate) body: Value,
     pub(crate) downstream_model: Option<String>,
+    pub(crate) live_catalog: Option<crate::context::client_tools::LiveCatalog>,
     pub(crate) native_messages: Option<(crate::anthropic::MessageRequest, Value)>,
 }
 
@@ -57,6 +58,7 @@ impl RequestPlan {
             body,
             downstream_model,
             native_messages: None,
+            live_catalog: None,
         })
     }
 
@@ -81,6 +83,7 @@ impl RequestPlan {
             body,
             downstream_model,
             native_messages: None,
+            live_catalog: None,
         })
     }
 }

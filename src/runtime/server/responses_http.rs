@@ -2,7 +2,7 @@ use super::auth::check_gateway_auth;
 use super::*;
 
 pub(super) async fn responses(
-    state: AppState,
+    mut state: AppState,
     request: axum::extract::Request,
 ) -> Result<Response, GatewayError> {
     let (mut parts, body) = request.into_parts();
@@ -19,7 +19,17 @@ pub(super) async fn responses(
         .extensions
         .remove::<Option<super::continuation::Anchor>>()
     {
-        Some(Some(anchor)) => Some(anchor.prepare(&mut body, &requested_model).await?),
+        Some(Some(anchor)) => {
+            let (turn, catalog) = anchor
+                .prepare(
+                    &mut body,
+                    &requested_model,
+                    crate::upstream::uses_responses_lite(headers),
+                )
+                .await?;
+            state.bind_grant_catalog(catalog);
+            Some(turn)
+        }
         Some(None) if !body["previous_response_id"].is_null() => {
             return Err(GatewayError::BadRequest(
                 "oversized continuation requires the full input".into(),

@@ -15,6 +15,12 @@ pub(crate) fn current_tool_declarations(body: &Value) -> Result<&[Value], Gatewa
             .map(Vec::as_slice)
             .ok_or_else(|| GatewayError::BadRequest("tools must be an array".into()));
     }
+    turn_tool_declarations(input)
+}
+
+/// Legacy turn-local selection restricted to a live slice (e.g. the suffix
+/// following a verified checkpoint). No tools may come from older history.
+pub(crate) fn turn_tool_declarations(input: &[Value]) -> Result<&[Value], GatewayError> {
     let mut current = &[][..];
     let mut work_since_snapshot = false;
     for item in input {
