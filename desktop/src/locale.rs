@@ -67,8 +67,14 @@ fn save_to(path: &std::path::Path, language: LanguagePreference) -> anyhow::Resu
         .parent()
         .context("desktop preference path has no parent directory")?;
     std::fs::create_dir_all(directory).context("create desktop preference directory")?;
-    let data = serde_json::to_vec_pretty(&StoredPreferences { language })?;
-    std::fs::write(path, data).context("write desktop language preference")
+    let mut file = tempfile::NamedTempFile::new_in(directory)
+        .context("create temporary desktop language preference")?;
+    serde_json::to_writer(&mut file, &StoredPreferences { language })
+        .context("write desktop language preference")?;
+    file.persist(path)
+        .map_err(|error| error.error)
+        .context("replace desktop language preference")
+        .map(|_| ())
 }
 
 fn current_preference() -> &'static RwLock<LanguagePreference> {
@@ -136,6 +142,32 @@ mod tests {
         super::save_to(&path, LanguagePreference::English).expect("save preference");
         assert_eq!(super::load_from(&path), LanguagePreference::English);
         super::save_to(&path, LanguagePreference::Chinese).expect("replace preference");
+        assert_eq!(super::load_from(&path), LanguagePreference::Chinese);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_write_preserves_existing_preference() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let directory = tempfile::tempdir().expect("create temporary preference directory");
+        let path = directory.path().join("desktop-preferences.json");
+        super::save_to(&path, LanguagePreference::Chinese).expect("save initial preference");
+        let mut permissions = std::fs::metadata(directory.path())
+            .expect("read preference directory permissions")
+            .permissions();
+        permissions.set_mode(0o555);
+        std::fs::set_permissions(directory.path(), permissions)
+            .expect("make preference directory read-only");
+        let result = super::save_to(&path, LanguagePreference::English);
+        let mut restored = std::fs::metadata(directory.path())
+            .expect("read read-only preference directory permissions")
+            .permissions();
+        restored.set_mode(0o755);
+        std::fs::set_permissions(directory.path(), restored)
+            .expect("restore preference directory permissions");
+
+        assert!(result.is_err());
         assert_eq!(super::load_from(&path), LanguagePreference::Chinese);
     }
 
