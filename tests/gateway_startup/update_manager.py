@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Linux boundary fixture: only systemctl is mocked; clients and gateways are real."""
+"""Real Linux CLI/gateways with a fixture manager and controlled retirement timing."""
 
 import fcntl, json, os, pathlib, shlex, signal, socket, subprocess, sys, time
 import urllib.error, urllib.request
@@ -19,6 +19,13 @@ def until(check, limit=20):
     raise AssertionError("timed out waiting for " + str(check))
 
 
+def process_exited(pid):
+    try:
+        return P(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1][0] == "Z"
+    except FileNotFoundError:
+        return True  # A reaped child no longer has a procfs entry.
+
+
 def systemctl(args):
     root = P(os.environ["HANDOFF_FIXTURE"])
     job = root / "job"
@@ -35,9 +42,7 @@ def systemctl(args):
         if pid == RETIRING_PID and (root / "retiring").exists():
             return not (root / "booted-out").exists()
         try:
-            return json.loads(P(runtime).read_text())["pid"] == pid and (
-                P(f"/proc/{pid}/stat").read_text().split(") ", 1)[1][0] != "Z"
-            )
+            return json.loads(P(runtime).read_text())["pid"] == pid and not process_exited(pid)
         except FileNotFoundError:
             return False
 
@@ -68,7 +73,7 @@ def systemctl(args):
         job.unlink()
         if (root / "force-stop").exists():
             os.kill(pid, signal.SIGKILL)
-            until(lambda: P(f"/proc/{pid}/stat").read_text().split(") ", 1)[1][0] == "Z")
+            until(lambda: process_exited(pid))
         else:
             os.kill(pid, signal.SIGTERM)
             until(lambda: not P(runtime).exists())
