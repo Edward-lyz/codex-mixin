@@ -10,6 +10,7 @@ use gpui_kit::{App, AppContext as _, Context, Entity, EventEmitter, Global, Shar
 
 use crate::cli::{Cli, CliError, CliResult, Progress, Secret};
 use crate::model::{Autostart, Interface, ProviderList, QuotaEntry, ServiceStatus};
+use crate::provider_order::Order;
 use crate::startup;
 use crate::updater::{APP_VERSION, is_newer};
 
@@ -122,6 +123,14 @@ pub struct Store {
     /// Desktop preference only: CLI provider and quota IDs, never a cached balance.
     pub(crate) pinned_quota: Option<(String, String)>,
     pub(crate) pin_save_failed: bool,
+    /// An empty order follows the CLI list. Never change routing for a UI sort.
+    pub(crate) saves: crate::preferences::Saves,
+    pub(crate) tray_order: Order,
+    pub(crate) order_save_failed: bool,
+    pub(crate) sidebar_order: Order,
+    pub(crate) sidebar_save_failed: bool,
+    pub(crate) tray_hidden: std::collections::BTreeSet<String>,
+    pub(crate) hidden_save_failed: bool,
     last_pin_refresh: Option<Instant>,
     relay_counts: BTreeMap<String, u64>,
     last_relay_check: Option<Instant>,
@@ -165,7 +174,7 @@ impl Store {
                             store.refresh_status(cx);
                             // Reuse the status tick; panel and Usage reads also
                             // reset this deadline, so they don't double the poll rate.
-                            if let Some((id, _)) = &store.pinned_quota
+                            if let Some((id, _)) = store.visible_pin()
                                 && store
                                     .last_pin_refresh
                                     .is_none_or(|last| last.elapsed() >= QUOTA_REFRESH_INTERVAL)
@@ -201,6 +210,13 @@ impl Store {
                 quotas: BTreeMap::new(),
                 pinned_quota: None,
                 pin_save_failed: false,
+                saves: Default::default(),
+                tray_order: Order::default(),
+                order_save_failed: false,
+                sidebar_order: Order::default(),
+                sidebar_save_failed: false,
+                tray_hidden: Default::default(),
+                hidden_save_failed: false,
                 last_pin_refresh: None,
                 relay_counts: BTreeMap::new(),
                 last_relay_check: None,
@@ -250,6 +266,12 @@ impl Store {
 
     pub fn preview(&self) -> bool {
         self.preview
+    }
+
+    pub(crate) fn visible_pin(&self) -> Option<&(String, String)> {
+        self.pinned_quota
+            .as_ref()
+            .filter(|(id, _)| !self.tray_hidden.contains(id))
     }
 
     pub fn refresh_all(&mut self, cx: &mut Context<Self>) {
@@ -478,10 +500,15 @@ impl Store {
                     }
                     Err(error) => store.providers.error.as_deref() != Some(error.message.as_str()),
                 };
-                if store.providers.finish(result) {
+                let reindex = changed && result.is_ok();
+                let refresh_again = store.providers.finish(result);
+                if reindex {
+                    store.reindex_orders();
+                }
+                if refresh_again {
                     store.refresh_providers(cx);
                 }
-                if let Some((id, _)) = &store.pinned_quota
+                if let Some((id, _)) = store.visible_pin()
                     && let Some(list) = &store.providers.value
                 {
                     if !list.providers.iter().any(|p| p.enabled && p.id == *id) {
@@ -597,7 +624,7 @@ impl Store {
                     .map(|(id, _)| id.clone())
                     .collect();
                 store.relay_counts = counts;
-                if let Some((id, _)) = &store.pinned_quota
+                if let Some((id, _)) = store.visible_pin()
                     && changed.contains(id)
                 {
                     store.refresh_dirty_relay(&id.clone(), cx);
