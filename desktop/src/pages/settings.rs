@@ -263,7 +263,7 @@ impl SettingsPage {
             t!("console.page.settings")
         );
         window.set_window_title(&title);
-        cx.defer(|cx| crate::console::Console::refresh_language(cx));
+        cx.defer(crate::console::Console::refresh_language);
         cx.notify();
     }
 

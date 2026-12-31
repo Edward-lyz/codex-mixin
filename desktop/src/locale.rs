@@ -10,19 +10,14 @@ const PREFERENCE_FILE: &str = "desktop-preferences.json";
 
 static CURRENT_PREFERENCE: OnceLock<RwLock<LanguagePreference>> = OnceLock::new();
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum LanguagePreference {
+    #[default]
     Auto,
     English,
     #[serde(rename = "zh-CN")]
     Chinese,
-}
-
-impl Default for LanguagePreference {
-    fn default() -> Self {
-        Self::Auto
-    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
