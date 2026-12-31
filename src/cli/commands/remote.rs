@@ -41,7 +41,8 @@ pub(in crate::cli) async fn run(command: RemoteCommand) -> anyhow::Result<()> {
         } => {
             let options =
                 remote::InvitationOptions::new(pairing.expires_in_minutes, pairing.max_devices)?;
-            let invite = remote::share(&via, &name, access.parse_limits()?, options).await?;
+            let invite =
+                remote::share_with_options(&via, &name, access.parse_limits()?, options).await?;
             print_invitation(&invite, json);
         }
         RemoteCommand::Unshare { json } => {
@@ -59,7 +60,8 @@ pub(in crate::cli) async fn run(command: RemoteCommand) -> anyhow::Result<()> {
         } => {
             let options =
                 remote::InvitationOptions::new(pairing.expires_in_minutes, pairing.max_devices)?;
-            let invite = remote::invite(&url, &name, access.parse_limits()?, options).await?;
+            let invite =
+                remote::invite_with_options(&url, &name, access.parse_limits()?, options).await?;
             print_invitation(&invite, json);
         }
         RemoteCommand::Join {
