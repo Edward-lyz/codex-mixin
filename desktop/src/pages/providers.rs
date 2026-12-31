@@ -22,6 +22,7 @@ use super::models::ModelsView;
 use super::placeholder;
 use crate::console::Console;
 use crate::model::Provider;
+use crate::provider_order::{self, List};
 use crate::store::Store;
 use crate::tr;
 use crate::widgets::{Segmented, pill, provider_logo, provider_logo_for, status_dot};
@@ -32,6 +33,7 @@ const CONNECTION_TAB: usize = 1;
 pub struct ProvidersPage {
     store: Entity<Store>,
     selected: Option<String>,
+    editing_order: bool,
     tab: usize,
     models: HashMap<String, Entity<ModelsView>>,
     connections: HashMap<String, Entity<ConnectionView>>,
@@ -46,6 +48,7 @@ impl ProvidersPage {
         let mut page = Self {
             store,
             selected: None,
+            editing_order: false,
             tab: MODELS_TAB,
             models: HashMap::new(),
             connections: HashMap::new(),
@@ -76,7 +79,10 @@ impl ProvidersPage {
             .as_ref()
             .is_some_and(|id| providers.iter().any(|provider| &provider.id == id));
         if !still_listed {
-            self.selected = providers.first().map(|provider| provider.id.clone());
+            self.selected = List::Sidebar
+                .rows(self.store.read(cx))
+                .next()
+                .map(|p| p.id.clone());
         }
         self.models
             .retain(|id, _| providers.iter().any(|provider| &provider.id == id));
@@ -157,7 +163,10 @@ impl ProvidersPage {
             .filter(|provider| provider.supports_action("remove"))
             .map(|provider| (provider.id.clone(), provider.display_name.clone()));
         let can_remove = removable.is_some() && !is_busy(cx);
-        let rows = self.providers(cx).iter().map(|provider| {
+        let store = self.store.read(cx);
+        let providers = List::Sidebar.rows(store);
+        let count = self.providers(cx).len();
+        let rows = providers.map(|provider| {
             let selected = self.selected.as_ref() == Some(&provider.id);
             let id = provider.id.clone();
             let (dot, state) = readiness(provider, cx);
@@ -170,6 +179,9 @@ impl ProvidersPage {
                 .flex_none()
                 .rounded(cx.theme().radius)
                 .cursor_pointer()
+                .when(count > 1, |row| {
+                    provider_order::draggable(row, provider, List::Sidebar)
+                })
                 .when(selected, |row| row.bg(colors.list_active))
                 .when(!selected, |row| {
                     row.hover(|style| style.bg(colors.list_hover))
@@ -233,6 +245,24 @@ impl ProvidersPage {
                         h_flex()
                             .flex_none()
                             .gap_1()
+                            .when(
+                                !self.editing_order
+                                    && (count > 1 || !store.sidebar_order.ids.is_empty()),
+                                |bar| {
+                                    bar.child(
+                                        Button::new("sort-providers")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::ArrowUpDown)
+                                            .label(tr!("panel.order"))
+                                            .tooltip(tr!("panel.order_hint"))
+                                            .on_click(cx.listener(|page, _, _, cx| {
+                                                page.editing_order = true;
+                                                cx.notify();
+                                            })),
+                                    )
+                                },
+                            )
                             .child(
                                 Button::new("add-provider")
                                     .ghost()
@@ -257,27 +287,53 @@ impl ProvidersPage {
                             ),
                     ),
             )
-            .child(
-                div().px_2().pb_2().child(
-                    Button::new("open-gateway-catalog")
-                        .w_full()
-                        .ghost()
-                        .small()
-                        .icon(IconName::Search)
-                        .label(t!("catalog.title"))
-                        .on_click(|_, window, cx| super::catalog::open(window, cx)),
-                ),
-            )
+            .when(store.sidebar_save_failed, |bar| {
+                bar.child(
+                    div()
+                        .px_2()
+                        .text_xs()
+                        .text_color(colors.danger)
+                        .child(t!("providers.order_failed")),
+                )
+            })
+            .when(!self.editing_order, |bar| {
+                bar.child(
+                    div().px_2().pb_2().child(
+                        Button::new("open-gateway-catalog")
+                            .w_full()
+                            .ghost()
+                            .small()
+                            .icon(IconName::Search)
+                            .label(t!("catalog.title"))
+                            .on_click(|_, window, cx| super::catalog::open(window, cx)),
+                    ),
+                )
+            })
             .child(
                 v_flex()
-                    .id("provider-list")
+                    .id(if self.editing_order {
+                        "provider-editor"
+                    } else {
+                        "provider-list"
+                    })
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
                     .px_2()
                     .pb_2()
                     .gap_1()
-                    .children(rows),
+                    .when(!self.editing_order, |list| list.children(rows))
+                    .when(self.editing_order, |list| {
+                        let done = Button::new("sidebar-done")
+                            .secondary()
+                            .xsmall()
+                            .label(tr!("panel.order_done"))
+                            .on_click(cx.listener(|page, _, _, cx| {
+                                page.editing_order = false;
+                                cx.notify();
+                            }));
+                        list.child(provider_order::editor(List::Sidebar, done, cx))
+                    }),
             )
     }
 
