@@ -1,4 +1,39 @@
 <!-- codex-mixin:zh-Hans:start -->
+## v1.1.1
+
+### 主要更新
+
+- **引入「最后一滴」机制**。接入 ChatGPT、AGY 或 Claude Code 官方订阅后，Mixin 会自动保护最后 1% 额度。检测到剩余额度 ≤ 1% 时，不再向该订阅发送新请求，并按既有策略尝试备用模型，避免 Codex 因额度耗尽而无法继续会话。
+- **一条短链可配对多台设备**。桌面端新增「共享」页，可设置短链有效期和设备名额。到期或用完名额只停止新配对，主动撤销短链则同时撤销通过它配对的所有设备及对应历史。
+- **公益加密中转升级**。新增 Oracle 主线路。两端都是 Mixin 时，可复用已确认的会话历史，只传变化的部分，长对话和切换会话时减少重复传输。每份授权的历史独立加密保存。
+- **Web 面板与桌面端对齐**。统一视觉与布局，精简导航、合并设置项，移除持续动画和背景模糊，降低空闲占用。
+
+### 问题修复
+
+- **Codex 本地工具丢失**：修复切换服务商、上下文压缩、断线重连和 Responses Lite 多轮对话后 Skill、MCP 等工具消失的问题。
+- **Codex 浏览器任务提前结束**：兼容已声明的 `browser-complete` 协议，修复浏览器活动结束标记被误作最终回答的问题。
+- **上下文引擎**：修复语义相同的历史回放因元数据差异被误判为分叉、丢失摘要的问题。
+- **Gemini 协议兼容**：修复包含长工具调用 ID 的会话切回 OpenAI 官方模型时被拒绝的问题，并支持 AGY 内容与工具图片的 `mediaResolution` 字段。
+- **AGY 长耗时工具**：解决长时间等待 MCP 工具时会话提前结束、返回旧回答的问题，断开后使用真实工具结果恢复会话，避免异常启动或取消造成错误扣次。
+- **Baidu OneAPI**：对确认尚未执行的瞬时限流自动进行有界重试，支持对目录未标注联网搜索能力的 Messages 模型显式探测。
+- **Anthropic 联网搜索**：清理空搜索遗留的提示文本，修复反复出现 `Search results for query:` 的问题，并校正正文、思考与工具事件的顺序。
+- **远程会话与统计**：修复不同会话共享缓存键、插件请求头丢失、WebSocket 首帧鉴权失效等问题；校正跨设备用量分摊，分享端能够正确识别 Codex 等客户端。
+- **Alma**：日常切换模型不再误报配置漂移，修复配置变更后无法断开连接的问题。
+- **OpenCode**：支持含下划线的标准会话 ID，改进模型归属与 DUCX 用量上报。
+- **图形界面与网关更新**：桌面端更新后，正在运行的托管 CLI 网关自动重启一次，无需手动操作。进行中的请求会中断，已停止的网关保持关闭。
+- **错误诊断**：CLI、网关、桌面端和 Web 面板支持中英文错误说明及处理建议，复制错误详情时过滤敏感信息。
+- **Docker**：amd64 和 arm64 官方镜像内置 Node.js，可直接安装和运行 Node 原生插件。
+- **macOS**：将托管网关的文件描述符软限制提升至至少 1024，缓解长连接或较高并发导致的 `Too many open files` 错误。
+- **Linux**：升级网关和桌面端的 `zbus` 依赖，修复 [RUSTSEC-2026-0740](https://github.com/RustSec/advisory-db/blob/main/crates/zbus/RUSTSEC-2026-0740.md) 安全公告涉及的问题。
+
+### 升级说明
+
+- 使用公益加密中转，请先升级分享端和接收端。
+- 使用 API Key 续接旧对话收到 400 时，去掉 `previous_response_id`，完整发送一次历史和本轮输入，之后即可用新 ID 续接。
+- Docker 用户沿用原 `/data` 卷重建容器即可。
+
+这是 Codex Mixin 在 2026 年的最后一次发版。感谢 @liquanfeng、@BlackSmithM、@co0l1ce 和 @holyball 的贡献，也感谢大家这一年的使用、反馈与陪伴。新年快乐，2027 年见！
+
 ## v1.1.0
 
 ### 主要更新
@@ -731,6 +766,41 @@ Windows 桌面端从社区 PR 起步，v0.7.0 有 3 位开发者贡献了代码�
 <!-- codex-mixin:zh-Hans:end -->
 
 <!-- codex-mixin:zh-Hant:start -->
+## v1.1.1
+
+### 主要更新
+
+- **引入「最後一滴」機制**。接入 ChatGPT、AGY 或 Claude Code 官方訂閱後，Mixin 會自動保護最後 1% 的額度。偵測到剩餘額度 ≤ 1% 時，不再向該訂閱傳送新請求，並依既有策略嘗試備用模型，避免 Codex 因額度耗盡而無法繼續對話。
+- **一條短連結可配對多台裝置**。桌面版新增「分享」頁，可設定短連結的有效期限和裝置名額。到期或用完名額只會停止新配對，主動撤銷短連結則會同時撤銷透過它配對的所有裝置並清除對應歷史。
+- **公益加密中繼升級**。新增 Oracle 主線路。兩端都使用 Mixin 時，可重用已確認的對話歷史，只傳有變動的部分，減少長對話和切換對話時的重複傳輸。每份授權的歷史紀錄分別加密儲存。
+- **Web 面板與桌面版一致**。統一視覺與版面，精簡導覽、整合設定項目，移除持續動畫和背景模糊效果，降低閒置資源占用。
+
+### 錯誤修正
+
+- **Codex 本機工具消失**：修正切換服務商、壓縮上下文、斷線重連及 Responses Lite 多輪對話後 Skill、MCP 等工具消失的問題。
+- **Codex 瀏覽器任務提前結束**：相容已宣告的 `browser-complete` 協定，修正瀏覽器活動結束標記被誤認為最終回答的問題。
+- **上下文引擎**：修正語意相同的歷史重播因中繼資料差異被誤判為分支、遺失摘要的問題。
+- **Gemini 協定相容性**：修正含長工具呼叫 ID 的對話切回 OpenAI 官方模型時被拒絕的問題，並支援 AGY 內容與工具圖片的 `mediaResolution` 欄位。
+- **AGY 長時間執行的工具**：解決長時間等待 MCP 工具時對話提前結束、傳回舊回答的問題，斷線後以真實工具結果恢復對話，避免異常啟動或取消造成錯誤扣除請求次數。
+- **Baidu OneAPI**：針對確認尚未執行且遭暫時限流的請求進行有限次數的自動重試，支援對目錄未標註網路搜尋能力的 Messages 模型進行明確探測。
+- **Anthropic 網路搜尋**：清除空搜尋遺留的提示文字，修正反覆出現 `Search results for query:` 的問題，並校正正文、思考與工具事件的順序。
+- **遠端對話與統計**：修正不同對話共用快取金鑰、外掛請求標頭遺失、WebSocket 首個訊框驗證失效等問題；校正跨裝置用量分攤，分享端可正確辨識 Codex 等用戶端。
+- **Alma**：日常切換模型不再誤報設定漂移，修正設定變更後無法中斷連線的問題。
+- **OpenCode**：支援含底線的標準對話 ID，改進模型歸屬與 DUCX 用量回報。
+- **圖形介面與閘道更新**：更新桌面版後，正在執行的受管 CLI 閘道會自動重新啟動一次，無需手動操作。進行中的請求會中斷，已停止的閘道維持關閉。
+- **錯誤診斷**：CLI、閘道、桌面版與 Web 面板支援中英文錯誤說明及處理建議，複製錯誤詳情時過濾敏感資訊。
+- **Docker**：amd64 和 arm64 官方映像檔內建 Node.js，可直接安裝並執行 Node 原生外掛。
+- **macOS**：將受管閘道的檔案描述元軟性上限提升至至少 1024，緩解長連線或較高並行量造成的 `Too many open files` 錯誤。
+- **Linux**：升級閘道和桌面版的 `zbus` 相依套件，修正 [RUSTSEC-2026-0740](https://github.com/RustSec/advisory-db/blob/main/crates/zbus/RUSTSEC-2026-0740.md) 安全性公告所述的問題。
+
+### 升級說明
+
+- 使用公益加密中繼前，請先升級分享端和接收端。
+- 使用 API 金鑰接續舊對話若收到 400，請移除 `previous_response_id`，將完整歷史和本輪輸入一起傳送一次，之後即可使用新的 ID 接續。
+- Docker 使用者保留原本的 `/data` 資料卷並重建容器即可。
+
+這是 Codex Mixin 在 2026 年的最後一次更新。感謝 @liquanfeng、@BlackSmithM、@co0l1ce 和 @holyball 的貢獻，也感謝大家這一年的使用、回饋與陪伴。新年快樂，2027 年見！
+
 ## v1.1.0
 
 ### 主要更新
@@ -1465,6 +1535,41 @@ Windows 桌面端從社群 PR 起步，v0.7.0 有 3 位開發者貢獻了程式�
 <!-- codex-mixin:zh-Hant:end -->
 
 <!-- codex-mixin:en:start -->
+## v1.1.1
+
+### Highlights
+
+- **Introducing the Last Drop mechanism.** Mixin automatically protects the last 1% of official ChatGPT, AGY and Claude Code subscriptions. When the reported remaining quota reaches 1% or less, Mixin stops sending new requests to that subscription and tries fallback models according to your routing rules, helping prevent Codex conversations from being blocked by an exhausted quota.
+- **Pair multiple devices with one link.** The desktop app now has a dedicated Sharing page. Set a link's expiration and device allowance. Expiration or reaching the limit stops new pairings; revoking the link also revokes every device paired through it and clears their saved histories.
+- **Upgraded community encrypted relay.** Oracle is the new primary route. When both ends run Mixin, they can reuse confirmed conversation history and send just the changes, reducing repeated transfers during long conversations and when switching between chats. Each grant stores its own encrypted conversation history.
+- **The web panel follows the desktop layout.** Consistent styling, simpler navigation and consolidated settings. Removing continuous animations and background blur reduces idle resource usage.
+
+### Fixes
+
+- **Missing local Codex tools:** Preserve Skills and MCP tools when switching providers, after context compaction or reconnection, and across Responses Lite turns.
+- **Codex browser tasks ending early:** Honor declared `browser-complete` conventions so browser lifecycle markers are not mistaken for final answers.
+- **Context engine:** Keep summaries when semantically equivalent history is replayed with different metadata.
+- **Gemini protocol:** Fix conversations with long tool call IDs being rejected when switching back to official OpenAI models, and accept AGY's `mediaResolution` hints in content and tool images.
+- **Long-running AGY tools:** Prevent slow MCP calls from ending sessions prematurely and returning stale answers. Recover from disconnects using actual tool results, and avoid incorrect request charges on failed startup or cancellation.
+- **Baidu OneAPI:** Automatically retry confirmed pre-execution rate-limit rejections within a fixed budget. Support explicit web search capability probes for Messages models whose catalog entries leave that capability unknown.
+- **Anthropic web search:** Remove stray captions from skipped empty searches, fix repeated `Search results for query:` text and preserve the order of text, reasoning and tool events.
+- **Remote sessions and reporting:** Fix cache keys being shared across separate conversations, dropped plugin headers and first-frame WebSocket authentication failures. Improve attribution of quota usage across devices, and identify Codex and other clients on the sharing host.
+- **Alma:** Stop reporting ordinary model switches as configuration drift and fix disconnect failures after configuration changes.
+- **OpenCode:** Accept standard session IDs containing underscores and improve model attribution and DUCX usage reporting.
+- **Desktop and gateway updates:** A running managed CLI gateway now restarts automatically once after a desktop update. Requests in progress are interrupted, while a stopped gateway stays stopped.
+- **Error diagnostics:** The CLI, gateway, desktop app and web panel provide Chinese and English explanations and next steps, with sensitive information filtered from copied diagnostics.
+- **Docker:** Official amd64 and arm64 images include Node.js, allowing Node plugins to be installed and run directly.
+- **macOS:** Raise the managed gateway's soft file descriptor limit to at least 1024 to reduce `Too many open files` errors under long-lived connections or higher concurrency.
+- **Linux:** Update `zbus` in the gateway and desktop app to address [RUSTSEC-2026-0740](https://github.com/RustSec/advisory-db/blob/main/crates/zbus/RUSTSEC-2026-0740.md).
+
+### Upgrade notes
+
+- Upgrade both the host and the receiving device before using the community relay.
+- If an API key request returns 400 when resuming an old chat, remove `previous_response_id` and send the full history with the current input once. Use the new response ID for subsequent turns.
+- Docker users can recreate the container with their existing `/data` volume.
+
+This is our last Codex Mixin release of 2026. Thank you to @liquanfeng, @BlackSmithM, @co0l1ce and @holyball for their contributions, and to everyone who used Mixin, shared feedback or stayed with us this year. Happy New Year. See you in 2027!
+
 ## v1.1.0
 
 ### Highlights
