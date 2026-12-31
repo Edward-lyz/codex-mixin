@@ -35,7 +35,12 @@ pub fn sharing_status(gateway_urls: &[String]) -> anyhow::Result<Value> {
     }))
 }
 
-pub async fn share(
+/// Preserve the original Rust API and its single-use, ten-minute invitation.
+pub async fn share(via: &str, name: &str, limits: AccessLimits) -> anyhow::Result<Value> {
+    share_with_options(via, name, limits, InvitationOptions::default()).await
+}
+
+pub async fn share_with_options(
     via: &str,
     name: &str,
     limits: AccessLimits,
@@ -560,7 +565,12 @@ fn validate_route_members(selected: &std::collections::BTreeSet<String>) -> anyh
     Ok(())
 }
 
-pub async fn invite(
+/// Preserve the original Rust API for callers using the default lifetime and slot count.
+pub async fn invite(url: &str, name: &str, limits: AccessLimits) -> anyhow::Result<Value> {
+    invite_with_options(url, name, limits, InvitationOptions::default()).await
+}
+
+pub async fn invite_with_options(
     url: &str,
     name: &str,
     limits: AccessLimits,
