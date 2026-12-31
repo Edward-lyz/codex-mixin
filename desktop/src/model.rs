@@ -30,6 +30,7 @@ pub struct ShareDevice {
     pub id: String,
     pub name: String,
     pub paired_at: Option<i64>,
+    pub invitation_id: Option<String>,
     #[serde(flatten)]
     pub invitation: InvitationDetails,
     pub limits: ShareLimits,

@@ -661,7 +661,7 @@ pub(super) enum RemoteCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Immediately revoke a device or a pending invitation.
+    /// Revoke one device by ID, or an invitation and all devices paired through it.
     Revoke {
         id: String,
         #[arg(long)]

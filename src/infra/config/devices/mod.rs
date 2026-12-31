@@ -78,6 +78,10 @@ struct Grant {
     // slot back from a revoked device or reconstruct counts from the list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     redemptions: Option<Redemptions>,
+    // Multi-use devices keep the issuer ID even after the invitation has
+    // expired or filled. Single-use devices already reuse the invitation ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    invitation_id: Option<String>,
     digest: Vec<u8>,
     // Old gateways only compare digest and cannot enforce a policy. Leave
     // it empty for limited grants so a downgrade cannot widen their scope.
@@ -444,6 +448,7 @@ pub(crate) fn issue(
                 max_devices: options.max_devices,
                 paired_devices: 0,
             }),
+            invitation_id: None,
             digest: Vec::new(),
             scoped_digest: Vec::new(),
             masked_key: direct
@@ -509,7 +514,10 @@ pub(crate) fn pair(ticket: &str, share: Option<&str>) -> anyhow::Result<Option<(
                 grants.insert(index, grant.clone());
             }
             grant.redemptions = None;
-            grant.id = uuid::Uuid::new_v4().to_string();
+            grant.invitation_id = Some(std::mem::replace(
+                &mut grant.id,
+                uuid::Uuid::new_v4().to_string(),
+            ));
             let suffix = format!(" #{ordinal}");
             grant.name.truncate(
                 grant
@@ -792,6 +800,8 @@ pub fn list() -> anyhow::Result<(Vec<Value>, Vec<String>)> {
                 device["max_devices"] = json!(max);
                 device["paired_devices"] = json!(used);
                 device["remaining_devices"] = json!(max.checked_sub(used).context("invalid invitation count")?);
+            } else if let Some(invitation_id) = g.invitation_id {
+                device["invitation_id"] = json!(invitation_id);
             }
             Ok(device)
         })
@@ -860,43 +870,39 @@ pub fn keys() -> anyhow::Result<Vec<Value>> {
 }
 
 pub fn revoke(id: &str) -> anyhow::Result<()> {
-    remove(id, false)
+    // Match the live ledger under the same lock as pair(). The last slot
+    // may have been taken since the user opened the confirmation dialog.
+    remove(
+        |g| g.masked_key.is_none() && (g.id == id || g.invitation_id.as_deref() == Some(id)),
+        false,
+    )
 }
 
 pub(crate) fn revoke_share(share: &str) -> anyhow::Result<()> {
+    remove(|g| g.share.as_deref() == Some(share), true)
+}
+
+pub fn revoke_key(id: &str) -> anyhow::Result<()> {
+    remove(|g| g.masked_key.is_some() && g.id == id, false)
+}
+
+fn remove(matches: impl Fn(&Grant) -> bool, allow_empty: bool) -> anyhow::Result<()> {
     let removed = update(|grants, _| {
-        Ok(grants
-            .extract_if(.., |g| g.share.as_deref() == Some(share))
-            .collect::<Vec<_>>())
+        let removed: Vec<_> = grants.extract_if(.., |g| matches(g)).collect();
+        ensure!(
+            allow_empty || !removed.is_empty(),
+            "unknown or expired Mixin device"
+        );
+        Ok(removed)
     })?;
+    // Publish all removals before retiring receipts and history. A streaming
+    // writer may still hold an open handle, but cannot charge a revoked grant.
     for grant in &removed {
         for pending in &grant.pending {
             if let Err(error) = std::fs::remove_file(receipt_path(&pending.receipt)?) {
-                tracing::warn!(%error,"remove retired share receipt");
+                tracing::warn!(%error,"remove revoked token receipt");
             }
         }
     }
     history::remove_revoked(removed.iter().map(|grant| grant.id.as_str()))
-}
-
-pub fn revoke_key(id: &str) -> anyhow::Result<()> {
-    remove(id, true)
-}
-
-fn remove(id: &str, direct: bool) -> anyhow::Result<()> {
-    let pending = update(|grants, _| {
-        let index = grants
-            .iter()
-            .position(|g| g.id == id && g.masked_key.is_some() == direct)
-            .context("unknown or expired Mixin device")?;
-        Ok(grants.remove(index).pending)
-    })?;
-    // A revoked grant can never spend the allowance again, even when
-    // the streaming writer still holds an open handle to the receipt.
-    for debit in pending {
-        if let Err(error) = std::fs::remove_file(receipt_path(&debit.receipt)?) {
-            tracing::warn!(%error, "remove revoked token receipt");
-        }
-    }
-    history::remove_revoked([id])
 }
