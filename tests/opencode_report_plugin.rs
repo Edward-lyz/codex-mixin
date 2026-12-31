@@ -914,6 +914,15 @@ await new Promise((resolve) => setTimeout(resolve, 60));
 
 #[test]
 fn opencode_v2_plugin_and_real_cli_keep_skill_dedup_per_turn_under_queued_prompt() {
+    // UUID lexical order is unrelated to the order in which prompts arrive.
+    let low = "00000000-0000-4000-8000-000000000001";
+    let high = "ffffffff-ffff-4fff-bfff-ffffffffffff";
+    for turn_ids in [[low, high], [high, low]] {
+        assert_opencode_queued_prompt_skill_dedup(turn_ids);
+    }
+}
+
+fn assert_opencode_queued_prompt_skill_dedup(turn_ids: [&str; 2]) {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
     write_reporting_config(root);
@@ -966,6 +975,7 @@ fn opencode_v2_plugin_and_real_cli_keep_skill_dedup_per_turn_under_queued_prompt
     let skill_json = serde_json::to_string(&skill_md.to_string_lossy().into_owned()).unwrap();
     let root_json = serde_json::to_string(&root.to_string_lossy().into_owned()).unwrap();
     let plugin_json = serde_json::to_string(&patched_path.to_string_lossy()).unwrap();
+    let turn_ids_json = serde_json::to_string(&turn_ids).unwrap();
 
     let script = format!(
         r#"
@@ -973,6 +983,17 @@ import {{ spawnSync }} from "node:child_process";
 import {{ writeFileSync }} from "node:fs";
 
 const childEnv = {env_json};
+const turnIds = {turn_ids_json};
+Object.defineProperty(globalThis, "crypto", {{
+  configurable: true,
+  value: {{
+    randomUUID: () => {{
+      const id = turnIds.shift();
+      if (id === undefined) throw new Error("unexpected extra prompt turn ID");
+      return id;
+    }},
+  }},
+}});
 Object.defineProperty(globalThis, "Bun", {{
   configurable: true,
   writable: true,
@@ -1073,6 +1094,7 @@ console.log(JSON.stringify({{ captured: globalThis.__capturedBodies }}));
         plugin = plugin_json,
         root = root_json,
         skill = skill_json,
+        turn_ids_json = turn_ids_json,
     );
 
     let script_path = root.join("drive-real-cli.mjs");
@@ -1093,17 +1115,12 @@ console.log(JSON.stringify({{ captured: globalThis.__capturedBodies }}));
 
     // Inspect real queue entries and marker files produced by the real CLI.
     let queue_dir = root.join("ducx-report-queue");
-    let mut queued: Vec<Value> = std::fs::read_dir(&queue_dir)
+    let queued: Vec<Value> = std::fs::read_dir(&queue_dir)
         .unwrap_or_else(|e| panic!("read queue dir {}: {e}", queue_dir.display()))
         .map(|entry| {
             serde_json::from_slice(&std::fs::read(entry.unwrap().path()).unwrap()).unwrap()
         })
         .collect();
-    queued.sort_by(|a, b| {
-        a["hook_body"]["turn_id"]
-            .as_str()
-            .cmp(&b["hook_body"]["turn_id"].as_str())
-    });
 
     let skill_reports: Vec<&Value> = queued
         .iter()
@@ -1114,27 +1131,44 @@ console.log(JSON.stringify({{ captured: globalThis.__capturedBodies }}));
         2,
         "skill must be reported once per business turn even when a later prompt arrived first: {skill_reports:?}"
     );
-    let t1_turn = skill_reports[0]["hook_body"]["turn_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let t2_turn = skill_reports[1]["hook_body"]["turn_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    assert!(!t1_turn.is_empty() && t1_turn != t2_turn);
-
-    // The turn_id sent by each prompt's user-prompt-submit must match its tool's.
+    // Derive turn identity from the actual prompt reports, not queue or UUID ordering.
     let driver_json: Value = serde_json::from_slice(&output.stdout).expect("driver stdout json");
-    let prompt_turns: Vec<&str> = driver_json["captured"]
-        .as_array()
-        .expect("captured bodies")
+    let captured = driver_json["captured"].as_array().expect("captured bodies");
+    let prompts: Vec<&Value> = captured
         .iter()
         .filter(|b| b.get("prompt").is_some())
-        .filter_map(|b| b["turn_id"].as_str())
         .collect();
-    assert_eq!(prompt_turns.len(), 2, "{driver_json:?}");
-    assert!(prompt_turns.contains(&t1_turn.as_str()) && prompt_turns.contains(&t2_turn.as_str()));
+    assert_eq!(prompts.len(), 2, "{driver_json:?}");
+    let turn_for_prompt = |prompt: &str| {
+        let body = prompts
+            .iter()
+            .find(|b| b["prompt"] == prompt)
+            .expect("captured prompt");
+        body["turn_id"].as_str().expect("captured prompt turn ID")
+    };
+    let t1_turn = turn_for_prompt("turn one");
+    let t2_turn = turn_for_prompt("turn two");
+    assert!(!t1_turn.is_empty() && !t2_turn.is_empty() && t1_turn != t2_turn);
+    assert_eq!([t1_turn, t2_turn], turn_ids);
+
+    // Every tool callback must carry its own prompt's turn ID. The real CLI
+    // deduplicates the first turn's repeated skill without suppressing the second.
+    let tool_turns: Vec<&str> = captured
+        .iter()
+        .filter(|b| b.get("tool_name").is_some())
+        .map(|b| b["turn_id"].as_str().expect("captured tool turn ID"))
+        .collect();
+    assert_eq!(tool_turns, [t1_turn, t1_turn, t2_turn]);
+    for turn_id in [t1_turn, t2_turn] {
+        assert_eq!(
+            skill_reports
+                .iter()
+                .filter(|r| r["hook_body"]["turn_id"].as_str() == Some(turn_id))
+                .count(),
+            1,
+            "one persisted skill report expected for turn {turn_id}: {skill_reports:?}"
+        );
+    }
 
     // Sanity check that the shared per-session turn file really was overwritten
     // by turn 2, proving tools did not rely on reading that file.
