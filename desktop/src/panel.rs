@@ -513,18 +513,30 @@ impl StatusPanel {
             })
             .when(store.hidden_save_failed, |header| {
                 header.child(
-                    div()
+                    h_flex()
+                        .gap_1()
+                        .justify_between()
                         .text_xs()
                         .text_color(colors.danger)
-                        .child(t!("panel.visibility_failed")),
+                        .child(div().flex_1().child(t!("panel.visibility_failed")))
+                        .child(order::retry_save(
+                            crate::preferences::Preference::Hidden,
+                            "retry-hidden",
+                        )),
                 )
             })
             .when(store.order_save_failed, |header| {
                 header.child(
-                    div()
+                    h_flex()
+                        .gap_1()
+                        .justify_between()
                         .text_xs()
                         .text_color(colors.danger)
-                        .child(t!("panel.order_failed")),
+                        .child(div().flex_1().child(t!("panel.order_failed")))
+                        .child(order::retry_save(
+                            crate::preferences::Preference::TrayOrder,
+                            "retry-trayorder",
+                        )),
                 )
             })
             .when_some(detail, |header, detail| {

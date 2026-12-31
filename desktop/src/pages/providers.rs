@@ -289,11 +289,17 @@ impl ProvidersPage {
             )
             .when(store.sidebar_save_failed, |bar| {
                 bar.child(
-                    div()
+                    h_flex()
+                        .gap_1()
+                        .justify_between()
                         .px_2()
                         .text_xs()
                         .text_color(colors.danger)
-                        .child(t!("providers.order_failed")),
+                        .child(div().flex_1().child(t!("providers.order_failed")))
+                        .child(provider_order::retry_save(
+                            crate::preferences::Preference::SidebarOrder,
+                            "retry-sidebarorder",
+                        )),
                 )
             })
             .when(!self.editing_order, |bar| {

@@ -247,8 +247,18 @@ fn visibility(provider: &Provider, hidden: bool) -> impl IntoElement {
                 } else {
                     store.tray_hidden.insert(id.clone());
                 }
-                store.save_preference(Preference::Hidden, cx);
+                store.save_visibility(&id, cx);
             });
+        })
+}
+
+pub(crate) fn retry_save(key: Preference, id: &'static str) -> impl IntoElement {
+    Button::new(id)
+        .ghost()
+        .xsmall()
+        .label(tr!("panel.retry_save"))
+        .on_click(move |_, _, cx| {
+            Store::global(cx).update(cx, |store, cx| store.save_preference(key, cx));
         })
 }
 

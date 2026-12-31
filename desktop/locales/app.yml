@@ -749,6 +749,9 @@ panel.order_up:
 panel.order_down:
   en: "Move down"
   zh-CN: "下移"
+panel.retry_save:
+  en: "Retry save"
+  zh-CN: "重试保存"
 panel.order_failed:
   en: "Could not save the provider order for next launch."
   zh-CN: "无法保存服务商顺序，重启后将失效。"

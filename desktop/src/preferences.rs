@@ -1,6 +1,7 @@
 //! Desktop-only preferences. Keep the original file formats for upgrades and rollback.
 use crate::store::Store;
 use gpui_kit::{Context, Task};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -30,14 +31,19 @@ impl Preference {
         }
     }
 
-    fn encode(self, store: &Store) -> serde_json::Result<Vec<u8>> {
+    fn snapshot(self, store: &mut Store) -> Update {
         match self {
-            Self::Pin => serde_json::to_vec(&store.pinned_quota),
-            Self::TrayOrder => serde_json::to_vec(&store.tray_order.ids),
-            Self::SidebarOrder => serde_json::to_vec(&store.sidebar_order.ids),
-            Self::Hidden => serde_json::to_vec(&store.tray_hidden),
+            Self::Pin => Update::Replace(serde_json::to_vec(&store.pinned_quota)),
+            Self::TrayOrder => Update::Replace(serde_json::to_vec(&store.tray_order.ids)),
+            Self::SidebarOrder => Update::Replace(serde_json::to_vec(&store.sidebar_order.ids)),
+            Self::Hidden => Update::Visibility(std::mem::take(&mut store.saves.visibility)),
         }
     }
+}
+
+enum Update {
+    Replace(serde_json::Result<Vec<u8>>),
+    Visibility(BTreeMap<String, bool>),
 }
 
 fn directory() -> Option<std::path::PathBuf> {
@@ -57,15 +63,57 @@ fn read<T: serde::de::DeserializeOwned + Default>(dir: &Path, key: Preference) -
     T::default()
 }
 
-fn write(key: Preference, bytes: serde_json::Result<Vec<u8>>) -> anyhow::Result<()> {
+fn merge_visibility(
+    dir: &Path,
+    changes: &BTreeMap<String, bool>,
+) -> anyhow::Result<BTreeSet<String>> {
+    // Lock a stable sibling: persisting the data file replaces its inode.
+    let lock = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.join("tray-hidden-providers.lock"))?;
+    lock.lock()?;
+    let path = dir.join(Preference::Hidden.file());
+    let mut hidden: BTreeSet<String> = match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeSet::new(),
+        Err(e) => return Err(e.into()),
+    };
+    for (id, hide) in changes {
+        if *hide {
+            hidden.insert(id.clone());
+        } else {
+            hidden.remove(id);
+        }
+    }
+    write(dir, Preference::Hidden, &serde_json::to_vec(&hidden)?)?;
+    Ok(hidden)
+}
+
+fn write(dir: &Path, key: Preference, bytes: &[u8]) -> anyhow::Result<()> {
     use std::io::Write as _;
-    let dir = directory().ok_or_else(|| anyhow::anyhow!("no config directory"))?;
-    let bytes = bytes?;
-    std::fs::create_dir_all(&dir)?;
-    let mut file = tempfile::NamedTempFile::new_in(&dir)?;
-    file.write_all(&bytes)?;
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    file.write_all(bytes)?;
     file.persist(dir.join(key.file()))?;
     Ok(())
+}
+
+fn persist(key: Preference, update: &Update) -> anyhow::Result<Option<BTreeSet<String>>> {
+    let dir = directory().ok_or_else(|| anyhow::anyhow!("no config directory"))?;
+    std::fs::create_dir_all(&dir)?;
+    match update {
+        Update::Visibility(changes) => merge_visibility(&dir, changes).map(Some),
+        Update::Replace(bytes) => {
+            write(
+                &dir,
+                key,
+                bytes.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?,
+            )?;
+            Ok(None)
+        }
+    }
 }
 
 #[derive(Default)]
@@ -73,6 +121,7 @@ pub(crate) struct Saves {
     // One entry at most per preference, including while another file is being written.
     pending: std::collections::VecDeque<Preference>,
     writer: Option<Task<()>>,
+    visibility: BTreeMap<String, bool>,
 }
 
 impl Store {
@@ -95,6 +144,13 @@ impl Store {
         .detach();
     }
 
+    pub(crate) fn save_visibility(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.saves
+            .visibility
+            .insert(id.to_owned(), self.tray_hidden.contains(id));
+        self.save_preference(Preference::Hidden, cx);
+    }
+
     pub(crate) fn save_preference(&mut self, key: Preference, cx: &mut Context<Self>) {
         *key.failed(self) = false;
         cx.notify();
@@ -106,7 +162,7 @@ impl Store {
         }
         self.saves.writer = Some(cx.spawn(async move |this, cx| {
             loop {
-                let Ok(Some((key, bytes))) = this.update(cx, |store, _| {
+                let Ok(Some((key, update))) = this.update(cx, |store, _| {
                     let Some(key) = store.saves.pending.pop_front() else {
                         // Drop the finished worker, retaining no serialized snapshot.
                         if let Some(writer) = store.saves.writer.take() {
@@ -114,20 +170,38 @@ impl Store {
                         }
                         return None;
                     };
-                    Some((key, key.encode(store)))
+                    Some((key, key.snapshot(store)))
                 }) else {
                     break;
                 };
-                if let Err(error) = smol::unblock(move || write(key, bytes)).await {
-                    eprintln!("cannot save {}: {error:#}", key.file());
-                    this.update(cx, |store, cx| {
+                let (update, result) = smol::unblock(move || {
+                    let result = persist(key, &update);
+                    (update, result)
+                })
+                .await;
+                this.update(cx, |store, cx| match result {
+                    Ok(Some(hidden))
+                        if store.saves.visibility.is_empty() && hidden != store.tray_hidden =>
+                    {
+                        store.tray_hidden = hidden;
+                        cx.notify();
+                    }
+                    Ok(_) => (),
+                    Err(error) => {
+                        eprintln!("cannot save {}: {error:#}", key.file());
+                        // Keep failed edits for retry without replacing newer clicks.
+                        if let Update::Visibility(changes) = update {
+                            for (id, hide) in changes {
+                                store.saves.visibility.entry(id).or_insert(hide);
+                            }
+                        }
                         if !store.saves.pending.contains(&key) {
                             *key.failed(store) = true;
                             cx.notify();
                         }
-                    })
-                    .ok();
-                }
+                    }
+                })
+                .ok();
             }
         }));
     }
