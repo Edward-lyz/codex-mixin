@@ -129,6 +129,40 @@ pub(super) async fn stream_provider_attempt(
     request: ProviderResponseRequest<'_>,
     guard_metadata: Option<UpstreamAttemptMetadata>,
 ) -> Result<ResponseStream, GatewayError> {
+    let negotiated = crate::upstream::uses_responses_lite(request.headers);
+    if negotiated
+        && request.native_messages.is_none()
+        && executor
+            .providers
+            .provider(request.provider_id)
+            .is_some_and(|p| p.translates_client_tools(request.upstream_model_id))
+        && let Some(tools) = crate::protocol::convert::lite_window::for_request(request.body, true)
+    {
+        request.body["tools"] = Value::Array(tools.into_owned());
+        // Project only this concrete local attempt. Returned bodies are also
+        // used for fallback and socket history; retain their original shape.
+        let result = stream_provider_projected(
+            executor,
+            ProviderResponseRequest {
+                body: &mut *request.body,
+                ..request
+            },
+            guard_metadata,
+        )
+        .await;
+        if let Some(fields) = request.body.as_object_mut() {
+            fields.remove("tools");
+        }
+        return result;
+    }
+    stream_provider_projected(executor, request, guard_metadata).await
+}
+
+async fn stream_provider_projected(
+    executor: &GatewayExecutor,
+    request: ProviderResponseRequest<'_>,
+    guard_metadata: Option<UpstreamAttemptMetadata>,
+) -> Result<ResponseStream, GatewayError> {
     let ProviderResponseRequest {
         body,
         catalog_slug,
@@ -813,7 +847,10 @@ async fn stream_openai_responses(
             .iter()
             .any(|model| model.id == upstream_model_id && provider.bridges_client_search(model))
     {
-        crate::protocol::convert::client_search::ResponsesSearch::prepare(&request_body)?
+        crate::protocol::convert::client_search::ResponsesSearch::prepare(
+            &request_body,
+            crate::upstream::uses_responses_lite(headers),
+        )?
     } else {
         None
     };

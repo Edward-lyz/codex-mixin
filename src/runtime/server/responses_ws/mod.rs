@@ -19,7 +19,7 @@ type OfficialWebSocket = (UpstreamWebSocket, ring::digest::Digest);
 const MAX_QUEUED_RESPONSES_WS_REQUESTS: usize = 16;
 
 struct ResponsesWsContext<'a> {
-    state: &'a AppState,
+    state: &'a mut AppState,
     headers: &'a HeaderMap,
     client_sender: &'a mut ResponsesClientSender,
     official_socket: &'a mut Option<OfficialWebSocket>,
@@ -89,8 +89,10 @@ async fn route_responses_ws(
             .unwrap_or("<missing>")
             .to_owned();
 
+        // A grant's restored directory belongs to one frame, not the socket.
+        let mut frame_state = state.clone();
         let mut context = ResponsesWsContext {
-            state: &state,
+            state: &mut frame_state,
             headers: &headers,
             client_sender: &mut client_sender,
             official_socket: &mut official_socket,
@@ -196,16 +198,24 @@ async fn handle_responses_ws_request(
                     .as_ref()
                     .is_some_and(|s| s.response_id == id)
         });
-        if !live && let Err(error) = anchor.restore(&mut body, model).await {
-            send_responses_ws_failure(
-                context.client_sender,
-                None,
-                None,
-                error,
-                "invalid_request_error",
-            )
-            .await?;
-            return Ok(());
+        let lite = crate::upstream::uses_responses_lite(
+            &crate::upstream::responses_lite_frame_headers(context.headers, &body),
+        );
+        if !live {
+            match anchor.restore(&mut body, model, lite).await {
+                Ok(catalog) => context.state.bind_grant_catalog(catalog),
+                Err(error) => {
+                    send_responses_ws_failure(
+                        context.client_sender,
+                        None,
+                        None,
+                        error,
+                        "invalid_request_error",
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            }
         }
     }
     if let Ok(route) = context

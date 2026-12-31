@@ -781,3 +781,315 @@ async fn route_discovery_requires_every_possible_member_and_preserves_client_own
     assert_eq!(log.len(), 1);
     assert_eq!(log[0]["tools"][0]["name"], "mixin_client_tool_search");
 }
+
+// Reduced from Codex 0.180.0-alpha.5.1's two-turn Responses Lite wire.
+// The typed window prefix distinguishes incremental declarations from an
+// ordinary replay where an earlier user turn granted additional_tools.
+fn lite_window_message(text: &str, kind: &str) -> Value {
+    json!({"type":"message","role":"developer","content":[{"type":"input_text","text":text}],
+        "internal_chat_message_metadata_passthrough":{
+            "content_item_kinds":[kind],"content_item_metadata":[{"provenance":{"type":"harness","hook":false}}]}})
+}
+
+#[tokio::test]
+async fn lite_window_keeps_local_tool_schemas_and_applies_typed_withdrawals() {
+    let local = |name: &str, arg: &str| {
+        json!({"type":"function","name":name,
+        "parameters":{"type":"object","properties":{(arg):{"type":"integer"}}}})
+    };
+    let ns = |tools: Vec<Value>| json!({"type":"namespace","name":"functions","tools":tools});
+    let inventory =
+        |tools: Vec<Value>| json!({"type":"additional_tools","role":"developer","tools":tools});
+    let exec = local("exec_command", "current_arg");
+    let latest = local("exec_command", "revised_arg");
+    let dropped = local("retired", "key");
+    let stable = local("retained", "id");
+    let added = local("added", "size");
+    for capability in [Some(false), None] {
+        let (upstream, seen) = discovery_upstream(true).await;
+        let gateway = spawn_gateway_with_config(native_fixture_config(upstream, capability)).await;
+        let mut body = responses_request();
+        body.as_object_mut().unwrap().remove("tools");
+        body["input"] = json!([
+            inventory(vec![ns(vec![exec.clone(),dropped.clone(),stable.clone()]),client_search()]),
+            lite_window_message("Fixture policy", "model.base_instructions"),
+            {"type":"message","role":"user","content":"first"},
+            {"type":"message","role":"assistant","content":"done"},
+            {"type":"message","role":"user","content":"next"}
+        ]);
+        let send = |body: Value| {
+            let url = format!("{gateway}/v1/responses");
+            async move {
+                let response = reqwest::Client::new()
+                    .post(url)
+                    .bearer_auth("gateway-key")
+                    .header("x-openai-internal-codex-responses-lite", "true")
+                    .json(&body)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    response.status(),
+                    StatusCode::OK,
+                    "{}",
+                    response.text().await.unwrap()
+                );
+            }
+        };
+        let unnegotiated = body.clone();
+        send(body.clone()).await;
+        let first = seen.lock().unwrap()[0].clone();
+        if capability.is_none() {
+            assert_eq!(first["input"], body["input"]);
+            assert!(first.get("tools").is_none());
+            continue;
+        }
+        assert!(
+            first["tools"]
+                .as_array()
+                .is_some_and(|ts| ts.contains(&ns(vec![
+                    exec.clone(),
+                    dropped.clone(),
+                    stable.clone()
+                ]))),
+            "{first}"
+        );
+        let input = body["input"].as_array_mut().unwrap();
+        input.push(inventory(vec![ns(vec![latest.clone(), added.clone()])]));
+        let mut removal = lite_window_message(
+            "Withdrawn:\n- functions.retired",
+            "tools.removed_definition",
+        );
+        removal["internal_chat_message_metadata_passthrough"]["content_item_metadata"][0]["provenance"] =
+            json!({"type":"tool"});
+        input.push(removal);
+        input.push(json!({"type":"message","role":"user","content":"The following tools are no longer available.\n- functions.exec_command"}));
+        send(body.clone()).await;
+        let wire = seen.lock().unwrap()[1].clone();
+        let group = wire["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "functions")
+            .unwrap();
+        assert_eq!(group["tools"], json!([latest, stable, added]));
+        body["tools"] = json!([]);
+        send(body.clone()).await;
+        assert_eq!(seen.lock().unwrap()[2]["tools"], json!([]));
+        let hosted = json!({"type":"web_search","search_context_size":"medium"});
+        let deferred = json!({"type":"function","name":"archived","defer_loading":true,"parameters":{"type":"object","properties":{}}});
+        body["tools"] = json!([hosted, deferred]);
+        send(body.clone()).await;
+        assert_eq!(seen.lock().unwrap()[3]["tools"], body["tools"]);
+        let _ = turn(&gateway, &unnegotiated).await; // identical payload; no Lite negotiation
+        assert!(seen.lock().unwrap()[4].get("tools").is_none());
+    }
+}
+
+#[tokio::test]
+async fn lite_window_continues_only_on_its_bound_context_socket() {
+    let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let upstream = spawn_router(Router::new().route(
+        "/v1/responses",
+        post({
+            let seen = seen.clone();
+            move |Json(request): Json<Value>| {
+                let mut requests = seen.lock().unwrap();
+                requests.push(request);
+                let reply = native_reply(None)
+                    .replace("res_fixture", &format!("resp_window_{}", requests.len()));
+                async move { ([(header::CONTENT_TYPE, "text/event-stream")], reply) }
+            }
+        }),
+    ))
+    .await;
+    let database = tempfile::tempdir().unwrap();
+    let mut config = native_fixture_config(upstream, Some(false));
+    config.context.enabled = true;
+    let gateway = spawn_gateway_with_context(config, &database.path().join("context.db")).await;
+    let handshake = || {
+        let mut r = format!("{}/v1/responses", gateway.replacen("http://", "ws://", 1))
+            .into_client_request()
+            .unwrap();
+        r.headers_mut()
+            .insert(header::AUTHORIZATION, "Bearer gateway-key".parse().unwrap());
+        r.headers_mut()
+            .insert("x-session-id", "lite-window-socket".parse().unwrap());
+        r
+    };
+    let (mut socket, _) = connect_async(handshake()).await.unwrap();
+    let tool = |name: &str| json!({"type":"function","name":name,"parameters":{"type":"object","properties":{}}});
+    let inv =
+        |tools: Vec<Value>| json!({"type":"additional_tools","role":"developer","tools":tools});
+    let user = json!({"type":"message","role":"user","content":"observe"});
+    let mut previous = Value::Null;
+    for step in 0..3 {
+        let input = match step {
+            0 => json!([
+                inv(vec![tool("read"), tool("retired"), client_search()]),
+                lite_window_message("Fixture policy", "model.base_instructions"),
+                user
+            ]),
+            1 => json!([user]),
+            _ => json!([
+                inv(vec![tool("added")]),
+                lite_window_message("Withdrawn:\n- retired", "tools.removed_definition"),
+                user
+            ]),
+        };
+        let mut body = json!({"type":"response.create","model":"DeepSeek-V4-Flash-custom","stream":true,"input":input,
+         "client_metadata":{"ws_request_header_x_openai_internal_codex_responses_lite":"true"}});
+        if step != 0 {
+            body["previous_response_id"] = previous;
+        }
+        socket
+            .send(WsMessage::Text(body.to_string().into()))
+            .await
+            .unwrap();
+        let frames = websocket_response_frames(&mut socket).await;
+        previous = frames
+            .iter()
+            .filter_map(|f| serde_json::from_str::<Value>(f).ok())
+            .find(|e| e["type"] == "response.completed")
+            .unwrap_or_else(|| panic!("{frames:?}"))["response"]["id"]
+            .clone();
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests.len(), step + 1);
+        let tools = requests.last().unwrap()["tools"].as_array().unwrap();
+        assert!(tools.contains(&tool("read")));
+        assert_eq!(tools.contains(&tool("retired")), step < 2);
+        assert_eq!(tools.contains(&tool("added")), step == 2);
+    }
+    socket.close(None).await.unwrap();
+    let (mut fresh, _) = connect_async(handshake()).await.unwrap();
+    let delta = json!({"type":"response.create","model":"DeepSeek-V4-Flash-custom","stream":true,
+        "previous_response_id":previous,"input":[user],"client_metadata":{"ws_request_header_x_openai_internal_codex_responses_lite":"true"}});
+    fresh
+        .send(WsMessage::Text(delta.to_string().into()))
+        .await
+        .unwrap();
+    let frames = websocket_response_frames(&mut fresh).await;
+    assert!(
+        frames
+            .iter()
+            .any(|f| f.contains("current tool declarations")),
+        "{frames:?}"
+    );
+    assert_eq!(seen.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn lite_window_projects_per_failover_seat_including_read_only_checkpoints() {
+    for native_first in [true, false] {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let upstream = spawn_router(Router::new().route(
+            "/v1/responses",
+            post({
+                let seen = seen.clone();
+                move |Json(body): Json<Value>| {
+                    let primary = body["model"] == "DeepSeek-V4-Flash";
+                    seen.lock().unwrap().push(body);
+                    async move {
+                        if primary {
+                            (StatusCode::SERVICE_UNAVAILABLE, "synthetic maintenance")
+                                .into_response()
+                        } else {
+                            (
+                                [(header::CONTENT_TYPE, "text/event-stream")],
+                                native_reply(None),
+                            )
+                                .into_response()
+                        }
+                    }
+                }
+            }),
+        ))
+        .await;
+        let mut cfg = native_fixture_config(upstream, (!native_first).then_some(false));
+        let backup = cfg.providers[0]
+            .cached_models
+            .iter_mut()
+            .find(|m| m.id == "panel-a")
+            .unwrap();
+        backup.supports_function_tools = Some(true);
+        backup.supports_tool_search = native_first.then_some(false);
+        cfg.failover_routes = vec![FailoverRoute {
+            id: Some("fixture".into()),
+            source: "DeepSeek-V4-Flash-custom".into(),
+            fallbacks: vec!["panel-a-custom".into()],
+        }];
+        let tool = json!({"type":"function","name":"local_read","parameters":{"type":"object","properties":{"id":{"type":"integer"}}}});
+        let inv = json!({"type":"additional_tools","role":"developer","tools":[tool]});
+        let base = lite_window_message("Fixture policy", "model.base_instructions");
+        let user = json!({"type":"message","role":"user","content":"read"});
+        let old = json!({"type":"message","role":"assistant","content":"earlier"});
+        for mode in ["off", "on", "read-only"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("context.db");
+            cfg.context.enabled = true;
+            let mut gateway = spawn_gateway_with_context(cfg.clone(), &path).await;
+            let session = format!("mixed-{mode}-{native_first}");
+            let post = |gateway: &str, endpoint: &str| {
+                reqwest::Client::new()
+                    .post(format!("{gateway}/v1/responses{endpoint}"))
+                    .bearer_auth("gateway-key")
+                    .header("x-session-id", &session)
+                    .header("x-openai-internal-codex-responses-lite", "true")
+            };
+            let mut body =
+                json!({"model":"auto/fixture","stream":true,"input":[inv,base,user,old,user]});
+            if mode == "read-only" {
+                // An archived-only grant must not join the new live declaration.
+                let mut old_body = body.clone();
+                old_body.as_object_mut().unwrap().remove("stream");
+                old_body["input"][0]["tools"][0]["name"] = json!("archived_only");
+                let checkpoint: Value = post(&gateway, "/compact")
+                    .json(&old_body)
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                body["input"] = json!([inv, base, checkpoint["output"][0], user]);
+            }
+            if mode != "on" {
+                cfg.context.enabled = false;
+                gateway = spawn_gateway_with_context(cfg.clone(), &path).await;
+            }
+            seen.lock().unwrap().clear();
+            let res = post(&gateway, "").json(&body).send().await.unwrap();
+            let status = res.status();
+            let response = res.text().await.unwrap();
+            assert_eq!(status, StatusCode::OK, "{mode} {native_first}: {response}");
+            assert!(response.contains("response.completed"), "{response}");
+            let wire = seen.lock().unwrap();
+            assert_eq!(wire.len(), 2, "{mode} {native_first}: {wire:?}");
+            for (seat, request) in wire.iter().enumerate() {
+                let native = (seat == 0) == native_first;
+                let top = request["tools"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                let grants = request["input"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|i| i["type"] == "additional_tools")
+                    .collect::<Vec<_>>();
+                assert_eq!(top.contains(&tool), !native, "{mode} {seat} {request}");
+                assert!(
+                    !top.iter().any(|t| t["name"] == "archived_only"),
+                    "{request}"
+                );
+                assert_eq!(
+                    grants,
+                    if native { vec![&inv] } else { vec![] },
+                    "{mode} {seat} {request}"
+                );
+            }
+        }
+    }
+}

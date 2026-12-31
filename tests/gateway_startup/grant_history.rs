@@ -116,6 +116,54 @@ fn http_turn(
         .json(body)
 }
 
+type TestSocket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn connect_socket(base: &str, key: &str, thread: &str) -> TestSocket {
+    let mut request = format!("{}/v1/responses", base.replacen("http://", "ws://", 1))
+        .into_client_request()
+        .unwrap();
+    request.headers_mut().insert(
+        header::AUTHORIZATION,
+        format!("Bearer {key}").parse().unwrap(),
+    );
+    request
+        .headers_mut()
+        .insert("thread-id", thread.parse().unwrap());
+    tokio::time::timeout(STARTUP_TIMEOUT, tokio_tungstenite::connect_async(request))
+        .await
+        .unwrap()
+        .unwrap()
+        .0
+}
+
+async fn socket_events(socket: &mut TestSocket, mut body: Value) -> Vec<Value> {
+    body["type"] = json!("response.create");
+    tokio::time::timeout(STARTUP_TIMEOUT, async {
+        socket
+            .send(Message::Text(body.to_string().into()))
+            .await
+            .unwrap();
+        let mut events = Vec::new();
+        while let Some(frame) = socket.next().await {
+            if let Message::Text(frame) = frame.unwrap() {
+                let event: Value = serde_json::from_str(frame.as_str()).unwrap();
+                let terminal = matches!(
+                    event["type"].as_str(),
+                    Some("response.completed" | "response.failed" | "error")
+                );
+                events.push(event);
+                if terminal {
+                    break;
+                }
+            }
+        }
+        events
+    })
+    .await
+    .unwrap()
+}
+
 async fn stream_turn(
     client: &reqwest::Client,
     base: &str,
@@ -125,44 +173,17 @@ async fn stream_turn(
     mut body: Value,
 ) -> Value {
     let events: Vec<Value> = if websocket {
-        body["type"] = json!("response.create");
-        let mut request = format!("{}/v1/responses", base.replacen("http://", "ws://", 1))
-            .into_client_request()
-            .unwrap();
-        request.headers_mut().insert(
-            header::AUTHORIZATION,
-            format!("Bearer {key}").parse().unwrap(),
-        );
-        request
-            .headers_mut()
-            .insert("thread-id", thread.parse().unwrap());
-        tokio::time::timeout(STARTUP_TIMEOUT, async {
-            let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
-            socket
-                .send(Message::Text(body.to_string().into()))
-                .await
-                .unwrap();
-            let mut events = Vec::new();
-            while let Some(frame) = socket.next().await {
-                if let Message::Text(frame) = frame.unwrap() {
-                    let event: Value = serde_json::from_str(frame.as_str()).unwrap();
-                    let terminal = matches!(
-                        event["type"].as_str(),
-                        Some("response.completed" | "response.failed" | "error")
-                    );
-                    events.push(event);
-                    if terminal {
-                        break;
-                    }
-                }
-            }
-            events
-        })
-        .await
-        .unwrap()
+        let mut socket = connect_socket(base, key, thread).await;
+        socket_events(&mut socket, body).await
     } else {
         body["stream"] = json!(true);
-        http_turn(client, base, key, thread, &body)
+        let mut request = http_turn(client, base, key, thread, &body);
+        if body["client_metadata"]["ws_request_header_x_openai_internal_codex_responses_lite"]
+            == "true"
+        {
+            request = request.header("x-openai-internal-codex-responses-lite", "true");
+        }
+        request
             .send()
             .await
             .unwrap()
@@ -855,4 +876,137 @@ async fn gateway_request_history_is_encrypted_persistent_and_revoked_per_grant()
     }
     assert_eq!(inputs.lock().unwrap().len(), 10);
     upstream_task.abort();
+}
+
+#[tokio::test]
+async fn lite_grant_continuations_restore_history_not_the_archived_tool_directory() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = root.join("config.json");
+    configure_provider(&config, listener.local_addr().unwrap());
+    let mut stored = load_stored_config_from_path(&config).unwrap().unwrap();
+    stored.providers[0].cached_models[0].supports_function_tools = Some(true);
+    stored.providers[0].cached_models[0].supports_tool_search = Some(false);
+    save_stored_config_to_path(&config, &stored).unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let captured = requests.clone();
+    let vendor=Router::new().route("/v1/responses", post(move |Json(body): Json<Value>| {
+        let id = {
+            let mut seen = captured.lock().unwrap();
+            seen.push(body);
+            format!("resp_live_grant_{}", seen.len())
+        };
+        async move {
+            let event = |typ: &str, status: &str| json!({"type":typ,"response":{"id":id,"object":"response","model":"sample","status":status,"output":[]}});
+            let start=event("response.created","in_progress");
+            let done=event("response.completed","completed");
+            ([(header::CONTENT_TYPE,"text/event-stream")],format!("data: {start}\n\ndata: {done}\n\n"))
+        }
+    }));
+    let upstream = tokio::spawn(async move { axum::serve(listener, vendor).await.unwrap() });
+    let owner = keys(root, &["create", "--name", "live-tools"]).await;
+    let key = owner["key"].as_str().unwrap();
+    let (_gateway, base) = start_gateway(root).await;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(STARTUP_TIMEOUT)
+        .build()
+        .unwrap();
+    let tool = |n: &str| json!({"type":"function","name":n,"parameters":{"type":"object","properties":{"i":{"type":"integer"}}}});
+    let inv = |n: &str| json!({"type":"additional_tools","role":"developer","tools":[tool(n)]});
+    let msg = |s: &str| json!({"type":"message","role":"user","content":[{"type":"input_text","text":s}]});
+    let meta = json!({"ws_request_header_x_openai_internal_codex_responses_lite":"true"});
+    let harness = json!({"type":"message","role":"developer","content":[{"type":"input_text","text":"fixture"}],
+        "internal_chat_message_metadata_passthrough":{"content_item_kinds":["model.base_instructions"],
+        "content_item_metadata":[{"provenance":{"type":"harness","hook":false}}]}});
+    for (first_socket, next_socket) in [(false, true), (true, false)] {
+        let session = format!("grant-tools-{first_socket}");
+        let first = stream_turn(
+            &client,
+            &base,
+            key,
+            &session,
+            first_socket,
+            json!({"model":MODEL,"client_metadata":meta,"input":[inv("old"),harness,msg("first")]}),
+        )
+        .await;
+        let id = &first["id"];
+        let before = requests.lock().unwrap().len();
+        let omitted = http_turn(
+            &client,
+            &base,
+            key,
+            &session,
+            &json!({"model":MODEL,"previous_response_id":id,"input":[msg("next")]}),
+        )
+        .header("x-openai-internal-codex-responses-lite", "true")
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(omitted.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            omitted
+                .text()
+                .await
+                .unwrap()
+                .contains("current tool declarations")
+        );
+        assert_eq!(requests.lock().unwrap().len(), before);
+        let mut follow = json!({"model":MODEL,"previous_response_id":id,"client_metadata":meta,"input":[inv("current"),msg("next")]});
+        stream_turn(&client, &base, key, &session, next_socket, follow.clone()).await;
+        {
+            let seen = requests.lock().unwrap();
+            let wire = seen.last().unwrap();
+            assert_eq!(wire["tools"], json!([tool("current")]));
+            let input = wire["input"].as_array().unwrap();
+            assert!(input.contains(&msg("first")) && input.contains(&msg("next")));
+            assert!(!input.iter().any(|i| i["type"] == "additional_tools"));
+        }
+        let mut amended = tool("current");
+        amended["description"] = json!("updated schema");
+        let revoked = json!({"type":"message","role":"developer",
+            "content":[{"type":"input_text","text":"Removed tools:\n- withdrawn"}],
+            "internal_chat_message_metadata_passthrough":{"content_item_kinds":["tools.removed_definition"]}});
+        follow["input"] = json!([
+            {"type":"additional_tools","role":"developer","tools":[tool("current"),tool("retained"),tool("withdrawn")]},
+            harness, msg("before update"),
+            {"type":"additional_tools","role":"developer","tools":[amended,tool("new")]},
+            revoked, msg("after update")
+        ]);
+        stream_turn(&client, &base, key, &session, next_socket, follow.clone()).await;
+        assert_eq!(
+            requests.lock().unwrap().last().unwrap()["tools"],
+            json!([amended, tool("retained"), tool("new")])
+        );
+        // A fresh connection must re-declare; the same connection may now
+        // continue from its own accepted response and update that exact scope.
+        let mut socket = connect_socket(&base, key, &session).await;
+        let resumed = socket_events(&mut socket, follow.clone()).await;
+        let completed = resumed.last().unwrap();
+        assert_eq!(completed["type"], "response.completed");
+        let delta = json!({"model":MODEL,"previous_response_id":completed["response"]["id"],
+            "client_metadata":meta,"input":[inv("delta"),msg("same socket")]});
+        let completed = socket_events(&mut socket, delta).await;
+        assert_eq!(completed.last().unwrap()["type"], "response.completed");
+        assert_eq!(
+            requests.lock().unwrap().last().unwrap()["tools"],
+            json!([amended, tool("retained"), tool("new"), tool("delta")])
+        );
+        follow["tools"] = json!([]);
+        stream_turn(&client, &base, key, &session, next_socket, follow).await;
+        assert_eq!(requests.lock().unwrap().last().unwrap()["tools"], json!([]));
+        let non_lite = json!({"model":MODEL,"previous_response_id":id,"tools":[tool("new")],"input":[msg("normal protocol")]});
+        stream_turn(&client, &base, key, &session, next_socket, non_lite).await;
+        let seen = requests.lock().unwrap();
+        assert_eq!(seen.last().unwrap()["tools"], json!([tool("new")]));
+        assert!(
+            !seen.last().unwrap()["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|i| i["type"] == "additional_tools")
+        );
+    }
+    upstream.abort();
 }

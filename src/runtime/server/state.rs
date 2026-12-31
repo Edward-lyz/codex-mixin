@@ -68,6 +68,15 @@ impl axum::extract::FromRequestParts<AppState> for AppState {
 }
 
 impl AppState {
+    pub(super) fn bind_grant_catalog(
+        &mut self,
+        catalog: Option<crate::context::client_tools::GrantCatalog>,
+    ) {
+        if catalog.is_some() {
+            Arc::make_mut(&mut self.gateway).grant_catalog = catalog;
+        }
+    }
+
     /// Explicit formal-gateway startup hook: staging and one-shot CLI states
     /// never enable activation-scoped plugin reporting.
     pub(super) fn enable_plugin_reporting(&self) {

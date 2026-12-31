@@ -53,6 +53,8 @@ struct ProviderStreamPlan<'a> {
 pub(crate) struct GatewayExecutor {
     /// Set only on a request-local clone after the host authenticates a grant.
     pub(crate) access: Option<Arc<crate::config::devices::Access>>,
+    /// Computed solely from this turn's live input before joining grant history.
+    pub(crate) grant_catalog: Option<crate::context::client_tools::GrantCatalog>,
     // Set on the request-local clone only. Never add private fields to a tool result.
     pub(crate) gemini_ingress: bool,
     pub(crate) client_protocol: super::ClientProtocol,
@@ -116,6 +118,7 @@ impl GatewayExecutor {
         });
         Self {
             access: None,
+            grant_catalog: None,
             gemini_ingress: false,
             client_protocol: super::ClientProtocol::Responses,
             client_streaming: true,
@@ -627,6 +630,20 @@ impl GatewayExecutor {
         self.send_round(&mut plan, headers).await
     }
 
+    /// Apply the restored boundary only to plans that still carry the original
+    /// client declarations. Explicit empty/replacement tools and tool-free
+    /// internal plans retain their own policy.
+    pub(super) fn bind_grant_catalog(&self, plan: &mut RequestPlan) {
+        if let Some(catalog) = &self.grant_catalog
+            && plan.body.get("tools").is_none()
+            && plan.body["input"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(crate::context::client_tools::is_inventory))
+        {
+            plan.live_catalog = Some(catalog.current.clone());
+        }
+    }
+
     /// Prepare and dispatch exactly one model request. The context loop calls
     /// this for every internal round; externally it covers the whole request.
     pub(crate) async fn send_round(
@@ -634,6 +651,7 @@ impl GatewayExecutor {
         plan: &mut RequestPlan,
         headers: &HeaderMap,
     ) -> Result<(ResponseStream, serde_json::Value), GatewayError> {
+        self.bind_grant_catalog(plan);
         let mut chain = self.plugins.gateway_hooks();
         if let Some(hooks) = chain.as_mut().filter(|h| h.needs_client_context()) {
             let mut client = self.plugin_client_context(&plan.target, headers, &plan.body);
@@ -999,6 +1017,16 @@ impl GatewayExecutor {
             None
         };
         let mut body = prepare_body(body, target).await?;
+        if let Some(catalog) = &plan.live_catalog
+            && target.native_responses.is_none()
+            && plan.native_messages.is_none()
+            && self
+                .providers
+                .provider(&target.provider_id)
+                .is_some_and(|p| p.translates_client_tools(&target.upstream_model_id))
+        {
+            catalog.project(&mut body)?;
+        }
         // Mixin 1.1 dynamic request hook runs once per dispatched target on the
         // canonical request body, before protocol conversion and before any
         // 413 retry so a rewritten body is never rewritten twice.

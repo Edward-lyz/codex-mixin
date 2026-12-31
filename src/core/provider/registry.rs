@@ -320,6 +320,16 @@ impl ProviderRuntime {
             )
     }
 
+    /// Whether this concrete non-native route converts the client's tool declarations.
+    pub(crate) fn translates_client_tools(&self, model: &str) -> bool {
+        self.protocol_for_model(model) != ProviderProtocol::OpenAiResponses
+            || self
+                .definition()
+                .cached_models
+                .iter()
+                .any(|m| m.id == model && self.bridges_client_search(m))
+    }
+
     pub fn models_url(&self) -> Option<&Url> {
         self.models_url.as_ref()
     }

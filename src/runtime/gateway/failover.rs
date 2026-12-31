@@ -532,6 +532,7 @@ pub(super) fn fallback_plan(
     };
     let mut plan = RequestPlan::from_route(route, body, routing, downstream_model)?;
     plan.native_messages = native;
+    plan.live_catalog = primary.live_catalog.clone();
     Ok(plan)
 }
 
