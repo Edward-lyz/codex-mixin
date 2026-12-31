@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::switch::Switch;
@@ -21,6 +22,7 @@ use rust_i18n::t;
 use serde::Deserialize;
 
 use super::{is_busy, run_change};
+use crate::locale::{self, LanguagePreference};
 use crate::model::Autostart;
 use crate::store::{Change, Store, query};
 use crate::tr;
@@ -47,6 +49,7 @@ struct DoctorCheck {
 
 pub struct SettingsPage {
     autostart: Option<bool>,
+    language: LanguagePreference,
     doctor: Option<Result<Doctor, SharedString>>,
     running_doctor: bool,
     logo_spin: u64,
@@ -69,6 +72,7 @@ impl SettingsPage {
         });
         let mut page = Self {
             autostart: None,
+            language: locale::load(),
             doctor: None,
             running_doctor: false,
             logo_spin: 0,
@@ -232,6 +236,88 @@ fn dirs_home() -> std::path::PathBuf {
 }
 
 impl SettingsPage {
+    fn set_language(
+        &mut self,
+        language: LanguagePreference,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.language == language {
+            return;
+        }
+        if let Err(error) = locale::save(language) {
+            window.push_notification(
+                Notification::error(t!(
+                    "settings.language_save_failed",
+                    error = error.to_string()
+                )),
+                cx,
+            );
+            return;
+        }
+        self.language = language;
+        locale::apply(language);
+        crate::console::refresh_language(cx);
+        cx.notify();
+    }
+
+    fn render_language(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let current = self.language;
+        let page = cx.entity().downgrade();
+        let button = Button::new("language-preference")
+            .secondary()
+            .small()
+            .label(match current {
+                LanguagePreference::Auto => t!("settings.language_auto"),
+                LanguagePreference::English => t!("settings.language_english"),
+                LanguagePreference::Chinese => t!("settings.language_chinese"),
+            })
+            .dropdown_caret(true)
+            .dropdown_menu(move |menu, _, _| {
+                let auto = page.clone();
+                let english = page.clone();
+                let chinese = page.clone();
+                menu.item(
+                    PopupMenuItem::new(t!("settings.language_auto"))
+                        .checked(current == LanguagePreference::Auto)
+                        .on_click(move |_, window, cx| {
+                            auto.update(cx, |page, cx| {
+                                page.set_language(LanguagePreference::Auto, window, cx);
+                            })
+                            .ok();
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new(t!("settings.language_english"))
+                        .checked(current == LanguagePreference::English)
+                        .on_click(move |_, window, cx| {
+                            english
+                                .update(cx, |page, cx| {
+                                    page.set_language(LanguagePreference::English, window, cx);
+                                })
+                                .ok();
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new(t!("settings.language_chinese"))
+                        .checked(current == LanguagePreference::Chinese)
+                        .on_click(move |_, window, cx| {
+                            chinese
+                                .update(cx, |page, cx| {
+                                    page.set_language(LanguagePreference::Chinese, window, cx);
+                                })
+                                .ok();
+                        }),
+                )
+            });
+        section(
+            t!("settings.language"),
+            Some(tr!("settings.language_detail")),
+            v_flex().child(setting_row(t!("settings.language"), None, button, cx)),
+            cx,
+        )
+    }
+
     fn render_gateway(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let store = Store::global(cx).read(cx);
         let status = store.service.value.clone();
@@ -657,6 +743,7 @@ impl Render for SettingsPage {
                         cx,
                     ))
                     .child(self.render_about(cx))
+                    .child(self.render_language(cx))
                     .child(self.render_gateway(cx))
                     .child(self.render_backup(cx))
                     .child(self.render_diagnostics(cx)),

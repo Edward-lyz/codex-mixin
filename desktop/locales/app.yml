@@ -1721,6 +1721,24 @@ settings.autostart:
 settings.autostart_detail:
   en: "The CLI keeps the gateway running in the background after you sign in."
   zh-CN: "登录系统后由 CLI 在后台启动网关。"
+settings.language:
+  en: "Language"
+  zh-CN: "语言"
+settings.language_detail:
+  en: "Choose the interface language. Automatic follows the operating system language."
+  zh-CN: "选择界面显示语言。自动选项会跟随操作系统语言。"
+settings.language_auto:
+  en: "Automatic"
+  zh-CN: "自动"
+settings.language_english:
+  en: "English"
+  zh-CN: "English"
+settings.language_chinese:
+  en: "中文"
+  zh-CN: "中文"
+settings.language_save_failed:
+  en: "Could not save the language preference: %{error}"
+  zh-CN: "无法保存语言设置：%{error}"
 settings.backup:
   en: "Backup"
   zh-CN: "配置备份"
