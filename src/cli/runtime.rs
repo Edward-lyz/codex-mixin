@@ -239,14 +239,18 @@ fn try_lock_record(record: PathBuf) -> anyhow::Result<Option<fs::File>> {
     }
 }
 
-pub(super) fn listener_slot_is_vacant() -> anyhow::Result<bool> {
+/// A new listener may already hold a lifetime lock without having published
+/// its PID yet. Observe the records while holding both locks or report busy.
+pub(super) fn records_if_listener_locks_free() -> anyhow::Result<Option<GatewayRecords>> {
     let Some(_locks) = try_lock_records()? else {
-        return Ok(false);
+        return Ok(None);
     };
-    // Re-read under both locks. A new or partly published owner isn't a
-    // retirement receipt, even if it has the same numeric PID.
-    let current = read_records()?;
-    Ok(current.daemon.is_none() && current.runtime.is_none())
+    read_records().map(Some)
+}
+
+pub(super) fn listener_slot_is_vacant() -> anyhow::Result<bool> {
+    Ok(records_if_listener_locks_free()?
+        .is_some_and(|current| current.daemon.is_none() && current.runtime.is_none()))
 }
 
 impl RuntimeMetadataGuard {

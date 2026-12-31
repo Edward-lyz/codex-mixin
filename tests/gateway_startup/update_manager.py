@@ -57,6 +57,8 @@ def systemctl(args):
         # Model a native bootout that returns before the process exits.
         job.unlink()
         (root / "booted-out").touch()
+        if (root / "retiring").read_text() == "publishing":
+            P(os.environ["CODEX_GATEWAY_RUNTIME_FILE"]).unlink()
         replacement = root / "next-owner"
         if replacement.exists():
             replacement.replace(os.environ["CODEX_GATEWAY_RUNTIME_FILE"])
@@ -251,6 +253,7 @@ if [ "$2" = "{RETIRING_PID}" ]; then
     if [ "$1" != -0 ]; then echo "$@" >> "$r/unexpected-signals"; exit 1; fi
     [ -e "$r/booted-out" ] || exit 0
     mode=$(cat "$r/retiring")
+    if [ "$mode" = publishing ]; then touch "$r/first-probe"; exit 1; fi
     if [ ! -e "$r/first-probe" ]; then
         touch "$r/first-probe"
         if [ "$mode" != successor ]; then rm -f "$CODEX_GATEWAY_RUNTIME_FILE"; fi
@@ -265,7 +268,7 @@ exec /bin/kill "$@"
 """)
         kill.chmod(0o700)
         record = b / "runtime.json"
-        for mode in ("exit", "successor", "locked", "live"):
+        for mode in ("exit", "successor", "locked", "live", "publishing"):
             output(stop(b))
             record.write_text(json.dumps(dict(old_b, pid=RETIRING_PID)))
             (root / "job").write_text(json.dumps([RETIRING_PID, str(record)]))
@@ -273,9 +276,11 @@ exec /bin/kill "$@"
             if mode == "successor":
                 # Simulate a distinct, still-serving owner publishing during bootout.
                 (root / "next-owner").write_text(json.dumps(old_a))
+            if mode != "exit":
+                (root / "fail-start").touch()  # Fail fast if an unwanted start is dispatched.
             before = (root / "operations").read_text().splitlines()
             with (b / "runtime.json.lock").open("a") as lock:
-                if mode == "locked":
+                if mode in ("locked", "publishing"):
                     fcntl.flock(lock, fcntl.LOCK_EX)
                 result = command(b, "--json-errors", "service", "restart", "--managed", "--json")
                 out = output(result, success=(mode == "exit"))
@@ -291,6 +296,7 @@ exec /bin/kill "$@"
                 if mode == "successor":
                     assert runtime(b) == old_a
                     record.unlink()
+            (root / "fail-start").unlink(missing_ok=True)
             for name in ("retiring", "first-probe", "booted-out"):
                 (root / name).unlink()
         kill.unlink()
