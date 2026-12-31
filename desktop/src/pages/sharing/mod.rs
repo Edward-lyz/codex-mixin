@@ -496,41 +496,33 @@ impl SharingPage {
         });
     }
 
-    fn confirm_revoke(
-        &mut self,
-        id: String,
-        name: String,
-        pending: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let (title, description) = if pending {
-            (
-                tr!("share.revoke_invitation_title", name = name),
-                tr!("share.revoke_invitation_detail"),
-            )
-        } else {
+    fn confirm_revoke(id: String, device_name: Option<String>, window: &mut Window, cx: &mut App) {
+        let (title, description, action) = if let Some(name) = device_name {
             (
                 tr!("share.revoke_confirm_title", name = name),
                 tr!("share.revoke_confirm"),
+                tr!("share.revoke_device"),
+            )
+        } else {
+            (
+                tr!("share.revoke_invitation_title"),
+                tr!("share.revoke_invitation_detail"),
+                tr!("share.revoke_invitation"),
             )
         };
         window.open_alert_dialog(cx, move |dialog, _, _| {
             let id = id.clone();
+            let action = action.clone();
             dialog
                 .title(title.clone())
                 .description(description.clone())
                 .confirm()
-                .ok_text(if pending {
-                    t!("share.revoke_invitation")
-                } else {
-                    t!("share.revoke")
-                })
+                .ok_text(action.clone())
                 .ok_variant(ButtonVariant::Danger)
                 .cancel_text(t!("common.cancel"))
                 .on_ok(move |_, _, cx| {
                     run_change(
-                        Change::new(t!("share.revoke"), ["remote", "revoke", &id, "--json"]),
+                        Change::new(action.clone(), ["remote", "revoke", &id, "--json"]),
                         cx,
                     );
                     true
@@ -1013,6 +1005,65 @@ impl SharingPage {
             } else {
                 pill(tr!("share.paired"), colors.success)
             };
+            let revoke = Button::new(SharedString::from(format!("revoke-{id}")))
+                .ghost()
+                .small()
+                .disabled(busy);
+            let revoke = if let Some(invitation_id) = device.invitation_id.clone() {
+                revoke
+                    .label(t!("share.revoke"))
+                    .dropdown_caret(true)
+                    .dropdown_menu({
+                        let id = id.clone();
+                        move |menu, _, _| {
+                            let id = id.clone();
+                            let name = name.clone();
+                            let invitation_id = invitation_id.clone();
+                            menu.item(PopupMenuItem::new(t!("share.revoke_device")).on_click(
+                                move |_, window, cx| {
+                                    Self::confirm_revoke(
+                                        id.clone(),
+                                        Some(name.clone()),
+                                        window,
+                                        cx,
+                                    );
+                                },
+                            ))
+                            .item(
+                                PopupMenuItem::new(t!("share.revoke_invitation")).on_click(
+                                    move |_, window, cx| {
+                                        Self::confirm_revoke(
+                                            invitation_id.clone(),
+                                            None,
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                ),
+                            )
+                        }
+                    })
+                    .into_any_element()
+            } else {
+                revoke
+                    .label(if pending {
+                        t!("share.revoke_invitation")
+                    } else {
+                        t!("share.revoke_device")
+                    })
+                    .on_click({
+                        let id = id.clone();
+                        move |_, window, cx| {
+                            Self::confirm_revoke(
+                                id.clone(),
+                                (!pending).then(|| name.clone()),
+                                window,
+                                cx,
+                            );
+                        }
+                    })
+                    .into_any_element()
+            };
             body = body.child(setting_row(
                 device.name.clone(),
                 None,
@@ -1049,20 +1100,7 @@ impl SharingPage {
                                 }),
                         )
                     })
-                    .child(
-                        Button::new(SharedString::from(format!("revoke-{id}")))
-                            .ghost()
-                            .small()
-                            .disabled(busy)
-                            .label(if pending {
-                                t!("share.revoke_invitation")
-                            } else {
-                                t!("share.revoke")
-                            })
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                view.confirm_revoke(id.clone(), name.clone(), pending, window, cx);
-                            })),
-                    ),
+                    .child(revoke),
                 cx,
             ));
             if pending && let Some(summary) = invitation_summary(details) {

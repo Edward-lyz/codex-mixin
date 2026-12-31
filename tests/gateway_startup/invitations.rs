@@ -222,10 +222,23 @@ async fn remote_invitation_caps_concurrent_pairing_and_isolates_grants() {
         StatusCode::OK
     );
     assert_eq!(host.pair(&invite).await.status(), StatusCode::UNAUTHORIZED);
+    // Even when the last slot is gone, the link ID revokes remaining devices.
+    assert_eq!(
+        host.remote_json(&["revoke", invite_id]).await["revoked"],
+        invite_id
+    );
+    assert_eq!(
+        host.with_grant(second, "models")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
 }
 
 #[tokio::test]
-async fn remote_invitation_expiry_and_revocation_preserve_paired_devices() {
+async fn remote_invitation_expiry_preserves_devices_until_link_revocation() {
     let host = InvitationHost::start().await;
     for expire in [true, false] {
         let invite = host.invite().await;
@@ -247,23 +260,129 @@ async fn remote_invitation_expiry_and_revocation_preserve_paired_devices() {
             let file = tempfile::NamedTempFile::new_in(host.directory.path()).unwrap();
             serde_json::to_writer(file.as_file(), &rows).unwrap();
             file.persist(&ledger).unwrap();
-        } else {
-            assert_eq!(
-                host.remote_json(&["revoke", invite_id]).await["revoked"],
-                invite_id
-            );
+            assert_eq!(host.pair(&invite).await.status(), StatusCode::UNAUTHORIZED);
         }
-        assert_eq!(host.pair(&invite).await.status(), StatusCode::UNAUTHORIZED);
-        let listed = host.remote_json(&["devices"]).await;
-        let devices = listed["devices"].as_array().unwrap();
-        assert!(devices.iter().all(|row| row["id"] != invite_id));
-        assert!(
-            devices
-                .iter()
-                .any(|row| row["id"] == grant["device_id"] && row["status"] == "paired")
-        );
         assert_eq!(
             host.with_grant(&grant, "models")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let listed = host.remote_json(&["devices"]).await;
+        let devices = listed["devices"].as_array().unwrap();
+        let device = devices
+            .iter()
+            .find(|row| row["id"] == grant["device_id"])
+            .unwrap();
+        assert_eq!(device["invitation_id"], invite_id);
+        assert_eq!(devices.iter().any(|row| row["id"] == invite_id), !expire);
+        assert_eq!(
+            host.remote_json(&["revoke", invite_id]).await["revoked"],
+            invite_id
+        );
+        assert_eq!(host.pair(&invite).await.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            host.with_grant(&grant, "models")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(host.remote_json(&["devices"]).await["devices"], json!([]));
+    }
+}
+
+#[tokio::test]
+async fn remote_invitation_revokes_every_pairing_including_during_confirmation() {
+    let host = InvitationHost::start().await;
+    let separate = host.invite().await;
+    let survivor: Value = host
+        .pair(&separate)
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    for count in [1, 2, 3] {
+        let link = host
+            .remote_json(&[
+                "invite",
+                "--url",
+                &host.root,
+                "--name",
+                "laptop",
+                "--max-devices",
+                &count.to_string(),
+            ])
+            .await;
+        let mut paired = Vec::new();
+        if count > 1 {
+            paired.push(
+                host.pair(&link)
+                    .await
+                    .error_for_status()
+                    .unwrap()
+                    .json::<Value>()
+                    .await
+                    .unwrap(),
+            );
+        }
+        // The confirmation holds the pending ID, even if the next pairing
+        // consumes the last slot and removes the pending row.
+        let snapshot = host.remote_json(&["devices"]).await;
+        let pending = snapshot["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == link["id"] && row["status"] == "pending")
+            .unwrap();
+        let id = pending["id"].as_str().unwrap();
+        paired.push(
+            host.pair(&link)
+                .await
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap(),
+        );
+        let history = |device: &Value| {
+            host.directory
+                .path()
+                .join("config.json.history")
+                .join(format!("{}.sqlite3", device["device_id"].as_str().unwrap()))
+        };
+        for device in &paired {
+            let text = host
+                .respond(device)
+                .await
+                .error_for_status()
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            assert!(text.contains("response.completed"));
+            assert!(history(device).exists());
+        }
+        assert_eq!(host.remote_json(&["revoke", id]).await["revoked"], id);
+        assert_eq!(host.pair(&link).await.status(), StatusCode::UNAUTHORIZED);
+        for device in &paired {
+            assert_eq!(
+                host.with_grant(device, "models")
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::UNAUTHORIZED
+            );
+            assert!(!history(device).exists());
+        }
+        assert_eq!(
+            host.with_grant(&survivor, "models")
                 .send()
                 .await
                 .unwrap()

@@ -2028,14 +2028,14 @@ share.revoke_confirm:
   en: "Requests from this device stop immediately. Its pairing slot remains used."
   zh-CN: "该设备的请求会立即停止，已用配对名额不会返还。"
 share.revoke_invitation:
-  en: "Revoke invitation"
-  zh-CN: "撤销邀请"
+  en: "Revoke pairing link"
+  zh-CN: "吊销配对短链"
 share.revoke_invitation_title:
-  en: "Revoke the invitation for %{name}?"
-  zh-CN: "撤销 %{name} 的邀请？"
+  en: "Revoke this pairing link?"
+  zh-CN: "吊销这条配对短链？"
 share.revoke_invitation_detail:
-  en: "The link will stop accepting new devices. Previously paired devices keep access."
-  zh-CN: "短链将停止接受新设备，已配对设备可继续使用。"
+  en: "The link will stop accepting new devices. Every device paired through this link will lose access immediately, including any that pair while this dialog is open."
+  zh-CN: "短链将停止配对，通过它配对的所有设备将立即失去授权，包括此确认框打开期间新配对的设备。"
 share.refresh:
   en: "Refresh sharing"
   zh-CN: "刷新分享状态"
@@ -2056,7 +2056,10 @@ share.copy:
   zh-CN: "重新复制"
 share.revoke:
   en: "Revoke"
-  zh-CN: "撤销授权"
+  zh-CN: "撤销"
+share.revoke_device:
+  en: "Revoke this device"
+  zh-CN: "撤销此设备授权"
 share.stop:
   en: "Stop sharing"
   zh-CN: "停止分享"

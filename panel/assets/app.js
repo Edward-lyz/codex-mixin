@@ -6376,23 +6376,24 @@ RENDERERS.keys = () => {
     h("thead", null, h("tr", null, ...[t("设备或短链"), t("状态"), t("访问限制"), ""].map((text) => h("th", { scope: "col", text })))),
     h("tbody", null, ...devices.map((entry) => {
       const paired = entry.status === "paired";
-      const revokeTitle = paired ? t("吊销设备") : t("吊销短链");
-      const revoke = h("button", { class: "btn btn-sm btn-danger", type: "button", "data-action": "", text: revokeTitle,
-        "aria-label": `${revokeTitle} · ${entry.name}` });
-      revoke.addEventListener("click", async () => {
-        const detail = paired ? t("「{0}」的设备授权将立即失效。", entry.name)
-          : t("「{0}」将停止接受新配对，已配对的设备仍可使用。", entry.name);
-        const result = await runAction(revoke, "remote_revoke", { id: entry.id }, {
-          ok: t("已吊销"), confirm: [revokeTitle, detail, t("吊销")],
-        });
-        if (result) await loadKeys();
-      });
+      const revokeDevice = paired ? actionButton(t("吊销设备"), "remote_revoke", { id: entry.id }, {
+        ok: t("已吊销"), confirm: [t("吊销设备"), t("仅撤销「{0}」这台设备的授权。", entry.name), t("吊销设备")],
+        onSuccess: loadKeys,
+      }, "btn-sm btn-danger") : null;
+      revokeDevice?.setAttribute("aria-label", `${t("吊销设备")} · ${entry.name}`);
+      const invitationId = paired ? entry.invitation_id : entry.id;
+      const revokeLink = invitationId ? actionButton(t("吊销短链"), "remote_revoke", { id: invitationId }, {
+        ok: t("已吊销"),
+        confirm: [t("吊销短链"), t("此短链将立即失效，并撤销通过它配对的所有设备，包括确认期间新配对的设备。"), t("吊销短链")],
+        onSuccess: loadKeys,
+      }, "btn-sm btn-danger") : null;
+      revokeLink?.setAttribute("aria-label", `${t("吊销短链")} · ${entry.name}`);
       return h("tr", null, h("td", null, h("div", { class: "card-actions" },
         paired ? h("img", { src: "/logo.png", alt: "", width: 18, height: 18 }) : null,
         entry.name)),
         h("td", null, paired ? t("已配对") : invitationStatus(entry)),
         h("td", null, accessSummary(entry)),
-        h("td", { class: "r" }, revoke));
+        h("td", { class: "r" }, h("div", { class: "card-actions" }, revokeDevice, revokeLink)));
     })))));
   const refresh = h("button", { type: "button", class: "btn btn-sm", text: t("刷新"), onclick: loadKeys });
   return [card(t("远程共享"), t("每台设备使用独立授权，调用消耗分享者的额度。"), remote, refresh),
