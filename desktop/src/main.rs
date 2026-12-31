@@ -11,6 +11,8 @@ mod model;
 mod notification;
 mod pages;
 mod panel;
+mod preferences;
+mod provider_order;
 mod quota_card;
 mod quota_window;
 mod sdui;
