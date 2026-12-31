@@ -21,8 +21,6 @@ const ICON_PIXELS: u32 = 32;
 
 const OPEN_SETTINGS: &str = "open-settings";
 const QUIT: &str = "quit";
-const PIN_FILE: &str = "tray-quota.json";
-
 struct Tray {
     icon: TrayIcon,
     running: Option<bool>,
@@ -38,6 +36,7 @@ enum TrayInput {
 }
 
 pub fn install(cx: &mut App) {
+    Store::global(cx).update(cx, Store::load_preferences);
     let menu = Menu::new();
     let open = MenuItem::with_id(OPEN_SETTINGS, rust_i18n::t!("panel.settings"), true, None);
     let quit = MenuItem::with_id(QUIT, rust_i18n::t!("tray.quit"), true, None);
@@ -101,70 +100,7 @@ pub fn install(cx: &mut App) {
     })
     .detach();
 
-    let store = Store::global(cx);
-    // This is a shell preference, separate from the CLI's configuration.
-    let directory = dirs::config_local_dir().map(|dir| dir.join("Codex Mixin"));
-    let mut saved = None;
-    if let Some(dir) = &directory {
-        match std::fs::read(dir.join(PIN_FILE)) {
-            Ok(bytes) => match serde_json::from_slice(&bytes) {
-                Ok(selection) => saved = selection,
-                Err(error) => eprintln!("invalid tray preference: {error}"),
-            },
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => eprintln!("cannot read tray preference: {error}"),
-        }
-    }
-    store.update(cx, |store, _| store.pinned_quota = saved.clone());
-    // Only the latest pending selection matters while a write is in flight.
-    let (save, writes) = smol::channel::bounded::<Option<(String, String)>>(1);
-    let writer = cx.spawn(async move |cx| {
-        while let Ok(selection) = writes.recv().await {
-            let directory = directory.clone();
-            let value = selection.clone();
-            let result = smol::unblock(move || -> anyhow::Result<()> {
-                let directory = directory.ok_or_else(|| anyhow::anyhow!("no config directory"))?;
-                std::fs::create_dir_all(&directory)?;
-                let mut file = tempfile::NamedTempFile::new_in(&directory)?;
-                serde_json::to_writer(&mut file, &value)?;
-                file.persist(directory.join(PIN_FILE))?;
-                Ok(())
-            })
-            .await;
-            if let Err(error) = &result {
-                eprintln!("cannot save tray preference: {error:#}");
-            }
-            cx.update(|cx| {
-                Store::global(cx).update(cx, |store, cx| {
-                    if store.pinned_quota == selection && store.pin_save_failed != result.is_err() {
-                        store.pin_save_failed = result.is_err();
-                        cx.notify();
-                    }
-                })
-            });
-        }
-    });
-    let closer = save.clone();
-    let mut writer = Some(writer);
-    cx.on_app_quit(move |_| {
-        closer.close();
-        let writer = writer.take();
-        async move {
-            if let Some(writer) = writer {
-                writer.await;
-            }
-        }
-    })
-    .detach();
-    cx.observe(&store, move |store, cx| {
-        let state = store.read(cx);
-        if saved != state.pinned_quota {
-            saved.clone_from(&state.pinned_quota);
-            let _ = save.force_send(saved.clone());
-        }
-        update_tray(store, cx);
-    })
-    .detach();
+    cx.observe(&Store::global(cx), update_tray).detach();
 }
 
 fn update_tray(store: gpui_kit::Entity<Store>, cx: &mut App) {
@@ -181,7 +117,7 @@ fn update_tray(store: gpui_kit::Entity<Store>, cx: &mut App) {
     }
     .into_owned();
     let mut title = None;
-    if let Some((id, quota_id)) = &store.pinned_quota {
+    if let Some((id, quota_id)) = store.visible_pin() {
         let provider = store
             .providers
             .value
