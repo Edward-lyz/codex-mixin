@@ -711,8 +711,7 @@ pub fn render_quota_card(
                     .on_click(move |_, _, cx| {
                         Store::global(cx).update(cx, |store, cx| {
                             store.pinned_quota = (!pinned).then(|| key.clone());
-                            store.pin_save_failed = false;
-                            cx.notify();
+                            store.save_preference(crate::preferences::Preference::Pin, cx);
                         });
                     }),
                 )
