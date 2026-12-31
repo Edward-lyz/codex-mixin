@@ -4,7 +4,8 @@
 
 打开桌面端 **共享** 或 Web 面板 **设置 → 访问密钥 → 远程共享**，启动分享端的本地网关。两台设备在同一可信网络时，优先使用局域网。跨网络时选择 **公益加密中转**。设置可用模型、并发和用量上限，填写设备名称并生成短链。在接收端 **服务商 → 添加服务商 → Remote Mixin** 粘贴短链。使用公益中转前请将两端都升级到支持 v2 的版本，确认稳定性和每日消息限制提示后继续配对。
 
-- **公益加密中转**。短链包含分享端证书指纹和一次性凭据，10 分钟内有效，限兑换一次。请私下发送。设备间使用 TLS 1.3，两个中继都可能看到 IP、公开指纹、连接时间和流量大小。分享者和模型服务商可看到交给他们的请求。详见 [Oracle 中继](../oracle/relay/README.md) 和 [Cloudflare 中继](../cloudflare/relay/README.md)。
+- **短链有效期和设备数**。默认 10 分钟、1 台设备。可以输入 1 至 525,600 分钟（365 天）和 1 至 65,535 台。每次成功配对消耗一个名额，同一台电脑重复配对也会消耗名额。到期、用完名额或撤销待配对短链后，已配对的设备仍可使用。撤销设备不会返还名额。
+- **公益加密中转**。短链包含分享端证书指纹和配对凭据，请私下发送。设备间使用 TLS 1.3，两个中继都可能看到 IP、公开指纹、连接时间和流量大小。分享者和模型服务商可看到交给他们的请求。每个房间每条线路最多同时连接 16 个接收端。详见 [Oracle 中继](../oracle/relay/README.md) 和 [Cloudflare 中继](../cloudflare/relay/README.md)。
 - **局域网直连**。在可信私有网络中选择网卡 IP，或选择已有网关地址。HTTP 会明文传输凭据和对话。
 - **授权**。桌面默认每台设备并发 1 个请求。点击「模型与额度」，先选服务商，再勾选一个或多个模型。为每个服务商分别选官方窗口与分配比例，或设每日、每月请求数。选「跟随所有已发布模型」会清除分组限制并跟随后续发布。设置只应用于新签发的短链。分享者本机网关执行配额检查。
 - **停止**。撤销授权仅影响指定设备。停止分享会断开本次中转或额外的局域网监听并撤销其所有授权。原网关地址签发的独立授权需单独撤销。保持分享端在线，重启后会恢复未停止的分享。
@@ -13,9 +14,12 @@
 
 ```sh
 codex-mixin remote share --via community --name laptop --max-concurrent 2 \
+  --expires-in-minutes 60 --max-devices 3 \
   --limits-json '{"budgets":[{"source":"custom","period":"day","unit":"requests","total":50,"percent":100}]}'
 codex-mixin remote devices --json
 ```
+
+上例允许 3 台设备在 1 小时内配对，每台各有 2 个并发和每天 50 次请求，全部用满合计每天 150 次。每台设备的密钥、用量计数和加密历史独立。`remote devices --json` 中的待配对短链显示 `expires_at`（Unix 秒）、`max_devices`、`paired_devices` 和 `remaining_devices`。用 `remote revoke <ID>` 撤销指定短链或设备。
 
 使用 `codex-mixin remote unshare` 停止分享。两端强制使用 TLS 1.3 的 X25519MLKEM768 混合后量子密钥交换，证书签名仍为传统算法。
 
@@ -78,7 +82,7 @@ ssh -NT -L 127.0.0.1:18317:127.0.0.1:8317 user@your-vps
 
 ## 2. 生成短链并在另一台电脑接入
 
-在 VPS 的另一个终端中为每台电脑单独生成一个链接。将示例地址换成网关根地址。使用 SSH 隧道时填 `http://127.0.0.1:18317`。
+在 VPS 的另一个终端中生成链接。将示例地址换成网关根地址。使用 SSH 隧道时填 `http://127.0.0.1:18317`。
 
 ```sh
 codex-mixin remote invite --name laptop --url https://ai.example.com
@@ -86,7 +90,7 @@ codex-mixin remote invite --name laptop --url https://ai.example.com
 
 也可在服务端 Web 面板的 **访问密钥 → 远程 Mixin** 点击地址候选项，自动填入协议、IP 和实际监听端口，再填写设备名称。选择客户端能访问的地址。更换网卡或重启网关后可点「刷新」。使用 HTTPS 反向代理或 SSH 隧道时，可手动填写网关根地址。
 
-链接由网关自行生成，10 分钟内有效，首次兑换后失效。把它交给自己的设备即可，无需第三方短链服务。
+链接由网关自行生成。可为 `remote invite` 追加 `--expires-in-minutes 1440 --max-devices 2`，允许两台设备在一天内配对。省略这两个选项时仍为 10 分钟、1 台。
 
 在另一台电脑的桌面应用或 Web 面板打开 **新增服务商 → Remote Mixin**，粘贴短链。名称可留空。若使用 CLI，运行以下命令后按提示粘贴，终端会隐藏输入。
 
@@ -96,7 +100,7 @@ codex-mixin remote status vps --json
 codex-mixin quota --provider vps --json
 ```
 
-也可以直接通过 SSH 传递一次性短链。下列命令在客户端运行，用于首次配对。
+也可以直接通过 SSH 传递短链。下列命令在客户端运行，用于首次配对。
 
 ```sh
 ssh user@your-vps 'codex-mixin remote invite --name laptop --url https://ai.example.com' |
@@ -213,4 +217,4 @@ codex-mixin remote revoke DEVICE_ID
 
 在 VPS 用列表里的 `id` 替换 `DEVICE_ID`，可取消待配对链接或吊销已连接设备。新请求会立即被拒绝，其他设备继续使用。列表中的 `limits` 为签发策略，`meters` 为每项预算的有效额度和本期消耗。管理面板和供应商凭据独立保管。
 
-配对失败时，先检查隧道或 HTTPS 路径，再确认短链是否已使用或过期。若命令报告已保存但模型刷新失败，恢复连接后用 `providers discover` 重试。设备已吊销时，在客户端移除原远程服务商，然后使用新链接配对。
+配对失败时，先检查隧道或 HTTPS 路径，再确认短链是否已用完名额或过期。若命令报告已保存但模型刷新失败，恢复连接后用 `providers discover` 重试。设备已吊销时，在客户端移除原远程服务商，然后使用新链接配对。

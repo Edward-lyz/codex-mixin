@@ -20,10 +20,51 @@ use crate::gateway_access::{
 pub(crate) mod history;
 pub(crate) mod sampled;
 
-// Long enough to move a link between personal computers, even over SSH.
-const INVITE_TTL: Duration = Duration::from_secs(10 * 60);
+// Leave the same space for the displayed ordinal as for user-supplied names.
+const MAX_NAME_BYTES: usize = 128;
 
-#[derive(Serialize, Deserialize)]
+/// Invitation limits apply only to new redemptions, never to device access.
+#[derive(Clone, Copy)]
+pub struct InvitationOptions {
+    ttl: Duration,
+    max_devices: u16,
+}
+
+impl InvitationOptions {
+    // A shareable bearer should have a finite lifetime, even for a fleet.
+    pub const MAX_MINUTES: u32 = 365 * 24 * 60;
+
+    pub fn new(minutes: u32, max_devices: u16) -> anyhow::Result<Self> {
+        ensure!(
+            (1..=Self::MAX_MINUTES).contains(&minutes),
+            "expires-in-minutes must be between 1 and {}",
+            Self::MAX_MINUTES
+        );
+        ensure!(max_devices > 0, "max-devices must be positive");
+        Ok(Self {
+            ttl: Duration::from_mins(u64::from(minutes)),
+            max_devices,
+        })
+    }
+}
+
+impl Default for InvitationOptions {
+    fn default() -> Self {
+        // Preserve the one-use, ten-minute window of pre-option clients.
+        Self {
+            ttl: Duration::from_mins(10),
+            max_devices: 1,
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Redemptions {
+    max_devices: u16,
+    paired_devices: u16,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 struct Grant {
     // Extra listeners and relays must never accept credentials from another share.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -33,6 +74,10 @@ struct Grant {
     issued_at: i64,
     expires_at: i64,
     paired_at: Option<i64>,
+    // Missing in old files and on single-use links. Never copy a consumed
+    // slot back from a revoked device or reconstruct counts from the list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    redemptions: Option<Redemptions>,
     digest: Vec<u8>,
     // Old gateways only compare digest and cannot enforce a policy. Leave
     // it empty for limited grants so a downgrade cannot widen their scope.
@@ -48,7 +93,7 @@ struct Grant {
     pending: Vec<Pending>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Pending {
     receipt: String,
     reserved: u64,
@@ -299,7 +344,7 @@ fn current_grants() -> anyhow::Result<Vec<Grant>> {
 
 fn update<T>(change: impl FnOnce(&mut Vec<Grant>, i64) -> anyhow::Result<T>) -> anyhow::Result<T> {
     // Share the config publication lock with relocation. Readers see the old
-    // or new complete file. Only a single process can redeem each link.
+    // or new complete file. Slot consumption and device issuance commit together.
     let path = stored_config_path();
     let _lock = lock_stored_config(&path, LockPurpose::Write)?;
     let mut grants = load()?;
@@ -360,13 +405,15 @@ pub(crate) fn issue(
     name: &str,
     limits: AccessLimits,
     mut meters: Vec<Meter>,
-    direct: bool,
+    invitation: Option<InvitationOptions>,
     share: Option<String>,
 ) -> anyhow::Result<Value> {
+    let direct = invitation.is_none();
+    let options = invitation.unwrap_or_default();
     let name = name.trim();
     ensure!(
-        !name.is_empty() && name.len() <= 128 && !name.chars().any(char::is_control),
-        "device name must contain 1 to 128 printable bytes"
+        !name.is_empty() && name.len() <= MAX_NAME_BYTES && !name.chars().any(char::is_control),
+        "device name must contain 1 to {MAX_NAME_BYTES} printable bytes"
     );
     let secret = if direct {
         ensure!(
@@ -385,7 +432,7 @@ pub(crate) fn issue(
     let id = uuid::Uuid::new_v4().to_string();
     update(|grants, now| {
         sampled::align(&mut meters, grants);
-        let expires_at = now + INVITE_TTL.as_secs() as i64;
+        let expires_at = now + options.ttl.as_secs() as i64;
         let mut grant = Grant {
             share,
             id: id.clone(),
@@ -393,6 +440,10 @@ pub(crate) fn issue(
             issued_at: now,
             expires_at,
             paired_at: direct.then_some(now),
+            redemptions: (options.max_devices > 1).then_some(Redemptions {
+                max_devices: options.max_devices,
+                paired_devices: 0,
+            }),
             digest: Vec::new(),
             scoped_digest: Vec::new(),
             masked_key: direct
@@ -412,6 +463,9 @@ pub(crate) fn issue(
         } else {
             result["ticket"] = json!(secret);
             result["expires_at"] = json!(expires_at);
+            result["max_devices"] = json!(options.max_devices);
+            result["paired_devices"] = json!(0);
+            result["remaining_devices"] = json!(options.max_devices);
         }
         grants.push(grant);
         Ok(result)
@@ -440,12 +494,32 @@ pub(crate) fn pair(ticket: &str, share: Option<&str>) -> anyhow::Result<Option<(
         }) else {
             return Ok(None);
         };
-        // An invitation can stay open for minutes while its peers continue to
-        // spend. Join their current comparison interval at redemption.
-        let mut meters = std::mem::take(&mut grants[index].meters);
-        sampled::align(&mut meters, grants);
-        let grant = &mut grants[index];
-        grant.meters = meters;
+        // update() drops expired invitations under the publication lock.
+        // Keep the template unspent. Each redemption has its own counters,
+        // concurrent permits, history database and revocable credential.
+        let mut grant = grants.remove(index);
+        if let Some(slots) = &mut grant.redemptions {
+            ensure!(
+                slots.paired_devices < slots.max_devices,
+                "invalid invitation count"
+            );
+            slots.paired_devices += 1;
+            let ordinal = slots.paired_devices;
+            if ordinal < slots.max_devices {
+                grants.insert(index, grant.clone());
+            }
+            grant.redemptions = None;
+            grant.id = uuid::Uuid::new_v4().to_string();
+            let suffix = format!(" #{ordinal}");
+            grant.name.truncate(
+                grant
+                    .name
+                    .floor_char_boundary(MAX_NAME_BYTES - suffix.len()),
+            );
+            grant.name.push_str(&suffix);
+        }
+        // Join the current comparison interval without inheriting peer spend.
+        sampled::align(&mut grant.meters, grants);
         let key = if grant.limits.unrestricted() {
             crate::gateway_access::generate_gateway_api_key()?
         } else {
@@ -453,7 +527,9 @@ pub(crate) fn pair(ticket: &str, share: Option<&str>) -> anyhow::Result<Option<(
         };
         grant.bind(&key);
         grant.paired_at = Some(now);
-        Ok(Some((grant.id.clone(), key)))
+        let id = grant.id.clone();
+        grants.push(grant);
+        Ok(Some((id, key)))
     })
 }
 
@@ -705,12 +781,19 @@ pub fn list() -> anyhow::Result<(Vec<Value>, Vec<String>)> {
         .filter(|g| g.masked_key.is_none() && (g.paired_at.is_some() || g.expires_at > now))
         .map(|mut g| {
             g.renew(now, &[])?;
-            Ok(json!({
+            let mut device = json!({
                 "id": g.id, "name": g.name, "created_at": g.issued_at,
                 "paired_at": g.paired_at, "expires_at": g.paired_at.is_none().then_some(g.expires_at),
                 "status": if g.paired_at.is_some() { "paired" } else { "pending" },
                 "limits": g.limits, "meters": sampled::views(&g.meters,now),
-            }))
+            });
+            if g.paired_at.is_none() {
+                let (max, used) = g.redemptions.map_or((1, 0), |slots| (slots.max_devices, slots.paired_devices));
+                device["max_devices"] = json!(max);
+                device["paired_devices"] = json!(used);
+                device["remaining_devices"] = json!(max.checked_sub(used).context("invalid invitation count")?);
+            }
+            Ok(device)
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
 

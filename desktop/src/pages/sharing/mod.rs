@@ -1,11 +1,11 @@
-//! Sharing page: create single-use device invitations over the local gateway
-//! and manage the devices that redeemed them. Only the current invitation is
-//! kept in memory, and only until redemption, expiry or leaving the page.
+//! Create device invitations over the local gateway and manage device grants.
+//! Only the latest copyable short link is kept in memory while this page is open.
 mod picker;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, WindowExt as _, h_flex,
@@ -21,25 +21,110 @@ use rust_i18n::t;
 use super::connection::choice_button;
 use super::{is_busy, placeholder, run_change};
 use crate::console::{Console, Page};
-use crate::model::{Invitation, ShareModel, ShareSnapshot};
+use crate::model::{Invitation, InvitationDetails, ShareModel, ShareSnapshot};
 use crate::store::{Change, Store, query};
 use crate::tr;
 use crate::widgets::{page_header, pill, row_divider, section, setting_row};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(5);
-// Mirrors the invitation lifetime advertised by the CLI.
-const INVITATION_TTL: Duration = Duration::from_secs(10 * 60);
+// Match the CLI defaults and limits, including when an older CLI omits invitation details.
+const DEFAULT_EXPIRY_MINUTES: u32 = 10;
+const DEFAULT_MAX_DEVICES: u32 = 1;
+const MAX_EXPIRY_MINUTES: u32 = 365 * 24 * 60;
+const MAX_DEVICES: u32 = u16::MAX as u32;
+
+fn invite_option_picker(
+    id: &'static str,
+    input: &Entity<InputState>,
+    presets: Vec<(u32, SharedString)>,
+) -> impl IntoElement {
+    let state = input.clone();
+    h_flex()
+        .gap_2()
+        .child(div().w_24().child(Input::new(input).small()))
+        .child(
+            Button::new(id)
+                .secondary()
+                .small()
+                .label(t!("share.presets"))
+                .dropdown_caret(true)
+                .dropdown_menu(move |menu, _, cx| {
+                    let current = state.read(cx).value();
+                    presets.iter().fold(menu, |menu, (preset, label)| {
+                        let state = state.clone();
+                        let value = preset.to_string();
+                        menu.item(
+                            PopupMenuItem::new(label.clone())
+                                .checked(current.as_str() == value)
+                                .on_click(move |_, window, cx| {
+                                    state.update(cx, |state, cx| {
+                                        state.set_value(value.clone(), window, cx);
+                                    });
+                                }),
+                        )
+                    })
+                }),
+        )
+}
+
+fn invitation_summary(details: &InvitationDetails) -> Option<SharedString> {
+    let expiry = details
+        .expires_at
+        .and_then(|at| chrono::DateTime::from_timestamp(at, 0))
+        .map(|utc| {
+            let local = utc.with_timezone(&chrono::Local);
+            tr!(
+                "share.invitation_expires",
+                time = local.format("%Y-%m-%d %H:%M:%S")
+            )
+        });
+    let pairings = details
+        .paired_devices
+        .zip(details.max_devices)
+        .zip(details.remaining_devices)
+        .map(|((paired, max), remaining)| {
+            tr!(
+                "share.invitation_pairings",
+                paired = paired,
+                max = max,
+                remaining = remaining
+            )
+        });
+    match (expiry, pairings) {
+        (Some(expiry), Some(pairings)) => Some(format!("{expiry} \u{00b7} {pairings}").into()),
+        (summary, None) | (None, summary) => summary,
+    }
+}
+
+fn invitation_countdown(left: chrono::TimeDelta) -> SharedString {
+    let days = left.num_days();
+    let hours = left.num_hours() % 24;
+    let minutes = left.num_minutes() % 60;
+    let seconds = left.num_seconds() % 60;
+    if days > 0 {
+        let time = format!("{hours:02}:{minutes:02}:{seconds:02}");
+        tr!("share.invitation_countdown_days", days = days, time = time)
+    } else {
+        let time = if hours > 0 {
+            format!("{hours:02}:{minutes:02}:{seconds:02}")
+        } else {
+            format!("{minutes}:{seconds:02}")
+        };
+        tr!("share.invitation_countdown", time = time)
+    }
+}
 
 pub struct SharingPage {
     data: ShareSnapshot,
     models: Vec<ShareModel>,
     name: Entity<InputState>,
     concurrency: Entity<InputState>,
+    expires_in_minutes: Entity<InputState>,
+    max_devices: Entity<InputState>,
     method: Option<String>,
     selection: picker::Selection,
     invitation: Option<Invitation>,
-    expires_at: Option<Instant>,
     loaded: bool,
     loading: bool,
     pending: bool,
@@ -59,8 +144,13 @@ impl SharingPage {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let name = cx.new(|cx| InputState::new(window, cx).placeholder(t!("share.recipient_hint")));
         let concurrency = cx.new(|cx| InputState::new(window, cx).default_value("1"));
+        let expires_in_minutes = cx.new(|cx| {
+            InputState::new(window, cx).default_value(DEFAULT_EXPIRY_MINUTES.to_string())
+        });
+        let max_devices =
+            cx.new(|cx| InputState::new(window, cx).default_value(DEFAULT_MAX_DEVICES.to_string()));
         let poll = cx.spawn(async move |this, cx| {
-            // Poll only while the page exists, to remove redeemed links and reflect reconnects.
+            // Poll while the page exists to reflect pairing and connection changes.
             loop {
                 cx.background_executor().timer(POLL_INTERVAL).await;
                 if this
@@ -71,7 +161,7 @@ impl SharingPage {
                 }
             }
         });
-        // Keep the invitation countdown ticking without waking the poll.
+        // Update the countdown and disable copying at expiry without another CLI call.
         let ticker = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
@@ -100,10 +190,11 @@ impl SharingPage {
             models: vec![],
             name,
             concurrency,
+            expires_in_minutes,
+            max_devices,
             method: None,
             selection: picker::Selection::default(),
             invitation: None,
-            expires_at: None,
             loaded: false,
             loading: false,
             pending: false,
@@ -179,7 +270,6 @@ impl SharingPage {
                         });
                         if !still_pending {
                             view.invitation = None;
-                            view.expires_at = None;
                         }
                         view.data = snapshot;
                         view.error = None;
@@ -258,6 +348,41 @@ impl SharingPage {
             format!("--max-concurrent={concurrency}"),
             "--json".into(),
         ];
+        let supports_invite_options = Self::supports_invite_options(cx);
+        if supports_invite_options {
+            for (input, flag, default, max, invalid) in [
+                (
+                    &self.expires_in_minutes,
+                    "--expires-in-minutes",
+                    DEFAULT_EXPIRY_MINUTES,
+                    MAX_EXPIRY_MINUTES,
+                    "share.invalid_expiry",
+                ),
+                (
+                    &self.max_devices,
+                    "--max-devices",
+                    DEFAULT_MAX_DEVICES,
+                    MAX_DEVICES,
+                    "share.invalid_devices",
+                ),
+            ] {
+                let Some(value) = input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|value| (1..=max).contains(value))
+                else {
+                    self.form_error = Some(t!(invalid, max = max).to_string());
+                    cx.notify();
+                    return;
+                };
+                if value != default {
+                    args.push(format!("{flag}={value}"));
+                }
+            }
+        }
         if let Some(policy) = self.selection.policy() {
             args.push(format!("--limits-json={policy}"));
         }
@@ -272,22 +397,29 @@ impl SharingPage {
                 view.generating = false;
                 match result {
                     Ok(result) => {
-                        if let Ok(invitation) = serde_json::from_str::<Invitation>(&result) {
+                        if let Ok(mut invitation) = serde_json::from_str::<Invitation>(&result) {
                             cx.write_to_clipboard(ClipboardItem::new_string(
                                 invitation.link.clone(),
                             ));
-                            let deadline = invitation
-                                .expires_at
-                                .map(|at| {
-                                    let now = std::time::SystemTime::now()
-                                        .duration_since(std::time::UNIX_EPOCH)
-                                        .map(|elapsed| elapsed.as_secs() as i64)
-                                        .unwrap_or(0);
-                                    Duration::from_secs((at - now).max(0) as u64)
-                                })
-                                .unwrap_or(INVITATION_TTL);
+                            if !supports_invite_options {
+                                invitation.details.expires_at.get_or_insert_with(|| {
+                                    (chrono::Utc::now()
+                                        + chrono::Duration::minutes(i64::from(
+                                            DEFAULT_EXPIRY_MINUTES,
+                                        )))
+                                    .timestamp()
+                                });
+                                invitation
+                                    .details
+                                    .max_devices
+                                    .get_or_insert(DEFAULT_MAX_DEVICES);
+                                invitation.details.paired_devices.get_or_insert(0);
+                                invitation
+                                    .details
+                                    .remaining_devices
+                                    .get_or_insert(DEFAULT_MAX_DEVICES);
+                            }
                             view.invitation = Some(invitation);
-                            view.expires_at = Some(Instant::now() + deadline);
                             // Supersede a poll that started before the grant existed.
                             view.loading = false;
                             view.pending = false;
@@ -331,9 +463,13 @@ impl SharingPage {
             .is_some_and(|s| s.is_running())
     }
 
-    fn remaining(&self) -> Option<Duration> {
-        let expires = self.expires_at?;
-        Some(expires.saturating_duration_since(Instant::now()))
+    fn supports_invite_options(cx: &App) -> bool {
+        Store::global(cx)
+            .read(cx)
+            .interface
+            .value
+            .as_ref()
+            .is_some_and(|interface| interface.capabilities.remote_invite_options)
     }
 
     fn confirm_stop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -350,7 +486,6 @@ impl SharingPage {
                 .on_ok(move |_, _, cx| {
                     let _ = entity.update(cx, |view, cx| {
                         view.invitation = None;
-                        view.expires_at = None;
                         run_change(
                             Change::new(t!("share.stop"), ["remote", "unshare", "--json"]),
                             cx,
@@ -365,33 +500,39 @@ impl SharingPage {
         &mut self,
         id: String,
         name: String,
+        pending: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let entity = cx.entity().downgrade();
-        let title = tr!("share.revoke_confirm_title", name = name);
+        let (title, description) = if pending {
+            (
+                tr!("share.revoke_invitation_title", name = name),
+                tr!("share.revoke_invitation_detail"),
+            )
+        } else {
+            (
+                tr!("share.revoke_confirm_title", name = name),
+                tr!("share.revoke_confirm"),
+            )
+        };
         window.open_alert_dialog(cx, move |dialog, _, _| {
-            let entity = entity.clone();
             let id = id.clone();
             dialog
                 .title(title.clone())
-                .description(t!("share.revoke_confirm"))
+                .description(description.clone())
                 .confirm()
-                .ok_text(t!("share.revoke"))
+                .ok_text(if pending {
+                    t!("share.revoke_invitation")
+                } else {
+                    t!("share.revoke")
+                })
                 .ok_variant(ButtonVariant::Danger)
                 .cancel_text(t!("common.cancel"))
                 .on_ok(move |_, _, cx| {
-                    let id = id.clone();
-                    let _ = entity.update(cx, |view, cx| {
-                        if view.invitation.as_ref().is_some_and(|inv| inv.id == id) {
-                            view.invitation = None;
-                            view.expires_at = None;
-                        }
-                        run_change(
-                            Change::new(t!("share.revoke"), ["remote", "revoke", &id, "--json"]),
-                            cx,
-                        );
-                    });
+                    run_change(
+                        Change::new(t!("share.revoke"), ["remote", "revoke", &id, "--json"]),
+                        cx,
+                    );
                     true
                 })
         });
@@ -464,24 +605,34 @@ impl SharingPage {
     fn render_invitation(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let invitation = self.invitation.as_ref()?;
         let colors = cx.theme().colors;
-        let remaining = self.remaining().unwrap_or_default();
-        let expired = remaining.is_zero();
-        let minutes = remaining.as_secs() / 60;
-        let seconds = remaining.as_secs() % 60;
-        let countdown = tr!(
-            "share.invitation_expires",
-            time = format!("{minutes}:{seconds:02}")
-        );
+        let details = self
+            .data
+            .devices
+            .iter()
+            .find(|device| device.id == invitation.id && device.paired_at.is_none())
+            .map(|device| &device.invitation)
+            .filter(|details| details.max_devices.is_some())
+            .unwrap_or(&invitation.details);
+        let left = details
+            .expires_at
+            .and_then(|at| chrono::DateTime::from_timestamp(at, 0))
+            .map(|end| end.signed_duration_since(chrono::Utc::now()));
+        let expired = left.is_some_and(|left| left <= chrono::TimeDelta::zero());
+        let full = details.remaining_devices == Some(0);
         let link = invitation.link.clone();
-        let status = if expired {
-            pill(tr!("share.invitation_expired_pill"), colors.danger)
-        } else {
-            pill(tr!("share.invitation_waiting"), colors.primary)
-        };
-        let footer: SharedString = if expired {
-            tr!("share.invitation_expired")
-        } else {
-            tr!("share.invitation_hint")
+        let (status, footer) = match (expired, full) {
+            (true, _) => (
+                pill(tr!("share.invitation_expired_pill"), colors.danger),
+                tr!("share.invitation_expired"),
+            ),
+            (_, true) => (
+                pill(tr!("share.invitation_full_pill"), colors.warning),
+                tr!("share.invitation_full"),
+            ),
+            _ => (
+                pill(tr!("share.invitation_waiting"), colors.primary),
+                tr!("share.invitation_hint"),
+            ),
         };
         Some(
             v_flex()
@@ -509,15 +660,23 @@ impl SharingPage {
                                 .child(t!("share.invitation_title")),
                         )
                         .child(status)
-                        .when(!expired, |row| {
+                        .when_some(left.filter(|_| !expired && !full), |row, left| {
                             row.child(
                                 div()
                                     .text_xs()
                                     .text_color(colors.muted_foreground)
-                                    .child(countdown),
+                                    .child(invitation_countdown(left)),
                             )
                         }),
                 )
+                .when_some(invitation_summary(details), |card, summary| {
+                    card.child(
+                        div()
+                            .text_xs()
+                            .text_color(colors.muted_foreground)
+                            .child(summary),
+                    )
+                })
                 .child(
                     h_flex()
                         .gap_2()
@@ -540,7 +699,7 @@ impl SharingPage {
                                 .small()
                                 .icon(IconName::Copy)
                                 .label(t!("share.copy_link"))
-                                .disabled(expired)
+                                .disabled(expired || full)
                                 .on_click(move |_, window, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(link.clone()));
                                     window.push_notification(
@@ -723,6 +882,41 @@ impl SharingPage {
                 cx,
             ))
             .child(row_divider(cx))
+            .when(Self::supports_invite_options(cx), |body| {
+                body.child(setting_row(
+                    t!("share.expiry_minutes"),
+                    None,
+                    invite_option_picker(
+                        "share-expiry-presets",
+                        &self.expires_in_minutes,
+                        vec![
+                            (
+                                DEFAULT_EXPIRY_MINUTES,
+                                tr!("time.minutes", count = DEFAULT_EXPIRY_MINUTES),
+                            ),
+                            (60, tr!("time.hours", count = 1)),
+                            (24 * 60, tr!("share.one_day")),
+                            (7 * 24 * 60, tr!("share.seven_days")),
+                        ],
+                    ),
+                    cx,
+                ))
+                .child(row_divider(cx))
+                .child(setting_row(
+                    t!("share.max_devices"),
+                    None,
+                    invite_option_picker(
+                        "share-devices-presets",
+                        &self.max_devices,
+                        [DEFAULT_MAX_DEVICES, 2, 5, 10]
+                            .into_iter()
+                            .map(|n| (n, n.to_string().into()))
+                            .collect(),
+                    ),
+                    cx,
+                ))
+                .child(row_divider(cx))
+            })
             .child(setting_row(
                 t!("share.recipient"),
                 None,
@@ -809,6 +1003,7 @@ impl SharingPage {
                 usage.push(t!("share.parallel", n = n).to_string());
             }
             let pending = device.paired_at.is_none();
+            let details = &device.invitation;
             let invitation = self
                 .invitation
                 .as_ref()
@@ -834,14 +1029,17 @@ impl SharingPage {
                     .child(status)
                     .when_some(invitation, |row, inv| {
                         let link = inv.link.clone();
-                        let expired = self.remaining().is_some_and(|left| left.is_zero());
+                        let expired = details
+                            .expires_at
+                            .or(inv.details.expires_at)
+                            .is_some_and(|at| at <= chrono::Utc::now().timestamp());
                         row.child(
                             Button::new(SharedString::from(format!("copy-{id}")))
                                 .secondary()
                                 .small()
                                 .icon(IconName::Copy)
                                 .label(t!("share.copy"))
-                                .disabled(expired)
+                                .disabled(expired || details.remaining_devices == Some(0))
                                 .on_click(move |_, window, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(link.clone()));
                                     window.push_notification(
@@ -856,13 +1054,27 @@ impl SharingPage {
                             .ghost()
                             .small()
                             .disabled(busy)
-                            .label(t!("share.revoke"))
+                            .label(if pending {
+                                t!("share.revoke_invitation")
+                            } else {
+                                t!("share.revoke")
+                            })
                             .on_click(cx.listener(move |view, _, window, cx| {
-                                view.confirm_revoke(id.clone(), name.clone(), window, cx);
+                                view.confirm_revoke(id.clone(), name.clone(), pending, window, cx);
                             })),
                     ),
                 cx,
             ));
+            if pending && let Some(summary) = invitation_summary(details) {
+                body = body.child(
+                    div()
+                        .px_4()
+                        .pb_2()
+                        .text_xs()
+                        .text_color(colors.muted_foreground)
+                        .child(summary),
+                );
+            }
             for meter in &device.meters {
                 body = body.child(picker::meter_row(meter, cx));
             }

@@ -148,10 +148,18 @@ async fn panel_issues_and_cancels_private_mixin_invitations_without_logging_link
     let root = tempfile::tempdir().unwrap();
     let panel = Panel::start(root.path()).await;
     let invite = json!({"action":"remote_invite","params":{
-        "name":"test laptop","url":"https://example.invalid/team","limits":{"max_concurrent":2}
+        "name":"test laptop","url":"https://example.invalid/team","limits":{"max_concurrent":2},
+        "expires_in_minutes":1440,"max_devices":3
     }});
     let stream = panel.stream_action(invite.clone()).await;
     assert_eq!(stream.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    for (field, invalid) in [("max_devices", 0), ("expires_in_minutes", 525_601)] {
+        let mut bad = invite.clone();
+        bad["params"][field] = json!(invalid);
+        let response = panel.post("/api/actions").json(&bad).send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    }
 
     let issued: Value = panel
         .post("/api/actions")
@@ -165,6 +173,7 @@ async fn panel_issues_and_cancels_private_mixin_invitations_without_logging_link
         .await
         .unwrap();
     assert_eq!(issued["stdout"], "");
+    assert_eq!(issued["json"]["remaining_devices"], 3);
     let link = issued["json"]["link"].as_str().unwrap();
     assert!(link.starts_with("mixin://example.invalid/team#"));
     let devices = || {
@@ -186,6 +195,13 @@ async fn panel_issues_and_cancels_private_mixin_invitations_without_logging_link
     let listed: Value = serde_json::from_str(&listed).unwrap();
     assert_eq!(listed["devices"].as_array().unwrap().len(), 1);
     assert_eq!(listed["devices"][0]["status"], "pending");
+    let pending = &listed["devices"][0];
+    assert_eq!(pending["max_devices"], 3);
+    assert_eq!(pending["paired_devices"], 0);
+    assert_eq!(
+        pending["expires_at"].as_i64().unwrap() - pending["created_at"].as_i64().unwrap(),
+        24 * 60 * 60
+    );
     assert_eq!(listed["devices"][0]["limits"]["max_concurrent"], 2);
     assert!(listed["devices"][0].get("digest").is_none());
     let revoke = json!({"action":"remote_revoke","params":{"id":issued["json"]["id"]}});
