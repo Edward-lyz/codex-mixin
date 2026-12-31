@@ -471,7 +471,9 @@ async fn wait_for_gateway_replacement(
 async fn wait_for_gateway_stopped() -> anyhow::Result<()> {
     for _ in 0..GATEWAY_STOP_ATTEMPTS {
         let running = blocking(|| {
-            let records = read_records()?;
+            let Some(records) = crate::cli::runtime::records_if_listener_locks_free()? else {
+                return Ok(true);
+            };
             let recorded = [
                 records.runtime.map(|runtime| runtime.pid),
                 records.daemon.map(|daemon| daemon.pid),
