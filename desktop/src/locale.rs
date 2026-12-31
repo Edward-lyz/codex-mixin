@@ -42,9 +42,10 @@ pub(crate) fn preference_path() -> Option<PathBuf> {
 }
 
 pub(crate) fn load() -> LanguagePreference {
-    let Some(path) = preference_path() else {
-        return LanguagePreference::default();
-    };
+    preference_path().map_or_else(LanguagePreference::default, |path| load_from(&path))
+}
+
+fn load_from(path: &std::path::Path) -> LanguagePreference {
     let Ok(bytes) = std::fs::read(path) else {
         return LanguagePreference::default();
     };
@@ -55,6 +56,10 @@ pub(crate) fn load() -> LanguagePreference {
 
 pub(crate) fn save(language: LanguagePreference) -> anyhow::Result<()> {
     let path = preference_path().context("resolve desktop preference path")?;
+    save_to(&path, language)
+}
+
+fn save_to(path: &std::path::Path, language: LanguagePreference) -> anyhow::Result<()> {
     let directory = path
         .parent()
         .context("desktop preference path has no parent directory")?;
@@ -105,5 +110,26 @@ mod tests {
         })
         .expect("serialize language preference");
         assert_eq!(json, r#"{"language":"zh-CN"}"#);
+    }
+
+    #[test]
+    fn manual_preference_is_saved_and_loaded() {
+        let directory = tempfile::tempdir().expect("create temporary preference directory");
+        let path = directory.path().join("desktop-preferences.json");
+        super::save_to(&path, LanguagePreference::English).expect("save preference");
+        assert_eq!(super::load_from(&path), LanguagePreference::English);
+        super::save_to(&path, LanguagePreference::Chinese).expect("replace preference");
+        assert_eq!(super::load_from(&path), LanguagePreference::Chinese);
+    }
+
+    #[test]
+    fn missing_or_corrupt_preferences_use_automatic_language() {
+        let directory = tempfile::tempdir().expect("create temporary preference directory");
+        let missing = directory.path().join("missing.json");
+        assert_eq!(super::load_from(&missing), LanguagePreference::Auto);
+
+        let corrupt = directory.path().join("corrupt.json");
+        std::fs::write(&corrupt, b"not json").expect("write corrupt preference");
+        assert_eq!(super::load_from(&corrupt), LanguagePreference::Auto);
     }
 }
