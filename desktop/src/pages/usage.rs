@@ -553,10 +553,7 @@ impl UsagePage {
                 store.update(cx, |store, cx| {
                     for id in &event.0 {
                         if page.remote.as_ref().is_none_or(|current| current == id)
-                            && !store
-                                .pinned_quota
-                                .as_ref()
-                                .is_some_and(|(pinned, _)| pinned == id)
+                            && !store.visible_pin().is_some_and(|(pinned, _)| pinned == id)
                         {
                             store.refresh_dirty_relay(id, cx);
                         }
