@@ -147,6 +147,10 @@ impl GatewayRecords {
     /// Health and process probes run without a lock. The config fingerprint
     /// can change on a hot reload without changing the listener's identity.
     pub(super) fn ensure_current(&self) -> anyhow::Result<()> {
+        self.ensure_same_owner(&read_records()?)
+    }
+
+    pub(super) fn ensure_same_owner(&self, current: &Self) -> anyhow::Result<()> {
         fn daemon_owner(record: &DaemonMetadata) -> (u32, u64, SocketAddr, &std::path::Path) {
             (record.pid, record.started_at, record.bind, &record.log_file)
         }
@@ -158,7 +162,6 @@ impl GatewayRecords {
                 record.version.as_deref(),
             )
         }
-        let current = read_records()?;
         anyhow::ensure!(
             self.daemon.as_ref().map(daemon_owner) == current.daemon.as_ref().map(daemon_owner)
                 && self.runtime.as_ref().map(runtime_owner)
@@ -236,7 +239,7 @@ fn try_lock_record(record: PathBuf) -> anyhow::Result<Option<fs::File>> {
     }
 }
 
-pub(super) fn managed_listener_retired() -> anyhow::Result<bool> {
+pub(super) fn listener_slot_is_vacant() -> anyhow::Result<bool> {
     let Some(_locks) = try_lock_records()? else {
         return Ok(false);
     };

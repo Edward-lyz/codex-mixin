@@ -377,18 +377,18 @@ async fn stop_all_gateways(
     observed: Option<GatewayRecords>,
 ) -> anyhow::Result<()> {
     blocking(move || {
-        if service.installed || service.loaded {
-            if let Some(records) = &observed {
-                records.ensure_current()?;
-            }
-            stop_startup_service()?;
-        }
-        // An automatic restart is authorized only for the owner we probed.
-        // An explicit stop selects the current records at command time.
+        // Pin the target before the native stop: a successor can publish
+        // between bootout and the fallback that stops a surviving listener.
         let records = match observed {
-            Some(records) => records,
+            Some(records) => {
+                records.ensure_current()?;
+                records
+            }
             None => read_records()?,
         };
+        if service.installed || service.loaded {
+            stop_startup_service()?;
+        }
         daemon::stop_with_output(records, false, true)
     })
     .await?;
