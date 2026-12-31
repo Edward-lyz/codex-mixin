@@ -1659,7 +1659,10 @@ impl UsagePage {
                         }
                         continue;
                     }
-                    let spend = spend_map.get(provider.id.as_str());
+                    // The CLI addresses the primary account as `official` for quota
+                    // commands, but its usage ledger records the serving instance ID.
+                    let usage_id = provider.instance_id.as_deref().unwrap_or(&provider.id);
+                    let spend = spend_map.get(usage_id);
                     let has_spend = spend.is_some_and(|summary| {
                         summary.cost_24h > 0.0 || summary.cost_30d > 0.0 || summary.requests_30d > 0
                     });
@@ -1670,7 +1673,7 @@ impl UsagePage {
                         provider,
                         slot,
                         QuotaCardDensity::Full,
-                        mini_map.get(provider.id.as_str()),
+                        mini_map.get(usage_id),
                         spend,
                         cx,
                     ));
