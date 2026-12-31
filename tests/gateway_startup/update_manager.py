@@ -244,6 +244,20 @@ def run(cli, root, scenario="handoff"):
             return e.code, e.read(), e.headers.get("Retry-After")
 
     def check_managed_restart(old_a, old_b, bind):
+        restart = ("--json-errors", "service", "restart", "--managed", "--json")
+
+        def verify_new_listener(out, previous_pid):
+            report = json.loads(out)
+            pid, filename = json.loads((root / "job").read_text())
+            running = runtime(b)
+            assert report["gateway"] == "running" and report["bind"] == running["bind"] == bind
+            assert P(filename) == b / "runtime.json" and pid == running["pid"] != previous_pid
+            assert req(bind)[0] == 200
+
+        before = (root / "operations").read_text().splitlines()
+        verify_new_listener(output(command(b, *restart)), old_b["pid"])
+        assert (root / "operations").read_text().splitlines()[len(before):] == ["stop", "start"]
+
         # Deterministically retire the old PID after the controller's liveness
         # probe but before its identity recheck. All other listeners are real.
         kill = root / "kill"
@@ -282,15 +296,13 @@ exec /bin/kill "$@"
             with (b / "runtime.json.lock").open("a") as lock:
                 if mode in ("locked", "publishing"):
                     fcntl.flock(lock, fcntl.LOCK_EX)
-                result = command(b, "--json-errors", "service", "restart", "--managed", "--json")
-                out = output(result, success=(mode == "exit"))
+                out = output(command(b, *restart), success=(mode == "exit"))
             after = (root / "operations").read_text().splitlines()[len(before):]
             assert not (root / "unexpected-signals").exists() and (root / "first-probe").exists()
             assert req(old_a["bind"])[0] == 200 and runtime(a)["pid"] == old_a["pid"]
             if mode == "exit":
-                report = json.loads(out)
-                assert report["gateway"] == "running" and report["bind"] == bind
-                assert report["pid"] != RETIRING_PID and req(bind)[0] == 200 and after == ["stop", "start"]
+                verify_new_listener(out, RETIRING_PID)
+                assert after == ["stop", "start"]
             else:
                 assert after == ["stop"], (mode, after)
                 if mode == "successor":
