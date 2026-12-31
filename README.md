@@ -70,6 +70,10 @@ curl -fsSL https://raw.githubusercontent.com/Edward-lyz/codex-mixin/main/scripts
 
 </details>
 
+### 桌面端语言
+
+桌面端首次启动时默认使用操作系统语言。打开「设置」中的「语言」，可选择「自动」「English」或「中文」。选择会立即应用并保存到桌面应用配置目录，下次启动继续使用；不支持的系统语言会回退到 English。
+
 <details>
 <summary>Docker 部署</summary>
 

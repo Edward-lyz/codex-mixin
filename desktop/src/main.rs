@@ -6,6 +6,7 @@ mod assets;
 mod cli;
 mod console;
 mod favicon;
+mod locale;
 mod model;
 #[cfg(target_os = "macos")]
 mod notification;
@@ -102,12 +103,7 @@ fn main() {
     }
     #[cfg(target_os = "macos")]
     disable_touch_bar();
-    let locale = sys_locale::get_locale().unwrap_or_default();
-    rust_i18n::set_locale(if locale.starts_with("zh") {
-        "zh-CN"
-    } else {
-        "en"
-    });
+    locale::initialize();
 
     let application = gpui_kit::application().with_assets(assets::Assets);
     // Launching the app again from Finder or the Dock shows the console.

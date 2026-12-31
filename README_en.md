@@ -70,6 +70,10 @@ Follow the printed `PATH` instructions. Run `codex-mixin panel --bind 127.0.0.1:
 
 </details>
 
+### Desktop language
+
+The desktop app follows the operating system language on first launch. Open **Settings** and choose **Automatic**, **English**, or **中文** under **Language**. The choice applies immediately and is saved in the desktop app configuration directory for the next launch. Unsupported system languages fall back to English.
+
 <details>
 <summary>Deploy with Docker</summary>
 

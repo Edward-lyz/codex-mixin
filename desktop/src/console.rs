@@ -303,6 +303,35 @@ impl Console {
         }
     }
 
+    /// Redraws the open console after a language preference changes.
+    pub fn refresh_language(cx: &mut App) {
+        let Some(handle) = cx.try_global::<ConsoleWindow>().map(|window| window.handle) else {
+            return;
+        };
+        let _ = handle.update(cx, |root, window, cx| {
+            let Ok(root) = root.downcast::<gpui_kit::base::Root>() else {
+                return;
+            };
+            let Ok(view) = root.read(cx).view().clone().downcast::<Console>() else {
+                return;
+            };
+            view.update(cx, |console, cx| {
+                let title = if Store::global(cx).read(cx).preview() {
+                    t!("usage.preview")
+                } else {
+                    format!(
+                        "{} \u{b7} {}",
+                        t!("console.window_title"),
+                        console.page.title()
+                    )
+                    .into()
+                };
+                window.set_window_title(&title);
+                cx.notify();
+            });
+        });
+    }
+
     /// Opens an installed plugin's details in the console.
     pub fn open_plugin(plugin_id: String, cx: &mut App) {
         Self::open(Some(Page::Plugins), cx);
