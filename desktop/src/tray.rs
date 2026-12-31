@@ -25,6 +25,8 @@ const PIN_FILE: &str = "tray-quota.json";
 
 struct Tray {
     icon: TrayIcon,
+    open_menu: MenuItem,
+    quit_menu: MenuItem,
     running: Option<bool>,
     title: Option<String>,
     tooltip: String,
@@ -63,6 +65,8 @@ pub fn install(cx: &mut App) {
     };
     cx.set_global(Tray {
         icon,
+        open_menu: open,
+        quit_menu: quit,
         running: None,
         title: None,
         tooltip: String::new(),
@@ -165,6 +169,15 @@ pub fn install(cx: &mut App) {
         update_tray(store, cx);
     })
     .detach();
+}
+
+pub fn refresh_language(cx: &mut App) {
+    let Some(tray) = cx.try_global::<Tray>() else {
+        return;
+    };
+    tray.open_menu.set_text(t!("panel.settings"));
+    tray.quit_menu.set_text(t!("tray.quit"));
+    update_tray(Store::global(cx), cx);
 }
 
 fn update_tray(store: gpui_kit::Entity<Store>, cx: &mut App) {

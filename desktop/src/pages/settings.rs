@@ -72,7 +72,7 @@ impl SettingsPage {
         });
         let mut page = Self {
             autostart: None,
-            language: locale::load(),
+            language: locale::current(),
             doctor: None,
             running_doctor: false,
             logo_spin: 0,
@@ -257,7 +257,13 @@ impl SettingsPage {
         }
         self.language = language;
         locale::apply(language);
-        crate::console::refresh_language(cx);
+        let title = format!(
+            "{} \u{b7} {}",
+            t!("console.window_title"),
+            t!("console.page.settings")
+        );
+        window.set_window_title(&title);
+        cx.defer(|cx| crate::console::Console::refresh_language(cx));
         cx.notify();
     }
 
