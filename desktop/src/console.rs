@@ -186,6 +186,10 @@ pub fn init(cx: &mut App) {
         }
     })
     .detach();
+    install_menus(cx);
+}
+
+fn install_menus(cx: &mut App) {
     cx.set_menus([
         Menu::new("Codex Mixin").items([
             MenuItem::action(t!("menu.settings"), OpenSettings),
@@ -305,31 +309,22 @@ impl Console {
 
     /// Redraws the open console after a language preference changes.
     pub fn refresh_language(cx: &mut App) {
+        install_menus(cx);
+        crate::tray::refresh_language(cx);
         let Some(handle) = cx.try_global::<ConsoleWindow>().map(|window| window.handle) else {
             return;
         };
-        let _ = handle.update(cx, |root, window, cx| {
+        if let Err(error) = handle.update(cx, |root, _, cx| {
             let Ok(root) = root.downcast::<gpui_kit::base::Root>() else {
                 return;
             };
             let Ok(view) = root.read(cx).view().clone().downcast::<Console>() else {
                 return;
             };
-            view.update(cx, |console, cx| {
-                let title = if Store::global(cx).read(cx).preview() {
-                    t!("usage.preview")
-                } else {
-                    format!(
-                        "{} \u{b7} {}",
-                        t!("console.window_title"),
-                        console.page.title()
-                    )
-                    .into()
-                };
-                window.set_window_title(&title);
-                cx.notify();
-            });
-        });
+            view.update(cx, |_, cx| cx.notify());
+        }) {
+            eprintln!("cannot refresh the console after language change: {error:#}");
+        }
     }
 
     /// Opens an installed plugin's details in the console.

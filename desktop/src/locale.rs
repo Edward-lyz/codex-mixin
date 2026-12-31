@@ -1,11 +1,14 @@
 //! Desktop language preference and locale resolution.
 
 use std::path::PathBuf;
+use std::sync::{OnceLock, RwLock};
 
 use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 
 const PREFERENCE_FILE: &str = "desktop-preferences.json";
+
+static CURRENT_PREFERENCE: OnceLock<RwLock<LanguagePreference>> = OnceLock::new();
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -68,7 +71,21 @@ fn save_to(path: &std::path::Path, language: LanguagePreference) -> anyhow::Resu
     std::fs::write(path, data).context("write desktop language preference")
 }
 
+fn current_preference() -> &'static RwLock<LanguagePreference> {
+    CURRENT_PREFERENCE.get_or_init(|| RwLock::new(LanguagePreference::default()))
+}
+
+pub(crate) fn current() -> LanguagePreference {
+    current_preference()
+        .read()
+        .map(|preference| *preference)
+        .unwrap_or_default()
+}
+
 pub(crate) fn apply(language: LanguagePreference) {
+    if let Ok(mut preference) = current_preference().write() {
+        *preference = language;
+    }
     rust_i18n::set_locale(language.locale());
 }
 
