@@ -572,6 +572,16 @@ impl AccessOptions {
     }
 }
 
+#[derive(Debug, Args)]
+pub(super) struct PairingOptions {
+    /// Minutes to allow new pairings (1 to 525600). Paired devices stay authorized.
+    #[arg(long, default_value_t = 10)]
+    pub expires_in_minutes: u32,
+    /// Total pairings allowed (1 to 65535). Each gets its own limits.
+    #[arg(long, default_value_t = 1)]
+    pub max_devices: u16,
+}
+
 #[derive(Debug, Subcommand)]
 pub(super) enum RemoteCommand {
     /// Run a trusted reverse relay on loopback behind an HTTPS proxy.
@@ -586,6 +596,8 @@ pub(super) enum RemoteCommand {
         #[arg(long)]
         name: String,
         #[command(flatten)]
+        pairing: PairingOptions,
+        #[command(flatten)]
         access: AccessOptions,
         #[arg(long)]
         json: bool,
@@ -595,13 +607,15 @@ pub(super) enum RemoteCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Issue a one-time pairing link for this gateway.
+    /// Issue a time-limited pairing link for this gateway.
     Invite {
         /// Gateway root URL. Use HTTPS or, on a trusted network, HTTP with a loopback or private IP.
         #[arg(long)]
         url: String,
         #[arg(long)]
         name: String,
+        #[command(flatten)]
+        pairing: PairingOptions,
         #[command(flatten)]
         access: AccessOptions,
         #[arg(long)]

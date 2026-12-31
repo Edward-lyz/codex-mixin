@@ -789,8 +789,8 @@ connection.remote_link:
   en: "Pairing link"
   zh-CN: "Mixin 配对短链"
 connection.remote_hint:
-  en: "Paste a one-time link from your gateway. Leave the name blank to use its host. Models and quotas sync automatically."
-  zh-CN: "粘贴网关生成的一次性短链，名称留空时使用主机名。连接后自动同步模型和额度。"
+  en: "Paste a pairing link from your gateway. Leave the name blank to use its host. Models and quotas sync automatically."
+  zh-CN: "粘贴网关生成的配对短链，名称留空时使用主机名。连接后自动同步模型和额度。"
 connection.remote_address:
   en: "Remote gateway"
   zh-CN: "远程网关"
@@ -1773,8 +1773,8 @@ console.page.sharing:
   en: "Sharing"
   zh-CN: "共享"
 share.subtitle_idle:
-  en: "Share the gateway with your other devices through a single-use link"
-  zh-CN: "通过一次性短链把本地网关共享给其他设备"
+  en: "Share the gateway with your other devices through a pairing link"
+  zh-CN: "通过配对短链向其他设备分享本地网关"
 share.subtitle_connecting:
   en: "Sharing is active. Waiting for the relay to connect."
   zh-CN: "共享已开启，正在等待中继连接"
@@ -1791,14 +1791,14 @@ share.open_settings:
   en: "Open settings"
   zh-CN: "前往设置"
 share.devices_title:
-  en: "Shared devices"
-  zh-CN: "已授权设备"
+  en: "Invitations and devices"
+  zh-CN: "邀请与设备"
 share.devices_detail:
-  en: "Devices that redeemed a link from this connection. Revoke one to cut off its requests."
-  zh-CN: "通过本次分享的短链配对成功的设备。撤销后其请求会立即停止。"
+  en: "Manage pending invitations and revoke individual device access."
+  zh-CN: "管理待配对邀请，单独撤销设备授权。"
 share.no_devices:
-  en: "No device has redeemed a link yet."
-  zh-CN: "还没有设备使用短链配对。"
+  en: "No invitations or paired devices yet."
+  zh-CN: "暂无邀请或已配对设备。"
 connection.chatgpt_oauth:
   en: "ChatGPT OAuth sign-in"
   zh-CN: "ChatGPT OAuth 登录"
@@ -1890,11 +1890,11 @@ share.all:
   en: "All published models"
   zh-CN: "所有已发布模型"
 share.limits:
-  en: "All published models includes future additions."
-  zh-CN: "选择所有已发布模型时，后续发布的新模型也会共享。"
+  en: "All published models includes future additions. Each paired device has its own quota."
+  zh-CN: "所有已发布模型包含后续新增的模型。每台设备的额度独立计算。"
 share.concurrent:
-  en: "Concurrent requests"
-  zh-CN: "最大并发请求数"
+  en: "Concurrent requests per device"
+  zh-CN: "每台设备最大并发数"
 share.parallel:
   en: "%{n} concurrent"
   zh-CN: "并发 %{n}"
@@ -1919,12 +1919,33 @@ share.requests:
 share.invalid_limit:
   en: "Enter a positive concurrent request limit."
   zh-CN: "最大并发请求数须为正整数。"
+share.expiry_minutes:
+  en: "Valid for (minutes)"
+  zh-CN: "有效期（分钟）"
+share.max_devices:
+  en: "Maximum devices"
+  zh-CN: "最多配对设备数"
+share.presets:
+  en: "Presets"
+  zh-CN: "常用值"
+share.one_day:
+  en: "1 day"
+  zh-CN: "1 天"
+share.seven_days:
+  en: "7 days"
+  zh-CN: "7 天"
+share.invalid_expiry:
+  en: "Enter a whole number of minutes from 1 to %{max}."
+  zh-CN: "有效期须为 1 至 %{max} 分钟的整数。"
+share.invalid_devices:
+  en: "Enter a whole device count from 1 to %{max}."
+  zh-CN: "设备数须为 1 至 %{max} 的整数。"
 share.summary:
-  en: "Send links privately. One use within 10 minutes. Requests use your quota."
-  zh-CN: "请私下传递短链，10 分钟内有效，限用一次。调用消耗你的额度。"
+  en: "Send links privately. Requests from paired devices use your quota."
+  zh-CN: "请私下发送短链。已配对设备的请求会消耗你的额度。"
 share.recipient:
-  en: "Device name"
-  zh-CN: "设备名称"
+  en: "Link name"
+  zh-CN: "短链名称"
 share.recipient_hint:
   en: "Work laptop"
   zh-CN: "例如：工作电脑"
@@ -1934,9 +1955,6 @@ share.device:
 share.generate:
   en: "Create and copy link"
   zh-CN: "生成并复制短链"
-share.hint:
-  en: "One use per link, valid for 10 minutes."
-  zh-CN: "10 分钟内有效，每条短链只能配对一次。"
 share.start:
   en: "Start the local gateway to create sharing links."
   zh-CN: "启动本地网关后即可创建分享短链。"
@@ -1962,20 +1980,35 @@ share.invitation_title:
   en: "Invitation link"
   zh-CN: "邀请短链"
 share.invitation_waiting:
-  en: "Waiting for pairing"
-  zh-CN: "等待配对"
+  en: "Open for pairing"
+  zh-CN: "可配对"
 share.invitation_expired_pill:
   en: "Expired"
   zh-CN: "已过期"
 share.invitation_expires:
+  en: "Expires %{time}"
+  zh-CN: "%{time} 到期"
+share.invitation_countdown:
   en: "%{time} left"
   zh-CN: "剩余 %{time}"
+share.invitation_countdown_days:
+  en: "%{days}d %{time} left"
+  zh-CN: "剩余 %{days} 天 %{time}"
+share.invitation_pairings:
+  en: "%{paired}/%{max} used, %{remaining} left"
+  zh-CN: "已用 %{paired}/%{max}，剩余 %{remaining} 台"
 share.invitation_hint:
-  en: "Send this link privately. One use within 10 minutes."
-  zh-CN: "请私下发送给对方，10 分钟内有效，限用一次。"
+  en: "Send this link privately. Paired devices keep access after it expires."
+  zh-CN: "请私下发送短链。到期后，已配对设备可继续使用。"
 share.invitation_expired:
   en: "This link has expired. Create a new invitation."
   zh-CN: "短链已过期，请重新生成。"
+share.invitation_full_pill:
+  en: "Fully used"
+  zh-CN: "名额已用完"
+share.invitation_full:
+  en: "Create a new invitation to pair more devices."
+  zh-CN: "如需配对更多设备，请生成新短链。"
 share.copy_link:
   en: "Copy link"
   zh-CN: "复制短链"
@@ -1992,8 +2025,17 @@ share.revoke_confirm_title:
   en: "Revoke %{name}?"
   zh-CN: "撤销 %{name} 的授权？"
 share.revoke_confirm:
-  en: "Requests from this device stop immediately."
-  zh-CN: "该设备的请求会立即停止。"
+  en: "Requests from this device stop immediately. Its pairing slot remains used."
+  zh-CN: "该设备的请求会立即停止，已用配对名额不会返还。"
+share.revoke_invitation:
+  en: "Revoke invitation"
+  zh-CN: "撤销邀请"
+share.revoke_invitation_title:
+  en: "Revoke the invitation for %{name}?"
+  zh-CN: "撤销 %{name} 的邀请？"
+share.revoke_invitation_detail:
+  en: "The link will stop accepting new devices. Previously paired devices keep access."
+  zh-CN: "短链将停止接受新设备，已配对设备可继续使用。"
 share.refresh:
   en: "Refresh sharing"
   zh-CN: "刷新分享状态"
@@ -2009,9 +2051,6 @@ share.pending:
 share.paired:
   en: "Paired"
   zh-CN: "已配对"
-share.copied:
-  en: "Link copied. Waiting for pairing."
-  zh-CN: "短链已复制，等待对方配对"
 share.copy:
   en: "Copy again"
   zh-CN: "重新复制"

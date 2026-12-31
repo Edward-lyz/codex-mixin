@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 use std::time::Duration;
 
 use crate::config::devices;
-pub use crate::config::devices::{keys, list, revoke, revoke_key};
+pub use crate::config::devices::{InvitationOptions, keys, list, revoke, revoke_key};
 use crate::config::sharing::{Sharing, lan_ips};
 use crate::gateway_access::{AccessLimits, BudgetSource};
 use crate::provider::tunnel;
@@ -35,7 +35,12 @@ pub fn sharing_status(gateway_urls: &[String]) -> anyhow::Result<Value> {
     }))
 }
 
-pub async fn share(via: &str, name: &str, limits: AccessLimits) -> anyhow::Result<Value> {
+pub async fn share(
+    via: &str,
+    name: &str,
+    limits: AccessLimits,
+    invitation: InvitationOptions,
+) -> anyhow::Result<Value> {
     let target = if via == "community" {
         tunnel::COMMUNITY
     } else {
@@ -83,6 +88,7 @@ pub async fn share(via: &str, name: &str, limits: AccessLimits) -> anyhow::Resul
             &address,
             name,
             limits,
+            invitation,
             Some(crate::config::sharing::route_id(sharing.secret)),
         )
         .await
@@ -398,13 +404,19 @@ pub async fn usage_series(
 /// Resolve provider shares once when signing. A pinned vendor window may
 /// renew only from a fresh vendor measurement, never by resetting on error.
 pub async fn issue(name: &str, limits: AccessLimits, direct: bool) -> anyhow::Result<Value> {
-    issue_grant(name, limits, direct, None).await
+    issue_grant(
+        name,
+        limits,
+        (!direct).then(InvitationOptions::default),
+        None,
+    )
+    .await
 }
 
 async fn issue_grant(
     name: &str,
     mut limits: AccessLimits,
-    direct: bool,
+    invitation: Option<InvitationOptions>,
     share: Option<String>,
 ) -> anyhow::Result<Value> {
     if let Some(limit) = limits.max_concurrent {
@@ -506,7 +518,7 @@ async fn issue_grant(
         }
     }
     let name = name.to_owned();
-    tokio::task::spawn_blocking(move || devices::issue(&name, limits, meters, direct, share))
+    tokio::task::spawn_blocking(move || devices::issue(&name, limits, meters, invitation, share))
         .await?
 }
 
@@ -548,14 +560,20 @@ fn validate_route_members(selected: &std::collections::BTreeSet<String>) -> anyh
     Ok(())
 }
 
-pub async fn invite(url: &str, name: &str, limits: AccessLimits) -> anyhow::Result<Value> {
-    issue_link(url, name, limits, None).await
+pub async fn invite(
+    url: &str,
+    name: &str,
+    limits: AccessLimits,
+    invitation: InvitationOptions,
+) -> anyhow::Result<Value> {
+    issue_link(url, name, limits, invitation, None).await
 }
 
 async fn issue_link(
     url: &str,
     name: &str,
     limits: AccessLimits,
+    invitation: InvitationOptions,
     share: Option<String>,
 ) -> anyhow::Result<Value> {
     let root = remote::public_root(url.trim())?;
@@ -574,7 +592,7 @@ async fn issue_link(
         prefix.len() + remote::TICKET_LENGTH <= MAX_LINK_BYTES,
         "Mixin invitation is too long"
     );
-    let mut result = issue_grant(name, limits, false, share).await?;
+    let mut result = issue_grant(name, limits, Some(invitation), share).await?;
     let ticket = result
         .as_object_mut()
         .and_then(|obj| obj.remove("ticket"))
@@ -617,7 +635,7 @@ pub async fn status(id: &str) -> anyhow::Result<Value> {
     }))
 }
 
-/// Validate the local destination before consuming the one-time invitation.
+/// Validate the local destination before consuming a pairing slot.
 /// Once redeemed, persist the key before fetching any slow vendor metadata.
 pub async fn join(
     link: &str,

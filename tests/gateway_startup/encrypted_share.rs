@@ -380,6 +380,8 @@ async fn live_catalog_and_batched_stream() {
     };
     let mut publisher = start(host.path());
     wait_for_runtime(&host.path().join("runtime.json"), &mut publisher.0).await;
+    let validity_minutes = 5;
+    let issued_after = chrono::Utc::now().timestamp();
     let invite = cmd(host.path())
         .args([
             "remote",
@@ -388,6 +390,10 @@ async fn live_catalog_and_batched_stream() {
             "community",
             "--name",
             "test",
+            "--expires-in-minutes",
+            &validity_minutes.to_string(),
+            "--max-devices",
+            "1",
             "--json",
         ])
         .output()
@@ -399,6 +405,14 @@ async fn live_catalog_and_batched_stream() {
         String::from_utf8_lossy(&invite.stderr)
     );
     let issued: Value = serde_json::from_slice(&invite.stdout).unwrap();
+    let issued_before = chrono::Utc::now().timestamp();
+    let validity_seconds = validity_minutes * 60;
+    assert!(
+        ((issued_after + validity_seconds)..=(issued_before + validity_seconds))
+            .contains(&issued["expires_at"].as_i64().unwrap())
+    );
+    assert_eq!(issued["max_devices"], 1);
+    assert_eq!(issued["remaining_devices"], 1);
     let join = cmd(client.path())
         .env("TEST_INVITE", issued["link"].as_str().unwrap())
         .args([

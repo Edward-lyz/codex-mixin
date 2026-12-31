@@ -15,6 +15,10 @@ use super::cli::ChildSecret;
 const MAX_VALUE_CHARS: usize = 16_384;
 const MAX_LIST_ITEMS: usize = 512;
 const MAX_BENCHMARK_TIMEOUT_SECONDS: u64 = 3_600;
+// The CLI invitation flags allow up to one year and a u16 device count.
+const MAX_INVITE_MINUTES: u64 =
+    codex_mixin::application::provider::remote::InvitationOptions::MAX_MINUTES as u64;
+const MAX_INVITE_DEVICES: u64 = u16::MAX as u64;
 const SECRET_ENV_PREFIX: &str = "CODEX_MIXIN_PANEL_SECRET_";
 /// Literal values with this prefix would be expanded by the CLI from the
 /// panel's own environment, so they are rejected.
@@ -104,6 +108,8 @@ pub(super) enum PanelAction {
         #[serde(default)]
         url: String,
         via: Option<String>,
+        expires_in_minutes: Option<u64>,
+        max_devices: Option<u64>,
         limits: Option<codex_mixin::gateway_access::AccessLimits>,
     },
     RemoteUnshare,
@@ -723,9 +729,26 @@ impl PanelAction {
                 name,
                 url,
                 via,
+                expires_in_minutes,
+                max_devices,
                 limits,
                 community,
-            } => remote_invite_command(name, *community, url, via.as_deref(), limits.as_ref()),
+            } => {
+                let mut invocation =
+                    remote_invite_command(name, *community, url, via.as_deref(), limits.as_ref())?;
+                for (flag, value, max) in [
+                    ("expires-in-minutes", expires_in_minutes, MAX_INVITE_MINUTES),
+                    ("max-devices", max_devices, MAX_INVITE_DEVICES),
+                ] {
+                    if let Some(value) = value {
+                        if !(1..=max).contains(value) {
+                            return Err(format!("{flag} must be between 1 and {max}"));
+                        }
+                        invocation.push_value(flag, &value.to_string())?;
+                    }
+                }
+                Ok(invocation)
+            }
             Self::RemoteRevoke { id } => {
                 let mut invocation = CliInvocation::fixed(&["remote", "revoke"]);
                 invocation.push_id("device id", id)?;

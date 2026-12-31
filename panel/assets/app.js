@@ -2909,7 +2909,7 @@ function openAddProvider() {
     const interactiveOauth = definition.auth_mode === "local_oauth" || definition.browser_oauth;
     hint.hidden = !interactiveOauth && !remote;
     if (remote) {
-      hint.textContent = t("粘贴个人网关生成的一次性短链，名称留空时使用主机名。连接后自动同步模型和额度。");
+      hint.textContent = t("粘贴个人网关生成的配对短链，名称留空时使用主机名。连接后自动同步模型和额度。");
     } else if (definition.id === "copilot" || (definition.id === "openai" && deviceCodeSwitch.checked)) {
       hint.textContent = t("验证链接与一次性授权码会显示在执行输出中，在任意浏览器完成确认即可。");
     } else if (definition.id === "claude-code") {
@@ -5980,6 +5980,9 @@ function importBackup(button) {
 }
 
 const keysPage = { data: null, loading: false, error: null, created: null, request: 0, shareMethod: null, shareUrl: "" };
+const DEFAULT_INVITE_MINUTES = "10";
+const MAX_INVITE_MINUTES = 365 * 24 * 60;
+const MAX_INVITE_DEVICES = 65535;
 
 // The host validates IDs and selects the authoritative quota window. Both
 // issuance forms submit the same optional policy through the CLI.
@@ -6161,6 +6164,14 @@ function accessSummary(entry) {
     meters, !overview.length && !meters.length ? t("不限") : null);
 }
 
+function invitationStatus({ expires_at, paired_devices, max_devices, remaining_devices }) {
+  const expires = new Date(expires_at * 1000).toLocaleString(document.documentElement.lang || undefined);
+  return h("div", null,
+    h("div", { text: t("{0} 到期", expires) }),
+    Number.isInteger(max_devices) ? h("div", { class: "row-sub", text: t("已配对 {0} / {1} · 剩余 {2}",
+      numberFormat.format(paired_devices), numberFormat.format(max_devices), numberFormat.format(remaining_devices)) }) : null);
+}
+
 async function loadKeys() {
   const request = ++keysPage.request;
   keysPage.loading = true;
@@ -6246,6 +6257,20 @@ RENDERERS.keys = () => {
     keysPage.shareUrl = host.value;
   });
   const device = textInput("device", "", { required: true, maxlength: "64", placeholder: t("例如：工作笔记本") });
+  const expiry = selectControl("invite_expiry", [
+    [DEFAULT_INVITE_MINUTES, t("10 分钟")], ["60", t("1 小时")], ["1440", t("1 天")], ["10080", t("7 天")],
+    ["custom", t("自定义时长")],
+  ], DEFAULT_INVITE_MINUTES);
+  const expiryChoice = expiry.querySelector("select");
+  const customMinutes = textInput("expires_in_minutes", DEFAULT_INVITE_MINUTES,
+    { type: "number", min: 1, max: MAX_INVITE_MINUTES, step: 1, required: true, disabled: true });
+  const customExpiry = field(t("自定义时长（分钟）"), customMinutes);
+  customExpiry.hidden = true;
+  expiryChoice.addEventListener("change", () => {
+    customExpiry.hidden = expiryChoice.value !== "custom";
+    customMinutes.disabled = customExpiry.hidden;
+  });
+  const deviceCount = textInput("max_devices", "1", { type: "number", min: 1, max: MAX_INVITE_DEVICES, step: 1, required: true });
   const addresses = keysPage.data?.gateway_urls || [];
   const addressField = h("div", { class: "gateway-address" }, field(t("网关地址"), host),
     addresses.length ? h("div", { class: "card-actions", role: "group", "aria-label": t("可选网关地址") },
@@ -6311,7 +6336,9 @@ RENDERERS.keys = () => {
   const remote = h("form", { class: "form" },
     field(t("分享方式"), mode), privacy, relayWarning,
     activeMethod ? h("div", { class: "card-actions" }, t(sharing.connected ? "分享已连接" : "分享连接中"), stop) : null,
-    addressField, field(t("设备名称"), device),
+    addressField, field(t("短链名称"), device),
+    h("div", { class: "form-row" }, field(t("配对有效期"), expiry), field(t("最多配对设备数"), deviceCount)),
+    customExpiry, h("p", { class: "field-hint", text: t("每台设备独立计算额度和并发。短链到期不影响已配对设备，撤销设备不退还名额。") }),
     deviceScope.editor,
     h("div", { class: "card-actions" }, invite), notice);
   remote.addEventListener("submit", async (event) => {
@@ -6323,15 +6350,18 @@ RENDERERS.keys = () => {
     else if (picker.value === "direct") destination = { url: host.value.trim() };
     else if (picker.value.startsWith("direct:")) destination = { url: picker.value.slice("direct:".length) };
     else destination = { via: picker.value };
-    const result = await runAction(invite, "remote_invite", { name: device.value.trim(), ...destination, ...access },
-      { ok: t("已生成配对短链"), inline: notice });
+    const result = await runAction(invite, "remote_invite", {
+      name: device.value.trim(), ...destination, ...access,
+      expires_in_minutes: Number(expiryChoice.value === "custom" ? customMinutes.value : expiryChoice.value),
+      max_devices: deviceCount.valueAsNumber,
+    }, { ok: t("已生成配对短链"), inline: notice });
     if (!result?.json?.link || state.page !== "keys") return;
     const session = panelSession;
-    const { link, expires_at } = result.json;
-    const value = textInput("link", link, { readonly: true, spellcheck: "false", autocomplete: "off" });
+    const { link } = result.json;
+    const value = textInput("link", link, { readonly: true, "aria-label": t("Mixin 配对短链") });
     const copy = h("button", { type: "button", class: "btn btn-primary", text: t("复制"), onclick: () => copyText(link) });
     openSheet(t("Mixin 配对短链"), h("div", { class: "form" },
-      field(t("只能使用一次，{0} 前有效", new Date(expires_at * 1000).toLocaleTimeString()), value),
+      value, invitationStatus(result.json),
       accessSummary(result.json),
       link.startsWith(COMMUNITY_LINK_SCHEME) ? h("p", { class: "issue", text: communityRelayWarning() }) : null,
       h("p", { class: "muted", text: t("在另一台电脑的新增服务商中选择 Remote Mixin，粘贴此短链。") }),
@@ -6343,20 +6373,24 @@ RENDERERS.keys = () => {
   });
   const devices = keysPage.data?.devices || [];
   if (devices.length) remote.append(h("div", { class: "table-wrap" }, h("table", { class: "table" },
-    h("thead", null, h("tr", null, ...[t("设备名称"), t("状态"), t("访问限制"), ""].map((text) => h("th", { scope: "col", text })))),
+    h("thead", null, h("tr", null, ...[t("设备或短链"), t("状态"), t("访问限制"), ""].map((text) => h("th", { scope: "col", text })))),
     h("tbody", null, ...devices.map((entry) => {
-      const revoke = h("button", { class: "btn btn-sm btn-danger", type: "button", "data-action": "", text: t("吊销"),
-        "aria-label": t("吊销 {0}", entry.name) });
+      const paired = entry.status === "paired";
+      const revokeTitle = paired ? t("吊销设备") : t("吊销短链");
+      const revoke = h("button", { class: "btn btn-sm btn-danger", type: "button", "data-action": "", text: revokeTitle,
+        "aria-label": `${revokeTitle} · ${entry.name}` });
       revoke.addEventListener("click", async () => {
+        const detail = paired ? t("「{0}」的设备授权将立即失效。", entry.name)
+          : t("「{0}」将停止接受新配对，已配对的设备仍可使用。", entry.name);
         const result = await runAction(revoke, "remote_revoke", { id: entry.id }, {
-          ok: t("已吊销"), confirm: [t("吊销设备"), t("「{0}」的短链和设备授权将立即失效。", entry.name), t("吊销")],
+          ok: t("已吊销"), confirm: [revokeTitle, detail, t("吊销")],
         });
         if (result) await loadKeys();
       });
       return h("tr", null, h("td", null, h("div", { class: "card-actions" },
-        entry.paired_at ? h("img", { src: "/logo.png", alt: "", width: 18, height: 18 }) : null,
+        paired ? h("img", { src: "/logo.png", alt: "", width: 18, height: 18 }) : null,
         entry.name)),
-        h("td", { text: entry.paired_at ? t("已配对") : t("待配对，{0} 到期", new Date(entry.expires_at * 1000).toLocaleTimeString()) }),
+        h("td", null, paired ? t("已配对") : invitationStatus(entry)),
         h("td", null, accessSummary(entry)),
         h("td", { class: "r" }, revoke));
     })))));

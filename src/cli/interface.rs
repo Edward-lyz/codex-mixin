@@ -39,6 +39,7 @@ fn capabilities() -> Value {
             "config_relocation": true,
             "structured_errors": true,
             "remote_mixin": true,
+            "remote_invite_options": true,
             "remote_usage": true,
             "remote_access_limits": true,
             "login_stdio": true,

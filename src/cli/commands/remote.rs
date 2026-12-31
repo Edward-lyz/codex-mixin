@@ -35,10 +35,13 @@ pub(in crate::cli) async fn run(command: RemoteCommand) -> anyhow::Result<()> {
         RemoteCommand::Share {
             via,
             name,
+            pairing,
             access,
             json,
         } => {
-            let invite = remote::share(&via, &name, access.parse_limits()?).await?;
+            let options =
+                remote::InvitationOptions::new(pairing.expires_in_minutes, pairing.max_devices)?;
+            let invite = remote::share(&via, &name, access.parse_limits()?, options).await?;
             print_invitation(&invite, json);
         }
         RemoteCommand::Unshare { json } => {
@@ -50,10 +53,13 @@ pub(in crate::cli) async fn run(command: RemoteCommand) -> anyhow::Result<()> {
         RemoteCommand::Invite {
             url,
             name,
+            pairing,
             access,
             json,
         } => {
-            let invite = remote::invite(&url, &name, access.parse_limits()?).await?;
+            let options =
+                remote::InvitationOptions::new(pairing.expires_in_minutes, pairing.max_devices)?;
+            let invite = remote::invite(&url, &name, access.parse_limits()?, options).await?;
             print_invitation(&invite, json);
         }
         RemoteCommand::Join {
@@ -166,8 +172,13 @@ pub(in crate::cli) async fn run(command: RemoteCommand) -> anyhow::Result<()> {
                 );
             } else {
                 for device in devices {
+                    let progress = device["max_devices"]
+                        .as_u64()
+                        .filter(|&max| max > 1)
+                        .map(|max| format!(" ({}/{max})", device["paired_devices"]))
+                        .unwrap_or_default();
                     println!(
-                        "{}  {}  {}",
+                        "{}  {}{progress}  {}",
                         device["id"].as_str().unwrap_or_default(),
                         device["status"].as_str().unwrap_or_default(),
                         device["name"].as_str().unwrap_or_default()

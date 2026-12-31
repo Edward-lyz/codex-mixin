@@ -30,6 +30,8 @@ pub struct ShareDevice {
     pub id: String,
     pub name: String,
     pub paired_at: Option<i64>,
+    #[serde(flatten)]
+    pub invitation: InvitationDetails,
     pub limits: ShareLimits,
     pub meters: Vec<ShareMeter>,
 }
@@ -72,8 +74,16 @@ pub struct ShareModel {
 pub struct Invitation {
     pub link: String,
     pub id: String,
-    #[serde(default)]
+    #[serde(flatten)]
+    pub details: InvitationDetails,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct InvitationDetails {
     pub expires_at: Option<i64>,
+    pub max_devices: Option<u32>,
+    pub paired_devices: Option<u32>,
+    pub remaining_devices: Option<u32>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -352,6 +362,8 @@ pub struct Interface {
 pub struct InterfaceCapabilities {
     #[serde(default)]
     pub config_relocation: bool,
+    #[serde(default)]
+    pub remote_invite_options: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]

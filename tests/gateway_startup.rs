@@ -37,6 +37,8 @@ mod ducx;
 mod encrypted_share;
 #[path = "gateway_startup/grant_history.rs"]
 mod grant_history;
+#[path = "gateway_startup/invitations.rs"]
+mod invitations;
 #[cfg(target_os = "linux")]
 #[path = "gateway_startup/managed_retirement.rs"]
 mod managed_retirement;
@@ -3573,6 +3575,7 @@ async fn remote_mixin_pairs_once_and_revokes_live_model_and_quota_access() {
             .status(),
         StatusCode::UNAUTHORIZED
     );
+    let issued_after = chrono::Utc::now().timestamp();
     let invitation = common::tokio_cli(server.path())
         .args([
             "--no-tui", "remote", "invite", "--url", &root, "--name", "laptop", "--json",
@@ -3582,6 +3585,15 @@ async fn remote_mixin_pairs_once_and_revokes_live_model_and_quota_access() {
         .unwrap();
     assert!(invitation.status.success());
     let invitation: Value = serde_json::from_slice(&invitation.stdout).unwrap();
+    let issued_before = chrono::Utc::now().timestamp();
+    let default_validity_seconds = 10 * 60;
+    assert!(
+        ((issued_after + default_validity_seconds)..=(issued_before + default_validity_seconds))
+            .contains(&invitation["expires_at"].as_i64().unwrap())
+    );
+    assert_eq!(invitation["max_devices"], 1);
+    assert_eq!(invitation["paired_devices"], 0);
+    assert_eq!(invitation["remaining_devices"], 1);
     let link = invitation["link"].as_str().unwrap();
     let join = |id: &str| {
         let mut cmd = common::tokio_cli(laptop.path());
