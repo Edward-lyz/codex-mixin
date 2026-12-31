@@ -236,7 +236,17 @@ fn terminate_process(
 ) -> anyhow::Result<bool> {
     let managed = codex_mixin::platform::supports_listener_retirement_before_process_exit()
         && records.has_managed_listener(pid)?;
-    records.ensure_current()?;
+    let current = read_records()?;
+    // The native stop can retire this owner between the PID probe and TERM.
+    // Accept only a confirmed process exit and a still-vacant, unlocked slot.
+    if current.runtime.is_none()
+        && current.daemon.is_none()
+        && wait_for_process_exit(pid, GRACEFUL_STOP_ATTEMPTS)?
+        && crate::cli::runtime::listener_slot_is_vacant()?
+    {
+        return Ok(false);
+    }
+    records.ensure_same_owner(&current)?;
     send_signal(pid, "TERM")?;
     if wait_for_process_exit(pid, graceful_attempts)? {
         return Ok(false);
@@ -247,7 +257,7 @@ fn terminate_process(
         if wait_for_process_exit(pid, FORCED_STOP_ATTEMPTS)? {
             return Ok(false);
         }
-        if managed && crate::cli::runtime::managed_listener_retired()? {
+        if managed && crate::cli::runtime::listener_slot_is_vacant()? {
             return Ok(false);
         }
         return Err(error);

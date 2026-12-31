@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Linux boundary fixture: only systemctl is mocked; clients and gateways are real."""
 
-import json, os, pathlib, shlex, signal, socket, subprocess, sys, time
+import fcntl, json, os, pathlib, shlex, signal, socket, subprocess, sys, time
 import urllib.error, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 
 P = pathlib.Path
+RETIRING_PID = 999999937
 
 
 def until(check, limit=20):
@@ -31,6 +32,8 @@ def systemctl(args):
         if not job.exists():
             return False
         pid, runtime = json.loads(job.read_text())
+        if pid == RETIRING_PID and (root / "retiring").exists():
+            return not (root / "booted-out").exists()
         try:
             return json.loads(P(runtime).read_text())["pid"] == pid and (
                 P(f"/proc/{pid}/stat").read_text().split(") ", 1)[1][0] != "Z"
@@ -50,6 +53,14 @@ def systemctl(args):
     if pause.exists() and pause.read_text() in ("", os.environ["CODEX_GATEWAY_CONFIG"]):
         (root / ("entered-" + op)).touch()
         until(lambda: not pause.exists())
+    if op == "stop" and (root / "retiring").exists():
+        # Model a native bootout that returns before the process exits.
+        job.unlink()
+        (root / "booted-out").touch()
+        replacement = root / "next-owner"
+        if replacement.exists():
+            replacement.replace(os.environ["CODEX_GATEWAY_RUNTIME_FILE"])
+        return
     if op == "stop" and active():
         pid, runtime = json.loads(job.read_text())
         job.unlink()
@@ -88,7 +99,7 @@ def systemctl(args):
         job.write_text(json.dumps([child.pid, str(runtime)]))
 
 
-def run(cli, root):
+def run(cli, root, scenario="handoff"):
     home = root / "home"
     home.mkdir()
     shim = root / "systemctl"
@@ -230,6 +241,60 @@ def run(cli, root):
         except urllib.error.HTTPError as e:
             return e.code, e.read(), e.headers.get("Retry-After")
 
+    def check_managed_restart(old_a, old_b, bind):
+        # Deterministically retire the old PID after the controller's liveness
+        # probe but before its identity recheck. All other listeners are real.
+        kill = root / "kill"
+        kill.write_text(f"""#!/bin/sh
+r=$HANDOFF_FIXTURE
+if [ "$2" = "{RETIRING_PID}" ]; then
+    if [ "$1" != -0 ]; then echo "$@" >> "$r/unexpected-signals"; exit 1; fi
+    [ -e "$r/booted-out" ] || exit 0
+    mode=$(cat "$r/retiring")
+    if [ ! -e "$r/first-probe" ]; then
+        touch "$r/first-probe"
+        if [ "$mode" != successor ]; then rm -f "$CODEX_GATEWAY_RUNTIME_FILE"; fi
+        exit 0
+    fi
+    [ "$mode" = live ]; exit $?
+fi
+if [ "$1" != -0 ] && [ "$2" = "{old_a['pid']}" ]; then
+    echo "$@" >> "$r/unexpected-signals"; exit 1
+fi
+exec /bin/kill "$@"
+""")
+        kill.chmod(0o700)
+        record = b / "runtime.json"
+        for mode in ("exit", "successor", "locked", "live"):
+            output(stop(b))
+            record.write_text(json.dumps(dict(old_b, pid=RETIRING_PID)))
+            (root / "job").write_text(json.dumps([RETIRING_PID, str(record)]))
+            (root / "retiring").write_text(mode)
+            if mode == "successor":
+                # Simulate a distinct, still-serving owner publishing during bootout.
+                (root / "next-owner").write_text(json.dumps(old_a))
+            before = (root / "operations").read_text().splitlines()
+            with (b / "runtime.json.lock").open("a") as lock:
+                if mode == "locked":
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                result = command(b, "--json-errors", "service", "restart", "--managed", "--json")
+                out = output(result, success=(mode == "exit"))
+            after = (root / "operations").read_text().splitlines()[len(before):]
+            assert not (root / "unexpected-signals").exists() and (root / "first-probe").exists()
+            assert req(old_a["bind"])[0] == 200 and runtime(a)["pid"] == old_a["pid"]
+            if mode == "exit":
+                report = json.loads(out)
+                assert report["gateway"] == "running" and report["bind"] == bind
+                assert report["pid"] != RETIRING_PID and req(bind)[0] == 200 and after == ["stop", "start"]
+            else:
+                assert after == ["stop"], (mode, after)
+                if mode == "successor":
+                    assert runtime(b) == old_a
+                    record.unlink()
+            for name in ("retiring", "first-probe", "booted-out"):
+                (root / name).unlink()
+        kill.unlink()
+
     foreground = None
     try:
         output(command(b, "service", "autostart", "enable"))
@@ -238,6 +303,9 @@ def run(cli, root):
         foreground = command(a, "start", background=True)
         until(lambda: (a / "runtime.json").exists())
         old_a = older(a)
+        if scenario == "managed-restart":
+            check_managed_restart(old_a, old_b, bind)
+            return
         operations = (root / "operations").read_text()
         output(handoff(a))
         assert runtime(a)["pid"] == old_a["pid"] and runtime(b)["pid"] == old_b["pid"]
@@ -450,4 +518,4 @@ if __name__ == "__main__":
     if sys.argv[1] == "--user":
         systemctl(sys.argv[2:])
     else:
-        run(sys.argv[1], P(sys.argv[2]))
+        run(sys.argv[1], P(sys.argv[2]), *sys.argv[3:])

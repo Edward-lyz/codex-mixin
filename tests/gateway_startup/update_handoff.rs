@@ -174,6 +174,17 @@ async fn desktop_upgrade_leaves_an_independent_foreground_gateway_in_place() {
 #[cfg(target_os = "linux")]
 #[test]
 fn manager_upgrade_restarts_once_preserves_other_profiles_and_retries_unless_stopped() {
+    run_manager_fixture("handoff");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn managed_restart_accepts_only_a_vacated_owner_after_native_stop() {
+    run_manager_fixture("managed-restart");
+}
+
+#[cfg(target_os = "linux")]
+fn run_manager_fixture(scenario: &str) {
     let directory = tempfile::tempdir().unwrap();
     let cli = common::cli(directory.path());
     let mut harness = std::process::Command::new("python3");
@@ -185,6 +196,7 @@ fn manager_upgrade_restarts_once_preserves_other_profiles_and_retries_unless_sto
         ))
         .arg(cli.get_program())
         .arg(directory.path())
+        .arg(scenario)
         .output()
         .unwrap();
     assert!(
