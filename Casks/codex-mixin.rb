@@ -1,11 +1,11 @@
 cask "codex-mixin" do
   arch arm: "aarch64", intel: "x86_64"
 
-  version "1.1.1"
-  sha256 arm:   "90d13c43321d9d82130f591884d4c0c992baf6c6bb0984842e088e5a6af3f3a4",
-         intel: "fdf96a43bad0fd93c2f375ed8da331f7d7e31c0a049d1b0b34ff052bc11929ad"
+  version "1.1.2"
+  sha256 arm:   "1c5c5109281af90396c9cf2eaa606d4efa1cdae7eec8b26b38456899873f541b",
+         intel: "033e31101f0d95d11c130d7f22c0e1725330d4c407734e49d38f58d633c64a8e"
 
-  url "https://github.com/Edward-lyz/codex-mixin/releases/download/v1.1.1/codex-mixin-#{version}-#{arch}-apple-darwin.dmg"
+  url "https://github.com/Edward-lyz/codex-mixin/releases/download/v1.1.2/codex-mixin-#{version}-#{arch}-apple-darwin.dmg"
   name "Codex Mixin"
   desc "Menu bar app for the Codex Mixin model gateway"
   homepage "https://github.com/Edward-lyz/codex-mixin"
