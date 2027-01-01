@@ -10,6 +10,10 @@ publish = false
 # dependency tree never enters the gateway build, lockfile or CI gates.
 [workspace]
 
+[workspace.dependencies]
+# Define the Kit minor once; each target adds only its backend features.
+gpui-kit = { version = "~1.2", default-features = false }
+
 [lints.rust]
 unsafe_code = "forbid"
 
@@ -26,7 +30,7 @@ gpui-fast = ["gpui-kit/gpui-fast"]
 [dependencies]
 # Keep GPUI upgrades explicit: Kit minors can change the underlying window APIs.
 # Keep X11 alongside Wayland on Linux. Backend selection is target-specific below.
-gpui-kit = { version = "~1.2", default-features = false, features = ["component", "assets", "x11"] }
+gpui-kit = { workspace = true, features = ["component", "assets", "x11"] }
 anyhow = "1.0"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 dirs = "6"
@@ -50,7 +54,7 @@ base64 = "0.23.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # macOS stays on GPUI Fast to retain the accesskit_macos >= 0.27.2 KVO fix.
-gpui-kit = { version = "~1.0", default-features = false, features = ["gpui-fast"] }
+gpui-kit = { workspace = true, features = ["gpui-fast"] }
 block2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSScreen", "NSWindow", "objc2-core-foundation"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSBundle", "NSGeometry", "NSString", "NSUserDefaults", "NSUUID"] }
@@ -60,7 +64,7 @@ objc2 = "0.6"
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 # Windows and Linux default to Zed's upstream GPUI (`gpui-pre` / gpui 0.3.0),
 # avoiding the Windows lost VSync wakeup regression in gpui-fast-windows 0.1.23.
-gpui-kit = { version = "~1.0", default-features = false, features = ["gpui-pre"] }
+gpui-kit = { workspace = true, features = ["gpui-pre"] }
 
 # Build scripts run on the host; Windows packages are built on Windows.
 [target.'cfg(windows)'.dependencies]
