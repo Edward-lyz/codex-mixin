@@ -267,7 +267,7 @@ jobs:
             echo "::error::Release tag moved during the build"
             exit 1
           fi
-      - uses: docker/build-push-action@v6
+      - uses: docker/build-push-action@v7
         with:
           context: .
           platforms: linux/amd64,linux/arm64
