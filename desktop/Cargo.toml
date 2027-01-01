@@ -26,7 +26,7 @@ gpui-fast = ["gpui-kit/gpui-fast"]
 [dependencies]
 # Keep GPUI upgrades explicit: Kit minors can change the underlying window APIs.
 # Keep X11 alongside Wayland on Linux. Backend selection is target-specific below.
-gpui-kit = { version = "~1.0", default-features = false, features = ["component", "assets", "x11"] }
+gpui-kit = { version = "~1.2", default-features = false, features = ["component", "assets", "x11"] }
 anyhow = "1.0"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 dirs = "6"
