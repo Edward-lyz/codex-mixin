@@ -64,7 +64,7 @@ gpui-kit = { version = "~1.0", default-features = false, features = ["gpui-pre"]
 
 # Build scripts run on the host; Windows packages are built on Windows.
 [target.'cfg(windows)'.dependencies]
-windows-registry = "0.6.1"
+windows-registry = "0.101.0"
 
 [target."cfg(windows)".build-dependencies]
 winresource = "0.1.34"
