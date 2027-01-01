@@ -45,5 +45,5 @@ notify-rust = "=4.19.0"
 tauri-winrt-notification = "=0.8.1"
 win-handles-sys = "=0.1.1"
 windows-permissions = "=0.2.4"
-windows-registry = "=0.100.0"
+windows-registry = "=0.101.0"
 winsafe = { version = "=0.0.29", features = ["kernel", "taskschd"] }
