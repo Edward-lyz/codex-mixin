@@ -9,7 +9,10 @@ use axum::{
     http::{Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use std::sync::{Arc, Mutex, Weak};
+use std::{
+    sync::{Arc, Mutex, Weak},
+    time::Duration,
+};
 use tokio::sync::watch::Receiver;
 async fn forward(
     mut routes: Receiver<Router>,
@@ -108,16 +111,34 @@ async fn publish_route(
         let pause = result
             .as_ref()
             .err()
-            .and_then(|e| e.downcast_ref::<tunnel::BudgetPause>())
-            .map(|p| std::time::Duration::from_secs(p.0));
-        let wait = pause.unwrap_or(delay);
+            .and_then(|e| e.downcast_ref::<tunnel::RelayPause>());
+        let status = pause.map(|p| p.status);
+        let conflict = status == Some(StatusCode::CONFLICT);
+        // A second publisher can stay online indefinitely. Back off to two
+        // heartbeat periods on conflict, but recover ordinary outages faster.
+        let cap = if conflict {
+            mux::HEARTBEAT * 2
+        } else {
+            super::MAX_BACKOFF
+        };
+        let mut wait = delay.min(cap);
+        if let Some(pause) = pause {
+            wait = wait.max(Duration::from_secs(pause.seconds));
+        }
+        if conflict {
+            // Spread simultaneous restarts by up to a quarter of the wait.
+            // Jitter is additive so it cannot undercut Retry-After.
+            let fraction = f64::from(uuid::Uuid::new_v4().as_bytes()[0]) / f64::from(u8::MAX);
+            wait += wait.mul_f64(fraction / 4.0);
+        }
         tracing::warn!(
             ?relay,
             seconds = wait.as_secs(),
-            daily_budget = pause.is_some(),
+            status = status.map(|s| s.as_u16()),
+            daily_budget = status == Some(StatusCode::TOO_MANY_REQUESTS),
             "community relay reconnect scheduled"
         );
         tokio::time::sleep(wait).await;
-        delay = (delay * 2).min(super::MAX_BACKOFF);
+        delay = (delay * 2).min(cap);
     }
 }

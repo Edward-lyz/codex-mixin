@@ -4,7 +4,7 @@ use super::websocket_proxy::{FirstHop, WebSocketProxy};
 use anyhow::{Context, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use bytes::Bytes;
-use hyper::client::conn::http2::SendRequest;
+use hyper::{StatusCode, client::conn::http2::SendRequest};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName};
 use serde::{Deserialize, Serialize};
@@ -53,9 +53,12 @@ pub(crate) const IDLE: Duration = Duration::from_secs(2400);
 pub(crate) static ACTIVITY: LazyLock<tokio::sync::broadcast::Sender<Activity>> =
     LazyLock::new(|| tokio::sync::broadcast::channel(32).0);
 
-#[derive(Debug, thiserror::Error)]
-#[error("community relay daily budget exhausted; retry in {0} seconds")]
-pub(crate) struct BudgetPause(pub u64);
+#[derive(Clone, Copy, Debug, thiserror::Error)]
+#[error("community relay returned {status}; retry in {seconds} seconds")]
+pub(crate) struct RelayPause {
+    pub(crate) status: StatusCode,
+    pub(crate) seconds: u64,
+}
 // This origin must never resolve through ordinary DNS, including on old clients.
 const INTERNAL: &str = "https://relay.mixin.invalid/";
 const SERVER_NAME: &str = "relay.mixin.invalid";
@@ -250,18 +253,27 @@ pub(crate) async fn socket(relay: Relay, path: &str) -> anyhow::Result<Socket> {
     )
     .await
     .map_err(|error| {
-        if let tokio_tungstenite_proxy::tungstenite::Error::Http(reply) = &error
-            && reply.status().as_u16() == 429
-            && let Some(seconds) = reply
-                .headers()
-                .get("retry-after")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.parse::<u64>().ok())
-        {
-            // The daily reset is never more than one day away.
-            return anyhow::Error::new(BudgetPause(seconds.clamp(1, 86_400)));
-        }
-        anyhow::Error::new(error)
+        let tokio_tungstenite_proxy::tungstenite::Error::Http(reply) = &error else {
+            return anyhow::Error::new(error);
+        };
+        let status = reply.status();
+        let after = reply
+            .headers()
+            .get(hyper::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok());
+        let seconds = match (status, after) {
+            // The daily reset is never more than one day away. A full room
+            // also returns 429, but without a daily reset header.
+            (StatusCode::TOO_MANY_REQUESTS, Some(n)) => n.clamp(1, 86_400),
+            // A transient failure cannot silence one route past the
+            // relay's maximum one-minute rebalance cooldown.
+            // Both relays use a five-second offline interval.
+            (StatusCode::SERVICE_UNAVAILABLE, n) => n.unwrap_or(5).clamp(1, 60),
+            (StatusCode::CONFLICT, n) => n.unwrap_or(1).clamp(1, 60),
+            _ => return anyhow::Error::new(error),
+        };
+        anyhow::Error::new(RelayPause { status, seconds })
     })?;
     Ok(socket)
 }
@@ -388,8 +400,8 @@ struct Live {
 struct Channel {
     live: Arc<OnceCell<Live>>,
     history: codec::History,
-    // A 429 on one service must not suppress the other for the whole day.
-    retry: [Option<Instant>; 2],
+    // Keep both the deadline and its cause local to this pin and route.
+    retry: [Option<(Instant, StatusCode)>; 2],
     probe: Option<Instant>,
     last: Option<Instant>,
 }
@@ -406,7 +418,7 @@ async fn channel(pin: &str) -> anyhow::Result<Live> {
                         .retry
                         .iter()
                         .flatten()
-                        .any(|end| *end > Instant::now())
+                        .any(|(end, _)| *end > Instant::now())
                         || cached.live.initialized()
                         || cached.last.is_some_and(|at| at.elapsed() < IDLE)
                 })
@@ -433,7 +445,7 @@ async fn channel(pin: &str) -> anyhow::Result<Live> {
             .get()
             .is_some_and(|live| live.relay == Relay::Cloudflare)
             && relays().contains(&Relay::Oracle)
-            && cached.retry[Relay::Oracle as usize].is_none_or(|until| until <= Instant::now())
+            && cached.retry[Relay::Oracle as usize].is_none_or(|(until, _)| until <= Instant::now())
             && cached.probe.is_none_or(|at| at <= Instant::now())
         {
             cached.probe = Some(Instant::now() + PROBE_INTERVAL);
@@ -460,7 +472,7 @@ async fn channel(pin: &str) -> anyhow::Result<Live> {
             // Select a verified channel before dispatch. Never replay a model
             // request or a one-time pairing ticket after sending its body.
             let mut failure = None;
-            let mut pause = None;
+            let mut pause: Option<RelayPause> = None;
             for &relay in relays() {
                 match dial(pin, relay, &slot, &cell).await {
                     Ok(live) => {
@@ -471,15 +483,19 @@ async fn channel(pin: &str) -> anyhow::Result<Live> {
                         return Ok(live);
                     }
                     Err(error) => {
-                        if let Some(wait) = error.downcast_ref::<BudgetPause>() {
-                            pause = Some(pause.map_or(wait.0, |s: u64| s.min(wait.0)));
+                        if let Some(wait) = error.downcast_ref::<RelayPause>() {
+                            if pause.is_none_or(|old| wait.seconds < old.seconds) {
+                                pause = Some(*wait);
+                            }
                         } else {
                             failure = Some(error);
                         }
                     }
                 }
             }
-            Err(failure.unwrap_or_else(|| BudgetPause(pause.unwrap_or(1)).into()))
+            Err(failure
+                .or_else(|| pause.map(anyhow::Error::new))
+                .context("no community relay configured")?)
         })
         .await?;
     Ok(live.clone())
@@ -496,10 +512,15 @@ async fn dial(
     slot: &Session,
     cell: &Arc<OnceCell<Live>>,
 ) -> anyhow::Result<Live> {
-    if let Some(until) = slot.lock().await.retry[relay as usize]
+    if let Some((until, status)) = slot.lock().await.retry[relay as usize]
         && let Some(remaining) = until.checked_duration_since(Instant::now())
+        && !remaining.is_zero()
     {
-        return Err(BudgetPause(remaining.as_secs().max(1)).into());
+        return Err(RelayPause {
+            status,
+            seconds: remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0),
+        }
+        .into());
     }
     let result = tokio::time::timeout(ROUTE_TIMEOUT, async {
         let ws = socket(relay, &format!("client/{pin}")).await?;
@@ -508,10 +529,12 @@ async fn dial(
     .await
     .context("community relay handshake timed out")?;
     if let Err(error) = &result
-        && let Some(pause) = error.downcast_ref::<BudgetPause>()
+        && let Some(pause) = error.downcast_ref::<RelayPause>()
     {
-        slot.lock().await.retry[relay as usize] =
-            Some(Instant::now() + Duration::from_secs(pause.0));
+        slot.lock().await.retry[relay as usize] = Some((
+            Instant::now() + Duration::from_secs(pause.seconds),
+            pause.status,
+        ));
     }
     result
 }

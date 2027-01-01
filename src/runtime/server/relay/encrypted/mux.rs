@@ -38,7 +38,7 @@ const MAX_RECORDS: usize = 64;
 // adjacent bursts without blocking unrelated slots on a paused reader.
 const INBOUND: usize = 2 * tunnel::FRAME;
 // Cloudflare answers protocol pings without waking a hibernating object.
-const HEARTBEAT: Duration = Duration::from_secs(60);
+pub(super) const HEARTBEAT: Duration = Duration::from_secs(60);
 
 struct Slot {
     input: DuplexStream,
@@ -216,14 +216,16 @@ pub(super) async fn run(
         let mut heartbeat = tokio::time::interval_at(Instant::now() + HEARTBEAT, HEARTBEAT);
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            tokio::select! {
+            let packet = tokio::select! {
                 biased;
                 _ = heartbeat.tick() => {
                     ensure!(!awaiting.swap(true,Ordering::Relaxed), "relay heartbeat expired");
-                    sink.send(Message::Ping(Bytes::new())).await?;
+                    Message::Ping(Bytes::new())
                 }
-                message = rx.recv() => sink.send(message.context("relay writer closed")?).await?,
-            }
+                message = rx.recv() => message.context("relay writer closed")?,
+            };
+            // A stalled write must not prevent the next heartbeat forever.
+            tokio::time::timeout(HEARTBEAT, sink.send(packet)).await??;
         }
     };
     let read = async {

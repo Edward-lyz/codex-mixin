@@ -19,6 +19,25 @@ static TLS_TRUST_NOTIFIED: AtomicBool = AtomicBool::new(false);
 
 impl IntoResponse for GatewayError {
     fn into_response(self) -> Response {
+        // Both relay routes were considered before dispatch. Preserve the
+        // selected cooldown for HTTP callers without exposing the WS error,
+        // pin, response body or headers supplied by a relay.
+        if let GatewayError::Other(inner) = &self
+            && let Some(pause) = inner.downcast_ref::<crate::provider::tunnel::RelayPause>()
+        {
+            tracing::warn!(
+                status = pause.status.as_u16(),
+                seconds = pause.seconds,
+                "community relay temporarily unavailable"
+            );
+            let message = ErrorReason::from_status(pause.status).describe(&pause.to_string());
+            return (
+                pause.status,
+                [(header::RETRY_AFTER, pause.seconds.to_string())],
+                axum::Json(json!({"error": {"message": message}})),
+            )
+                .into_response();
+        }
         log_gateway_error(&self);
         let error = match self {
             GatewayError::UpstreamStatus {

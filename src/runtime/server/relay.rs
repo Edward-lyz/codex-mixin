@@ -316,8 +316,9 @@ pub(super) async fn watch(routes: Receiver<Router>) {
                 }
                 result = &mut attempt => {
                     let pause = result.as_ref().err()
-                        .and_then(|e| e.downcast_ref::<crate::provider::tunnel::BudgetPause>())
-                        .map(|p| Duration::from_secs(p.0));
+                        .and_then(|e| e.downcast_ref::<crate::provider::tunnel::RelayPause>())
+                        .filter(|p| p.status == StatusCode::TOO_MANY_REQUESTS)
+                        .map(|p| Duration::from_secs(p.seconds));
                     let wait = pause.unwrap_or(delay);
                     tracing::warn!(seconds = wait.as_secs(), daily_budget = pause.is_some(), "sharing disconnected; backing off");
                     let retry = tokio::time::Instant::now() + wait;

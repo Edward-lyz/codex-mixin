@@ -50,6 +50,10 @@ const today = () => Math.floor(Date.now() / DAY);
 const RPC_TIMEOUT = 5_000; // Bound the rare critical section below the DO reset timeout.
 const OFFLINE_CACHE_MAX = 2_000; // Bound isolate memory to twice the pilot population.
 const OFFLINE_TTL_MS = 5_000; // Coalesce reconnect storms with at most 5s stale denial.
+// A v2 publisher closes a silent OPEN after its 15s TLS handshake timeout.
+// Allow four such intervals for scheduling and network stalls. Only a second
+// registration can trigger a probe, and only a later one can retire the host.
+const PROBE_GRACE_MS = 60_000;
 const offline = new Map();
 const closedShard = new Array(SHARDS);
 const noStore = { "Cache-Control": "no-store" };
@@ -99,9 +103,10 @@ export default {
     const until = offline.get(pin);
     if (until !== undefined) {
       offline.delete(pin);
-      if (until > Date.now()) {
+      const remaining = until - Date.now();
+      if (remaining > 0) {
         offline.set(pin, until); // Touch LRU order without extending the TTL.
-        return unavailable();
+        return unavailable(remaining);
       }
     }
     try {
@@ -391,7 +396,7 @@ export class Relay extends DurableObject {
     });
   }
 
-  #spend(pin, cost, room, host, retry) {
+  #spend(pin, cost, room, host, retry, publisherState) {
     const shard = this.daily;
     if (shard.writes >= this.limits.SHARD_WRITES) return "shard";
     // Lowering the base to zero need not erase an existing grant. Match v1
@@ -453,7 +458,7 @@ export class Relay extends DurableObject {
         }
       }
     }
-    if (host) this.#stampShard(host);
+    if (host) this.#stampShard(host, publisherState);
     if (room && !admitted) return fairnessDenied ? "fairness" : "room";
     if (retry && canBorrow && !cooling && shard.used >= shard.cap * REFILL_AT &&
         shard.writes + refillWrites <= this.limits.SHARD_WRITES)
@@ -482,8 +487,33 @@ export class Relay extends DurableObject {
 
   #open(role, pin, allowRetry) {
     if (!this.#rollover()) return unavailable();
-    const host = this.#socket("h:" + pin);
-    if (role === "host" && host) return reject(409);
+    let host = this.#socket("h:" + pin);
+    if (role === "host" && host) {
+      const state = host.deserializeAttachment();
+      const now = Date.now();
+      if (state.probeAt !== undefined && now - state.probeAt >= PROBE_GRACE_MS) {
+        this.#closeRoom(host, 1001, "publisher unresponsive");
+        host = undefined;
+      } else {
+        // A protocol Ping is invisible to a hibernating object. Ask the
+        // existing mux to open an empty slot only on an idle conflict.
+        // A race at startup must not consume a slot or a message.
+        if (state.probeAt === undefined && now - (state.lastSeen ?? now) >= PROBE_GRACE_MS) {
+          do state.slot = state.slot % MAX_SLOT + 1;
+          while (this.ctx.getWebSockets("cs:" + pin + ":" + state.slot)
+            .some((ws) => ws.deserializeAttachment().epoch === state.epoch));
+          state.probeAt = now;
+          state.probeSlot = state.slot;
+          host.serializeAttachment(state);
+          host.send(slotFrame(OPEN, state.slot));
+        } else if (state.lastSeen === undefined) {
+          // Existing hibernated v2 attachments predate this check.
+          state.lastSeen = now;
+          host.serializeAttachment(state);
+        }
+        return reject(409, { "Retry-After": String(OFFLINE_TTL_MS / SECOND) });
+      }
+    }
     const room = host || role === "host" ? this.#room(pin) : undefined;
     if (room === null) return unavailable();
     let wireEpoch;
@@ -497,10 +527,10 @@ export class Relay extends DurableObject {
         return unavailable();
       }
     }
-    if (host && this.ctx.getWebSockets("c:" + pin)
+    const clients = host ? this.ctx.getWebSockets("c:" + pin)
       .filter((ws) => ws.readyState === WebSocket.OPEN &&
-        ws.deserializeAttachment().epoch === room.epoch).length >= MAX_CLIENTS_PER_ROOM)
-      return reject(429);
+        ws.deserializeAttachment().epoch === room.epoch).length : 0;
+    if (clients >= MAX_CLIENTS_PER_ROOM) return reject(429);
     const denial = this.#spend(pin, REQUEST, room, host,
       allowRetry && (() => this.#open(role, pin, false)));
     if (denial instanceof Promise) return denial;
@@ -520,16 +550,23 @@ export class Relay extends DurableObject {
     if (role === "host") {
       this.ctx.acceptWebSocket(peer, ["host", "h:" + pin]);
       this.activeHosts.set(pin, room.epoch);
-      this.#stampShard(peer, { role, pin, epoch: room.epoch, slot: 0 });
+      this.#stampShard(peer, { role, pin, epoch: room.epoch, slot: 0, lastSeen: Date.now() });
       const ready = new Uint8Array(5); // READY opcode + big-endian u32 epoch.
       ready[0] = READY;
       new DataView(ready.buffer).setUint32(1, wireEpoch);
       peer.send(ready);
     } else {
       const state = host.deserializeAttachment();
+      // Give the last real client priority over an outstanding probe.
+      // A cancelled handshake no longer owes us a CLOSE.
+      if (state.probeSlot !== undefined && clients === MAX_CLIENTS_PER_ROOM - 1) {
+        host.send(slotFrame(CLOSE, state.probeSlot));
+        delete state.probeAt;
+        delete state.probeSlot;
+      }
       // Keep pending closes reserved only within their own host epoch.
       do state.slot = state.slot % MAX_SLOT + 1;
-      while (this.ctx.getWebSockets("cs:" + pin + ":" + state.slot)
+      while (state.slot === state.probeSlot || this.ctx.getWebSockets("cs:" + pin + ":" + state.slot)
         .some((ws) => ws.deserializeAttachment().epoch === state.epoch));
       host.serializeAttachment(state);
       this.ctx.acceptWebSocket(peer, ["c:" + pin, "cs:" + pin + ":" + state.slot]);
@@ -630,7 +667,8 @@ export class Relay extends DurableObject {
   }
 
   webSocketMessage(ws, buffer, allowRetry = true) {
-    const { role, pin, epoch, slot, closed } = ws.deserializeAttachment();
+    const state = ws.deserializeAttachment();
+    const { role, pin, epoch, slot, closed } = state;
     if (closed || ws.readyState !== WebSocket.OPEN) return;
     if (slot === undefined) return ws.close(1008, "upgrade required");
     const host = this.#socket("h:" + pin, epoch);
@@ -638,8 +676,14 @@ export class Relay extends DurableObject {
     if (!this.#rollover()) return this.#closeRoom(host, 1013, "relay budget unavailable");
     const room = this.#room(pin);
     if (!room) return this.#closeRoom(host, 1013, "relay budget unavailable");
+    // Only inbound publisher frames prove liveness. Persist this with the
+    // normal checkpoint, never a second attachment write per message.
+    if (role === "host") {
+      state.lastSeen = Date.now();
+      delete state.probeAt;
+    }
     const denial = this.#spend(pin, 1, room, host,
-      allowRetry && (() => this.webSocketMessage(ws, buffer, false)));
+      allowRetry && (() => this.webSocketMessage(ws, buffer, false)), role === "host" ? state : undefined);
     if (denial instanceof Promise) return denial;
     if (denial) return this.#closeRoom(host, 1013, "relay budget unavailable");
     const valid = buffer instanceof ArrayBuffer &&

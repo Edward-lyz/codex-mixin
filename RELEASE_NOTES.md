@@ -1,4 +1,10 @@
 <!-- codex-mixin:zh-Hans:start -->
+## v1.1.2
+
+- **公益加密中转**。分享端重复注册时会逐步延长重试间隔。Cloudflare 备用线路会检查占用房间的旧连接，保留仍能响应的分享端。接收端遇到 503 时按线路等待，另一条线路仍可立即连接。建议两端都升级，原有配对继续有效。
+- **桌面端**。可保存界面语言偏好。用量卡片按实际提供服务的账号显示统计。
+- **网关与依赖**。修复托管网关重启时误判旧进程状态的问题，更新网关和桌面端的 zbus 依赖。
+
 ## v1.1.1
 
 ### 主要更新
@@ -766,6 +772,12 @@ Windows 桌面端从社区 PR 起步，v0.7.0 有 3 位开发者贡献了代码�
 <!-- codex-mixin:zh-Hans:end -->
 
 <!-- codex-mixin:zh-Hant:start -->
+## v1.1.2
+
+- **公益加密中轉**。分享端重複註冊時會逐步延長重試間隔。Cloudflare 備援線路會檢查占用房間的舊連線，保留仍能回應的分享端。接收端遇到 503 時只會暫停該線路，另一條線路仍可立即連線。建議兩端都升級，原有配對繼續有效。
+- **桌面版**。可儲存介面語言偏好。用量卡片依實際提供服務的帳號顯示統計。
+- **閘道與相依套件**。修正受管理的閘道重新啟動時誤判舊程序狀態的問題，更新閘道與桌面版的 zbus 相依套件。
+
 ## v1.1.1
 
 ### 主要更新
@@ -1535,6 +1547,12 @@ Windows 桌面端從社群 PR 起步，v0.7.0 有 3 位開發者貢獻了程式�
 <!-- codex-mixin:zh-Hant:end -->
 
 <!-- codex-mixin:en:start -->
+## v1.1.2
+
+- **Community relay**. Publishers back off after duplicate registrations. The Cloudflare backup checks for a response before releasing a stale connection. A 503 pauses only the affected route, so receivers can try the other route immediately. Upgrade both ends to get the retry fixes. Existing pairings remain valid.
+- **Desktop**. The app remembers your language preference. Usage cards now show the account that served the request.
+- **Gateway and dependencies**. Managed restarts better detect when the previous gateway has exited. Both the gateway and desktop app have updated zbus dependencies.
+
 ## v1.1.1
 
 ### Highlights

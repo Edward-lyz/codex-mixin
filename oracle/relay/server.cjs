@@ -11,6 +11,9 @@ const budget = process.env.RELAY_BUDGET_FILE || '/run/mixin-relay-budget/status'
 const port = Number(process.env.RELAY_PORT || 80);
 const address = process.env.RELAY_BIND || '127.0.0.1';
 const DAY = 86400000;
+// Match the backup's five-second offline cache. A conflict can clear sooner
+// than the next ping when the previous publisher is already disconnecting.
+const RETRY_SECONDS = 5;
 const FRAME = 1 << 20; // Same limits and network byte order as the Worker and Rust mux.
 const BATCH = 0x10, DATA = 0, OPEN = 1, CLOSE = 2, READY = 3, END = 0xffffffff;
 const MAX_RECORDS = 64, MAX_CLIENTS = 16;
@@ -35,7 +38,10 @@ server.on('request', (req, res) => {
   res.writeHead(code, { 'Cache-Control': 'no-store', Connection: 'close' }).end();
 });
 
-function reject(socket, status, wait) {
+// Only fixed categories reach journald, at most once per heartbeat period.
+let handshakes = {};
+function reject(socket, status, wait, reason = status) {
+  handshakes[reason] = (handshakes[reason] ?? 0) + 1;
   const retry = wait ? 'Retry-After: ' + wait + '\r\n' : '';
   socket.end('HTTP/1.1 ' + status + ' Unavailable\r\nConnection: close\r\n' +
     'Cache-Control: no-store\r\nContent-Length: 0\r\n' + retry + '\r\n');
@@ -148,18 +154,22 @@ server.on('upgrade', (req, socket, head) => {
       req.headers.authorization !== undefined || req.headers['sec-websocket-protocol'] !== undefined)
     return reject(socket, 404);
   if (admission) return reject(socket, admission,
-    admission === 429 ? Math.ceil((DAY - Date.now() % DAY) / 1000) : 5);
+    admission === 429 ? Math.ceil((DAY - Date.now() % DAY) / 1000) : RETRY_SECONDS,
+    admission === 429 ? 'budget429' : 'meter503');
   const [, role, pin] = path;
   const room = rooms.get(pin);
   if (role === 'host') {
-    if (room) return reject(socket, 409);
+    if (room) return reject(socket, 409, RETRY_SECONDS);
     // Leave most sockets for receivers even during a registration burst.
-    if (rooms.size >= server.maxConnections / 4) return reject(socket, 503, 5);
+    if (rooms.size >= server.maxConnections / 4)
+      return reject(socket, 503, RETRY_SECONDS, 'capacity503');
   } else {
-    if (!room || room.host.readyState !== WebSocket.OPEN) return reject(socket, 503, 5);
-    if (room.clients.size >= MAX_CLIENTS) return reject(socket, 429);
+    if (!room || room.host.readyState !== WebSocket.OPEN)
+      return reject(socket, 503, RETRY_SECONDS, 'offline503');
+    if (room.clients.size >= MAX_CLIENTS) return reject(socket, 429, undefined, 'capacity429');
   }
   ws.handleUpgrade(req, socket, head, peer => {
+    handshakes[role] = (handshakes[role] ?? 0) + 1;
     peer.on('error', () => peer.terminate());
     peer.alive = true;
     peer.on('pong', () => { peer.alive = true; });
@@ -191,6 +201,10 @@ checkBudget();
 setInterval(checkBudget, 1000).unref();
 // Protocol ping/pong detects a missing TCP peer without application traffic.
 setInterval(() => {
+  if (Object.keys(handshakes).length) {
+    console.info('relay handshakes', JSON.stringify(handshakes));
+    handshakes = {};
+  }
   for (const peer of ws.clients) {
     if (!peer.alive) peer.terminate();
     else if (peer.readyState === WebSocket.OPEN) {
