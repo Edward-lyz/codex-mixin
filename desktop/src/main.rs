@@ -6,6 +6,7 @@ mod assets;
 mod cli;
 mod console;
 mod favicon;
+mod invitation;
 mod locale;
 mod model;
 #[cfg(target_os = "macos")]

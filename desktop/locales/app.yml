@@ -791,6 +791,9 @@ connection.remote_link:
 connection.remote_hint:
   en: "Paste a pairing link from your gateway. Leave the name blank to use its host. Models and quotas sync automatically."
   zh-CN: "粘贴网关生成的配对短链，名称留空时使用主机名。连接后自动同步模型和额度。"
+connection.remote_clipboard_hint:
+  en: "Filled in from your clipboard. Add it only if you trust the sender: your requests will go through their gateway."
+  zh-CN: "已从剪贴板识别并填入。请确认短链来自你信任的人，接入后请求会经过对方的网关。"
 connection.remote_address:
   en: "Remote gateway"
   zh-CN: "远程网关"

@@ -36,6 +36,7 @@ use crate::store::{Change, Store};
 use crate::widgets::{help_tip, provider_logo, row_divider, section, setting_row};
 
 const BRIDGE_OPTIONS: [&str; 2] = ["disabled", "ducx_loopback"];
+const REMOTE_PRESET: &str = "remote-mixin";
 const COMMUNITY_LINK_SCHEME: &str = "mixin+e2e://";
 const CACHE_WARMUP_DEFAULT_INTERVAL_SECONDS: u64 = 240;
 const CACHE_WARMUP_DEFAULT_MAX_DURATION_SECONDS: u64 = 1_200;
@@ -74,6 +75,7 @@ pub struct ConnectionView {
     quota_warmup_model: Option<String>,
     edits: draft::Edits,
     advanced: bool,
+    link_from_clipboard: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -221,6 +223,7 @@ impl ConnectionView {
             inputs,
             edits: draft::Edits::default(),
             advanced: false,
+            link_from_clipboard: false,
             _subscriptions: subscriptions,
         }
     }
@@ -496,6 +499,10 @@ impl ConnectionView {
         let Some(change) = self.save_change(cx) else {
             return gpui_kit::Task::ready(false);
         };
+        if self.provider.is_none() && self.preset == REMOTE_PRESET {
+            // A link pasted by hand may still be on the clipboard afterwards.
+            crate::invitation::mark_handled(&Self::value(&self.inputs.remote_link, cx), cx);
+        }
         let submitted = self.edits.revision();
         let has_workspace = !Self::value(&self.inputs.workspace, cx).is_empty();
         let go_workspace = (self.preset == "opencode-go").then_some(has_workspace);
@@ -715,8 +722,13 @@ impl ConnectionView {
             .child(field(t!("connection.name"), &self.inputs.name))
             .when(remote && creating, |form| {
                 form.child(
-                    field(t!("connection.remote_link"), &self.inputs.remote_link)
-                        .description(tr!("connection.remote_hint")),
+                    field(t!("connection.remote_link"), &self.inputs.remote_link).description(
+                        if self.link_from_clipboard {
+                            tr!("connection.remote_clipboard_hint")
+                        } else {
+                            tr!("connection.remote_hint")
+                        },
+                    ),
                 )
             })
             .when(remote && !creating, |form| {
@@ -1399,10 +1411,31 @@ pub(super) fn confirm_remove_provider(id: &str, name: &str, window: &mut Window,
 
 /// A shortcut starts on its preset; the list's add button uses the CLI default.
 pub(super) fn open_add_provider(preset: Option<String>, window: &mut Window, cx: &mut App) {
+    open_add_dialog(preset, None, window, cx);
+}
+
+/// Fills in a link found on the clipboard. Pairing spends a device slot and
+/// routes requests through the sharer, so the user still confirms it.
+pub fn open_pairing_link(link: String, window: &mut Window, cx: &mut App) {
+    open_add_dialog(Some(REMOTE_PRESET.to_owned()), Some(link), window, cx);
+}
+
+fn open_add_dialog(
+    preset: Option<String>,
+    link: Option<String>,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let view = cx.new(|cx| {
         let mut view = ConnectionView::new(None, window, cx);
         if let Some(preset) = preset {
             view.set_preset(preset, cx);
+        }
+        if let Some(link) = link {
+            view.link_from_clipboard = true;
+            view.inputs
+                .remote_link
+                .update(cx, |input, cx| input.set_value(link, window, cx));
         }
         // Reveal the shortcut once, without overriding manual scrolling on rerender.
         if let Some(api) = &Store::global(cx).read(cx).interface.value
