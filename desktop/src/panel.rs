@@ -1,6 +1,8 @@
 //! The status panel that drops from the tray icon: gateway switch, quota
 //! dashboard and quick actions.
 
+use crate::provider_order::{self as order, List};
+
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::tooltip::Tooltip;
@@ -198,6 +200,7 @@ pub struct StatusPanel {
     action_error: Option<SharedString>,
     authorizing_startup: bool,
     held_focus: bool,
+    editing_order: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -240,6 +243,7 @@ impl StatusPanel {
             action_error: None,
             authorizing_startup: false,
             held_focus: window.is_window_active(),
+            editing_order: false,
             _subscriptions: vec![observe, activation],
         }
     }
@@ -370,8 +374,8 @@ impl StatusPanel {
 /// Refresh on open or explicit request without clearing the pinned reading.
 /// Observations only fetch newly available providers.
 fn request_quotas(store: &gpui_kit::Entity<Store>, refresh: bool, cx: &mut App) {
-    let missing: Vec<String> = store
-        .read(cx)
+    let state = store.read(cx);
+    let missing: Vec<String> = state
         .providers
         .value
         .as_ref()
@@ -380,7 +384,8 @@ fn request_quotas(store: &gpui_kit::Entity<Store>, refresh: bool, cx: &mut App) 
                 .iter()
                 .filter(|provider| {
                     provider.enabled
-                        && (refresh || !store.read(cx).quotas.contains_key(&provider.id))
+                        && !state.tray_hidden.contains(&provider.id)
+                        && (refresh || !state.quotas.contains_key(&provider.id))
                 })
                 .map(|provider| provider.id.clone())
                 .collect()
@@ -393,7 +398,9 @@ fn request_quotas(store: &gpui_kit::Entity<Store>, refresh: bool, cx: &mut App) 
     cx.defer(move |cx| {
         store.update(cx, |store, cx| {
             for id in &missing {
-                store.refresh_quota(id, cx);
+                if !store.tray_hidden.contains(id) && (refresh || !store.quotas.contains_key(id)) {
+                    store.refresh_quota(id, cx);
+                }
             }
         });
     });
@@ -504,6 +511,34 @@ impl StatusPanel {
                         .child(t!("tray.pin_save_failed")),
                 )
             })
+            .when(store.hidden_save_failed, |header| {
+                header.child(
+                    h_flex()
+                        .gap_1()
+                        .justify_between()
+                        .text_xs()
+                        .text_color(colors.danger)
+                        .child(div().flex_1().child(t!("panel.visibility_failed")))
+                        .child(order::retry_save(
+                            crate::preferences::Preference::Hidden,
+                            "retry-hidden",
+                        )),
+                )
+            })
+            .when(store.order_save_failed, |header| {
+                header.child(
+                    h_flex()
+                        .gap_1()
+                        .justify_between()
+                        .text_xs()
+                        .text_color(colors.danger)
+                        .child(div().flex_1().child(t!("panel.order_failed")))
+                        .child(order::retry_save(
+                            crate::preferences::Preference::TrayOrder,
+                            "retry-trayorder",
+                        )),
+                )
+            })
             .when_some(detail, |header, detail| {
                 let is_error =
                     self.action_error.is_some() || store.service.error.is_some() || unresponsive;
@@ -544,23 +579,22 @@ impl StatusPanel {
     fn render_quotas(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.theme().colors;
         let store = Store::global(cx).read(cx);
-        let providers: Vec<_> = store
-            .providers
-            .value
-            .iter()
-            .flat_map(|list| &list.providers)
-            .filter(|provider| provider.enabled)
-            .filter_map(|provider| {
-                let snapshot = store.quotas.get(&provider.id)?;
-                let empty = snapshot.value.as_deref().unwrap_or_default().is_empty();
-                (!empty || snapshot.loading || snapshot.error.is_some())
-                    .then_some((provider, snapshot))
-            })
-            .collect();
+        if self.editing_order {
+            let done = Button::new("order-done")
+                .secondary()
+                .xsmall()
+                .label(tr!("panel.order_done"))
+                .on_click(cx.listener(|panel, _, _, cx| {
+                    panel.editing_order = false;
+                    cx.notify();
+                }));
+            return v_flex().child(order::editor(List::Tray, done, cx));
+        }
+        let providers = order::quota_rows(store);
         // Keep an escape hatch when a provider is disabled, fails or drops a
         // quota window. The pin otherwise lives beside its numeric row.
         let missing_pin = !store.providers.loading
-            && store.pinned_quota.as_ref().is_some_and(|(id, key)| {
+            && store.visible_pin().is_some_and(|(id, key)| {
                 !providers.iter().any(|(provider, snapshot)| {
                     provider.id == *id
                         && (snapshot.loading
@@ -583,12 +617,36 @@ impl StatusPanel {
                     .on_click(|_, _, cx| {
                         Store::global(cx).update(cx, |store, cx| {
                             store.pinned_quota = None;
-                            store.pin_save_failed = false;
-                            cx.notify();
+                            store.save_preference(crate::preferences::Preference::Pin, cx);
                         });
                     }),
             )
         });
+        let manage = Button::new("panel-edit-order")
+            .ghost()
+            .xsmall()
+            .icon(IconName::ArrowUpDown)
+            .label(tr!("panel.manage"))
+            .tooltip(tr!("panel.visibility_hint"))
+            .on_click(cx.listener(|panel, _, _, cx| {
+                panel.editing_order = true;
+                cx.notify();
+            }));
+        if providers.is_empty() && order::has_hidden(store) {
+            return section.child(
+                h_flex()
+                    .px_2()
+                    .py_2()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(colors.muted_foreground)
+                            .child(t!("panel.hidden_all")),
+                    )
+                    .child(manage),
+            );
+        }
         if providers.is_empty() {
             return section.child(
                 div()
@@ -674,6 +732,9 @@ impl StatusPanel {
                             .bg(colors.danger),
                     )
                 })
+                .when(providers.len() > 1, |tab| {
+                    order::draggable(tab, provider, List::TrayTabs)
+                })
                 .tooltip(move |window, cx| Tooltip::new(name.clone()).build(window, cx))
                 .on_click(cx.listener(move |_, _, _, cx| {
                     cx.set_global(SelectedProvider(Some(id.clone())));
@@ -695,6 +756,7 @@ impl StatusPanel {
                     .when(providers.len() > 1, |row| row.child(all_tab))
                     .children(provider_tabs),
             )
+            .child(manage)
             .child(
                 Button::new("panel-refresh-quotas")
                     .ghost()

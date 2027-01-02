@@ -704,6 +704,57 @@ tray.unavailable:
 tray.pin_save_failed:
   en: "Could not save the tray selection for next launch."
   zh-CN: "无法保存额度选择，重启后将失效。"
+providers.order_failed:
+  en: "Could not save the provider list order."
+  zh-CN: "无法保存服务商列表顺序。"
+panel.visibility_failed:
+  en: "Could not save hidden providers."
+  zh-CN: "无法保存菜单栏隐藏设置。"
+panel.manage:
+  en: "Manage"
+  zh-CN: "排序与隐藏"
+panel.hidden_all:
+  en: "All providers hidden"
+  zh-CN: "已隐藏全部服务商"
+panel.hide_provider:
+  en: "Hide from menu bar"
+  zh-CN: "在菜单栏隐藏"
+panel.show_provider:
+  en: "Show in menu bar"
+  zh-CN: "在菜单栏显示"
+panel.hidden:
+  en: "Hidden"
+  zh-CN: "已隐藏"
+panel.visibility_hint:
+  en: "Drag to sort. Use the eye to hide or show."
+  zh-CN: "拖动排序，点眼睛切换显示"
+panel.order:
+  en: "Sort"
+  zh-CN: "排序"
+panel.order_hint:
+  en: "Drag to reorder providers"
+  zh-CN: "拖动调整服务商顺序"
+panel.reset_order_only:
+  en: "Reset order"
+  zh-CN: "重置排序"
+panel.order_reset:
+  en: "Reset order"
+  zh-CN: "恢复默认"
+panel.order_done:
+  en: "Done"
+  zh-CN: "完成"
+panel.order_up:
+  en: "Move up"
+  zh-CN: "上移"
+panel.order_down:
+  en: "Move down"
+  zh-CN: "下移"
+panel.retry_save:
+  en: "Retry save"
+  zh-CN: "重试保存"
+panel.order_failed:
+  en: "Could not save the provider order for next launch."
+  zh-CN: "无法保存服务商顺序，重启后将失效。"
 panel.refresh_quotas:
   en: "Refresh quotas"
   zh-CN: "刷新额度"
