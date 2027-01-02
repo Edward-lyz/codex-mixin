@@ -77,7 +77,27 @@ fn merge_visibility(
     lock.lock()?;
     let path = dir.join(Preference::Hidden.file());
     let mut hidden: BTreeSet<String> = match std::fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes)?,
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(hidden) => hidden,
+            Err(error) => {
+                // Preserve the exact input before rebuilding. Never treat an I/O
+                // failure as an empty set or overwrite an earlier recovery copy.
+                use std::io::Write as _;
+                let mut backup = tempfile::Builder::new()
+                    .prefix("tray-hidden-providers.corrupt-")
+                    .suffix(".json")
+                    .tempfile_in(dir)?;
+                backup.write_all(&bytes)?;
+                backup.as_file().sync_all()?;
+                let (_, path) = backup.keep()?;
+                eprintln!(
+                    "invalid {}: {error}; backed up to {}",
+                    Preference::Hidden.file(),
+                    path.display()
+                );
+                BTreeSet::new()
+            }
+        },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeSet::new(),
         Err(e) => return Err(e.into()),
     };
