@@ -12,9 +12,9 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Window, div, prelude::FluentBuilder as _, px,
+    AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Window, div, prelude::FluentBuilder as _, px,
 };
 use rust_i18n::t;
 
@@ -398,9 +398,7 @@ impl SharingPage {
                 match result {
                     Ok(result) => {
                         if let Ok(mut invitation) = serde_json::from_str::<Invitation>(&result) {
-                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                invitation.link.clone(),
-                            ));
+                            crate::invitation::copy(invitation.link.clone(), cx);
                             if !supports_invite_options {
                                 invitation.details.expires_at.get_or_insert_with(|| {
                                     (chrono::Utc::now()
@@ -693,7 +691,7 @@ impl SharingPage {
                                 .label(t!("share.copy_link"))
                                 .disabled(expired || full)
                                 .on_click(move |_, window, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(link.clone()));
+                                    crate::invitation::copy(link.clone(), cx);
                                     window.push_notification(
                                         Notification::success(t!("share.link_copied")),
                                         cx,
@@ -1092,7 +1090,7 @@ impl SharingPage {
                                 .label(t!("share.copy"))
                                 .disabled(expired || details.remaining_devices == Some(0))
                                 .on_click(move |_, window, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(link.clone()));
+                                    crate::invitation::copy(link.clone(), cx);
                                     window.push_notification(
                                         Notification::success(t!("share.link_copied")),
                                         cx,

@@ -27,8 +27,9 @@ use objc2_app_kit::NSApplication;
 use rust_i18n::t;
 
 use crate::pages::{
-    agents::AgentsPage, context::ContextPage, plugins::PluginsPage, providers::ProvidersPage,
-    routing::RoutingPage, settings::SettingsPage, sharing::SharingPage, usage::UsagePage,
+    agents::AgentsPage, connection::open_pairing_link, context::ContextPage, plugins::PluginsPage,
+    providers::ProvidersPage, routing::RoutingPage, settings::SettingsPage, sharing::SharingPage,
+    usage::UsagePage,
 };
 use crate::store::{Store, StoreEvent};
 use crate::theme;
@@ -276,6 +277,8 @@ pub struct Console {
     sharing: Option<Entity<SharingPage>>,
     settings: Option<Entity<SettingsPage>>,
     provider_poll: Option<Task<()>>,
+    /// The clipboard has not been checked since the window last took focus.
+    check_clipboard: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -524,7 +527,14 @@ impl Console {
             window.push_notification(notification, cx);
         });
         // The sidebar footer shows the gateway state.
-        let status = cx.observe(&store, |_, _, cx| cx.notify());
+        let status = cx.observe_in(&store, window, |console, _, window, cx| {
+            console.offer_pairing_link(window, cx);
+            cx.notify();
+        });
+        let activation = cx.observe_window_activation(window, |console, window, cx| {
+            console.check_clipboard = window.is_window_active();
+            console.offer_pairing_link(window, cx);
+        });
         let providers = cx.new(|cx| ProvidersPage::new(window, cx));
         let mut console = Self {
             page: Page::Providers,
@@ -538,10 +548,32 @@ impl Console {
             sharing: None,
             settings: None,
             provider_poll: None,
-            _subscriptions: vec![subscription, status],
+            check_clipboard: true,
+            _subscriptions: vec![subscription, status, activation],
         };
         console.select(page, window, cx);
         console
+    }
+
+    /// Offers a pairing link the user copied before switching to this window.
+    /// Waits for the preset catalog and for any open dialog to close.
+    fn offer_pairing_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let store = Store::global(cx).read(cx);
+        if !self.check_clipboard
+            || !window.is_window_active()
+            || store.preview()
+            || store.interface.value.is_none()
+            || window.has_active_dialog(cx)
+        {
+            return;
+        }
+        self.check_clipboard = false;
+        // Opening a dialog updates the window root, which may be notifying us.
+        window.defer(cx, |window, cx| {
+            if let Some(link) = crate::invitation::take_from_clipboard(cx) {
+                open_pairing_link(link, window, cx);
+            }
+        });
     }
 
     pub fn select(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
@@ -881,6 +913,10 @@ impl Console {
 
 impl Render for Console {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Closing a dialog redraws the window without notifying the console.
+        if self.check_clipboard && window.is_window_active() {
+            cx.defer_in(window, Self::offer_pairing_link);
+        }
         let colors = cx.theme().colors;
         let selected = PAGES
             .iter()
